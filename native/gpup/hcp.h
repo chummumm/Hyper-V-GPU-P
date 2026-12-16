@@ -103,14 +103,14 @@ static unsigned hevc_decode(struct session *s, const VAPictureParameterBufferHEV
    const unsigned w = p->pic_width_in_luma_samples, h = p->pic_height_in_luma_samples;
    unsigned cu = p->log2_min_luma_coding_block_size_minus3;
    unsigned tu = p->log2_min_transform_block_size_minus2;
-   // Progressive Main10 with independent slices. VA supplies raster order scaling lists.
+   // Progressive Main/Main10 with independent slices. VA supplies raster order scaling lists.
    const VAIQMatrixBufferHEVC *iq = f.scaling_list_enabled_flag ? (void *)s->b[s->iq].data : NULL;
    if (!w || !h || w > s->width || h > s->height || s->width-w >= 16 || s->height-h >= 16 ||
        p->CurrPic.picture_id != s->target || (p->CurrPic.flags & VA_PICTURE_HEVC_FIELD_PIC) ||
        f.chroma_format_idc != 1 || f.pcm_enabled_flag || (f.scaling_list_enabled_flag && !iq) ||
        f.tiles_enabled_flag || f.separate_colour_plane_flag ||
-       p->bit_depth_luma_minus8 != 2 ||
-       p->bit_depth_chroma_minus8 != 2 || cu + p->log2_diff_max_min_luma_coding_block_size > 3 ||
+       p->bit_depth_luma_minus8 != (s->tenbit ? 2 : 0) ||
+       p->bit_depth_chroma_minus8 != (s->tenbit ? 2 : 0) || cu + p->log2_diff_max_min_luma_coding_block_size > 3 ||
        tu + p->log2_diff_max_min_transform_block_size > 3 || (w | h) & ((8u << cu)-1) ||
        sl->slice_segment_address || sl->LongSliceFlags.fields.slice_type > 2)
       return 0;
@@ -236,7 +236,7 @@ static unsigned hevc_decode(struct session *s, const VAPictureParameterBufferHEV
         pic.PictureCrQPOffset = p->pps_cr_qp_offset;
         pic.IntraMaxTransformHierarchyDepth = p->max_transform_hierarchy_depth_intra;
         pic.InterMaxTransformHierarchyDepth = p->max_transform_hierarchy_depth_inter;
-        pic.ChromaBitDepth = pic.LumaBitDepth = 2);
+        pic.ChromaBitDepth = pic.LumaBitDepth = p->bit_depth_luma_minus8);
    for (unsigned n = 0; n < s->ns; n++) {
       sl = params[n];
       const __typeof__(sl->LongSliceFlags.fields) sf = sl->LongSliceFlags.fields;

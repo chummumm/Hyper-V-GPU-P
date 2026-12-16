@@ -3,6 +3,13 @@
 #include <stdint.h>
 #include <stdbool.h>
 struct gpu;
+struct caption {
+   uint8_t *pixels;
+   unsigned width, height;
+   uint64_t serial;
+   float alpha;
+   bool premultiplied;
+};
 // Width and height include allocation padding. Pitch and UV offset in bytes.
 struct video_layout {
    unsigned width, height, pitch, uv, size;
@@ -14,4 +21,4 @@ struct video_view {
 };
 struct gpu *gpup_scale_open(int fd);
 int gpup_scale_planes(struct gpu *g, int prime, const struct video_view *src, uintptr_t target,
-                      const struct video_view *dst, bool linear, bool pq);
+                      const struct video_view *dst, bool linear, bool pq, const struct caption *overlay);

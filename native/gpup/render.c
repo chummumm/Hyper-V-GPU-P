@@ -21,7 +21,7 @@ struct intel_bb {
    uint64_t batch_offset, source, dest;
    uint8_t *mem;
    bool triangle;
-   bool scale, linear;
+   bool scale, linear, p010_filter;
    const struct intel_buf *uv;
 };
 
@@ -91,6 +91,10 @@ struct render_context {
    struct gpu gpu;
    struct import_cache cache;
    uint64_t submitted, completions;
+   struct gpup_frame atlas;
+   uint64_t serial;
+   float alpha;
+   bool premultiplied;
 };
 
 void gpup_3d_counters(struct gpu *g, struct gpup_3d_stats *out) {
@@ -127,6 +131,7 @@ int gpup_3d_close(struct gpu *g) {
    struct render_context *ctx = (struct render_context *)g;
    int rc = g->pending ? complete_hw(g) : 0;
    rc |= clear_imports(g, &ctx->cache);
+   rc |= release_frame(g, &ctx->atlas);
    rc |= shutdown_hw(g);
    free(g);
    return rc;
@@ -200,18 +205,73 @@ static struct intel_buf plane(const struct video_view *v, uintptr_t base, unsign
                              .surface[0].stride=v->layout.pitch};
 }
 
-// Input is a completed decoder PRIME object. The output is a separate
+// Upload only the subtitle texture. A retained subtitle stays resident
+// across video frames. Filtering premultiplied pixels avoids colored halos.
+static int caption_texture(struct render_context *ctx, const struct caption *c, struct intel_buf *out) {
+   if (!c->width || !c->height || c->width > 3840 || c->height > 2160 || !c->serial)
+      return -1;
+   unsigned stride = (c->width*4 + 127) & ~127u;
+   unsigned size = (stride*c->height + UNIT-1) & ~(UNIT-1);
+   struct gpup_frame *f = &ctx->atlas;
+   if (f->size != size) {
+      ctx->serial = 0;
+      if (release_frame(&ctx->gpu, f) || acquire_frame(&ctx->gpu, f, size, -1))
+         return -1;
+   }
+   if (ctx->serial != c->serial || ctx->alpha != c->alpha || ctx->premultiplied != c->premultiplied) {
+      struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE};
+      uint8_t *base = mmap(NULL, size, PROT_WRITE | PROT_READ, MAP_SHARED, f->prime, 0);
+      if (base == MAP_FAILED)
+         return -1;
+      if (ioctl(f->prime, DMA_BUF_IOCTL_SYNC, &sync)) {
+         munmap(base, size);
+         return -1;
+      }
+      ctx->serial = 0;
+      for (unsigned y = 0; y < c->height; y++) {
+         const uint8_t *in = c->pixels + y*c->width*4;
+         uint8_t *row = base + y*stride;
+         if (c->premultiplied && c->alpha == 1.0f) {
+            memcpy(row, in, c->width*4);
+            continue;
+         }
+         for (unsigned x = 0; x < c->width*4; x += 4) {
+            float scale = c->alpha * (c->premultiplied ? 1.0f : in[x+3] / 255.0f);
+            for (unsigned k = 0; k < 3; k++)
+               row[x+k] = in[x+k] * scale + .5f;
+            row[x+3] = in[x+3] * c->alpha + .5f;
+         }
+      }
+      sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+      int err = ioctl(f->prime, DMA_BUF_IOCTL_SYNC, &sync);
+      munmap(base, size);
+      if (err) return -1;
+      ctx->serial = c->serial;
+      ctx->alpha = c->alpha;
+      ctx->premultiplied = c->premultiplied;
+   }
+   *out = (struct intel_buf){.width=c->width, .height=c->height, .handle=4,
+                             .bpp=32, .depth=32, .mocs_index=5, .tiling=I915_TILING_NONE,
+                             .addr.offset=f->addr, .surface[0].stride=stride};
+   return 0;
+}
+
+// Input is a completed decoder or VPP PRIME object. The output is a separate
 // Tile4 allocation on this render context, ready for a subsequent VA consumer.
 int gpup_scale_planes(struct gpu *g, int prime, const struct video_view *src, uintptr_t target,
-                      const struct video_view *dst, bool linear, bool pq) {
+                      const struct video_view *dst, bool linear, bool pq, const struct caption *overlay) {
    if (g->failed || g->pending || g->span < SECOND_STATE + PQ_PROGRAM + 4096 ||
        (pq && (!src->layout.tenbit || dst->layout.tenbit || !linear)) ||
        !target || !valid_view(src) || !valid_view(dst) ||
-       (dst->layout.tenbit && (!src->layout.tenbit || linear)))
+       (dst->layout.tenbit && !src->layout.tenbit))
       return -1;
    struct render_context *ctx = (struct render_context *)g;
    struct gpup_frame *frame = get_image(g, &ctx->cache, prime, src->layout.size);
    if (!frame || frame->addr == target)
+      return -1;
+   struct intel_buf layer = {0};
+   bool blend = overlay->pixels != NULL;
+   if (blend && (pq || src->layout.tenbit || dst->layout.tenbit || caption_texture(ctx, overlay, &layer)))
       return -1;
    unsigned len[2];
    for (unsigned i = 0; i < 2; i++) {
@@ -221,10 +281,22 @@ int gpup_scale_planes(struct gpu *g, int prime, const struct video_view *src, ui
       memset(state, 0, 4096);
       struct intel_bb b = {.handle=1, .devid=0x7d67, .batch_offset=(uintptr_t)state,
                            .source=in.addr.offset, .dest=out.addr.offset, .mem=state,
-                           .scale=true, .linear=linear, .uv=pq ? &uv : NULL};
+                           .scale=true, .linear=linear, .p010_filter=linear && dst->layout.tenbit,
+                           .uv=pq ? &uv : blend ? &layer : NULL};
+      const uint32_t (*kernel)[4] = gen12p71_render_copy;
+      unsigned bytes = sizeof gen12p71_render_copy;
+      if (blend) {
+         kernel = i ? pq_blend_uv : pq_blend_y;
+         bytes = i ? sizeof pq_blend_uv : sizeof pq_blend_y;
+      } else if (pq) {
+         kernel = i ? pq_uv : pq_y;
+         bytes = i ? sizeof pq_uv : sizeof pq_y;
+      } else if (linear && dst->layout.tenbit) {
+         kernel = pq_p010;
+         bytes = sizeof pq_p010;
+      }
       _gen9_render_op(&b, &in, 0, 0, out.width, out.height, &out, 0, 0,
-                      NULL, NULL, pq ? (i ? pq_uv : pq_y) : gen12p71_render_copy,
-                      pq ? (i ? sizeof pq_uv : sizeof pq_y) : sizeof gen12p71_render_copy);
+                      NULL, NULL, kernel, bytes);
       len[i] = b.pos;
    }
    if (submit_planes(g, len[0], len[1]) || complete_hw(g))

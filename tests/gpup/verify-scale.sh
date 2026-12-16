@@ -69,6 +69,7 @@ test_scale "$1/b1.264" 320 192 160 96 12 linear nv12
 test_scale "$1/m1.264" 640 360 448 252 24 nearest nv12
 test_scale "$2/p10.hevc" 320 192 512 288 12 linear nv12
 test_scale "$2/b10.hevc" 640 360 432 244 24 nearest p010le
+test_scale "$2/b10.hevc" 640 360 432 244 24 linear p010le
 test_scale "$2/hd10.hevc" 1280 720 854 480 36 linear nv12
 test_scale "$2/f10.hevc" 1920 1080 1366 768 12 linear nv12
 test_scale "$2/f10.hevc" 1920 1080 1280 720 12 linear nv12

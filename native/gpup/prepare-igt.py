@@ -46,6 +46,8 @@ def replace_exact(token, replacement, count=1):
     assert out.count(token) == count
     out = out.replace(token, replacement)
 
+# Center the 8-bit fractional sample bin for bilinear P010.
+replace_exact("u.f = f / total;", "u.f = (f + (ibb->p010_filter ? 1.0f/512 : 0.0f)) / total;")
 replace_exact('gen4_surface_format(buf->bpp, buf->depth)',
               '(buf->format ? buf->format : gen4_surface_format(buf->bpp, buf->depth))')
 replace_exact('igt_assert(src->bpp == dst->bpp);',

@@ -9,6 +9,7 @@ mkdir -p "$1" && cd "$1"
 : "${IGT:?IGT GPU Tools 2.0 source}"
 python3 -B "$src/prepare-igt.py" "$IGT"
 python3 -B "$src/prepare-pq.py" "$IGT"
+python3 -B "$src/prepare-hevc.py" "$MESA"
 VA=${VA:-/usr/include}
 DRMINC=${DRMINC:-/usr/include/libdrm}
 gen="$MESA/src/intel/genxml"

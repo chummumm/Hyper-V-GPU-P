@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT
+// HEVC Main / Main 10, one slice, packed VPS/SPS/PPS and slice from the VA client.
+#pragma once
+static Status hevc_params(struct session *s, VABufferID *ids, int n) {
+   struct hevc_request *r = &s->enc.req;
+   REQ(s->enc.input && n > 0);
+   for (int i=0; i<n; i++) {
+      unsigned id=ids[i];
+      REQ(id && id<SLOTS && s->b[id].data);
+      const struct buffer *b=&s->b[id];
+      switch (b->type) {
+      case VAEncSequenceParameterBufferType:
+         REQ(b->bytes == sizeof r->seq);
+         memcpy(&r->seq,b->data,sizeof r->seq);
+         break;
+      case VAEncPictureParameterBufferType:
+         REQ(!s->enc.have_picture && b->bytes == sizeof r->pic);
+         memcpy(&r->pic,b->data,sizeof r->pic);
+         s->enc.have_picture=true;
+         break;
+      case VAEncSliceParameterBufferType:
+         REQ(!s->enc.have_slice && b->bytes == sizeof r->slice);
+         memcpy(&r->slice,b->data,sizeof r->slice);
+         s->enc.have_slice=true;
+         break;
+      case VAEncPackedHeaderParameterBufferType:
+         REQ(b->bytes==sizeof r->pending && !r->pending.bit_length);
+         memcpy(&r->pending,b->data,sizeof r->pending);
+         REQ(r->pending.bit_length && r->pending.bit_length <= 8*sizeof r->prefix);
+         break;
+      case VAEncPackedHeaderDataBufferType: {
+         unsigned len=(r->pending.bit_length+7)/8;
+         REQ(len && len<=b->bytes);
+         if (r->pending.type == VAEncPackedHeaderSlice) {
+            REQ(!r->slice_bits && len <= sizeof r->header);
+            r->slice_bits=r->pending.bit_length;
+            memcpy(r->header,b->data,len);
+         } else {
+            REQ((r->pending.type == VAEncPackedHeaderSequence || r->pending.type == VAEncPackedHeaderRawData) &&
+                !(r->pending.bit_length%8) &&
+                len<=sizeof r->prefix-r->prefix_len);
+            memcpy(r->prefix+r->prefix_len,b->data,len);
+            r->prefix_len+=len;
+         }
+         r->pending.bit_length=0;
+         break;
+      }
+      case VAEncMiscParameterBufferType:
+         REQ(b->bytes>=sizeof(VAEncMiscParameterBuffer) &&
+             ((VAEncMiscParameterBuffer *)b->data)->type == VAEncMiscParameterTypeFrameRate);
+         break;
+      default: return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
+      }
+   }
+   return 0;
+}
+
+#include "hevc_batch.h"
+static Status hevc_end(V c, struct session *s) {
+   struct hevc_request *r=&s->enc.req;
+   VAEncSequenceParameterBufferHEVC *q=&r->seq;
+   VAEncPictureParameterBufferHEVC *p=&r->pic;
+   VAEncSliceParameterBufferHEVC *sl=&r->slice;
+   REQ(s->enc.input && s->enc.have_picture && s->enc.have_slice &&
+       !r->pending.bit_length && r->slice_bits>=48 && !(r->slice_bits%8) && !memcmp(r->header,"\0\0\0\1",4));
+   unsigned w=q->pic_width_in_luma_samples, h=q->pic_height_in_luma_samples;
+   unsigned qp=(int)p->pic_init_qp+sl->slice_qp_delta;
+   bool key=p->pic_fields.bits.idr_pic_flag;
+   unsigned depth=s->enc.tenbit?2:0;
+   REQ(w>=HEVC_MIN_W && h>=HEVC_MIN_H && !(w%8) && !(h%8) && align_to(w,16)==s->enc.width &&
+       align_to(h,16)==align_to(s->enc.height,16) && qp>=10 && qp<=51);
+   REQ(q->seq_fields.bits.chroma_format_idc==1 && q->seq_fields.bits.bit_depth_luma_minus8==depth &&
+       q->seq_fields.bits.bit_depth_chroma_minus8==depth && !q->log2_min_luma_coding_block_size_minus3 &&
+       q->log2_diff_max_min_luma_coding_block_size==3 && !q->seq_fields.bits.sample_adaptive_offset_enabled_flag);
+   REQ(!q->seq_fields.bits.scaling_list_enabled_flag && !q->seq_fields.bits.pcm_enabled_flag &&
+       !q->log2_min_transform_block_size_minus2 && q->log2_diff_max_min_transform_block_size==3 &&
+       q->max_transform_hierarchy_depth_intra<=2 && q->max_transform_hierarchy_depth_inter<=2);
+   REQ(p->pic_init_qp<=51 && !p->pic_fields.bits.weighted_pred_flag && !p->pic_fields.bits.weighted_bipred_flag &&
+       !p->pic_fields.bits.transform_skip_enabled_flag && !p->pic_fields.bits.cu_qp_delta_enabled_flag &&
+       !p->pic_fields.bits.entropy_coding_sync_enabled_flag && !p->pic_fields.bits.transquant_bypass_enabled_flag);
+   REQ(!sl->slice_fields.bits.slice_temporal_mvp_enabled_flag && !sl->slice_fields.bits.dependent_slice_segment_flag &&
+       !sl->slice_fields.bits.cabac_init_flag && !sl->slice_cb_qp_offset && !sl->slice_cr_qp_offset &&
+       !sl->slice_beta_offset_div2 && !sl->slice_tc_offset_div2);
+   REQ(!sl->slice_segment_address && sl->num_ctu_in_slice==((w+63)/64)*((h+63)/64) &&
+       sl->max_num_merge_cand && sl->max_num_merge_cand<=5 && !p->pic_fields.bits.tiles_enabled_flag);
+   REQ(key ? (sl->slice_type==2 && r->prefix_len) :
+       (s->enc.count && sl->slice_type==0 && !sl->num_ref_idx_l0_active_minus1 &&
+        !sl->num_ref_idx_l1_active_minus1 && sl->ref_pic_list0[0].picture_id==s->enc.previous &&
+        sl->ref_pic_list1[0].picture_id==s->enc.previous));
+   REQ(p->coded_buf && p->coded_buf<SLOTS);
+   struct buffer *out=&s->b[p->coded_buf];
+   REQ(out->data && out->type==VAEncCodedBufferType);
+   if (!s->enc.hw) {
+      const struct drm_state *drm=c->drm_state;
+      REQ(drm && drm->fd>=0);
+      s->enc.hw=open_encoder(drm->fd,s->enc.width,s->enc.height,qp,120,true,s->enc.tenbit);
+      REQ(s->enc.hw);
+   }
+   struct gpup_encoder *e=s->enc.hw;
+   const struct gpup_frame *f=&s->frames[s->enc.input];
+   const struct video_layout *layout=&s->views[s->enc.input].layout;
+   REQ(!e->gpu.failed && f->size==e->surface && layout->pitch==e->pitch && layout->uv==e->uv*e->pitch);
+   struct gpup_frame *input=get_image(&e->gpu,&e->cache,f->prime,f->size);
+   REQ(input);
+   if (key) e->frame=0;
+   e->qp=qp;
+   uint32_t *count=(void *)(e->gpu.mem+ENC_COUNT);
+   uint8_t *bytes=e->gpu.mem+e->gpu.span-ENC_OUTPUT;
+   *count=0;
+   unsigned words=hevc_batch(e,input->addr,r);
+   s->enc.input=0;
+   REQ(words && !run_hw(&e->gpu,words));
+   unsigned n=*count;
+   if (n<6 || n>ENC_OUTPUT-UNIT || memcmp(bytes,"\0\0\0\1",4)) {
+      fprintf(stderr,"HEVC VDEnc invalid n=%u prefix=%02x%02x%02x%02x\n",n,bytes[0],bytes[1],bytes[2],bytes[3]);
+      e->gpu.failed=true;
+      return VA_STATUS_ERROR_OPERATION_FAILED;
+   }
+   VACodedBufferSegment *segment=(void *)out->data;
+   if (n+r->prefix_len>out->bytes-sizeof *segment) {
+      e->gpu.failed=true;
+      return VA_STATUS_ERROR_NOT_ENOUGH_BUFFER;
+   }
+   *segment=(VACodedBufferSegment){.size=n+r->prefix_len,.buf=segment+1,.status=qp};
+   memcpy(segment->buf,r->prefix,r->prefix_len);
+   memcpy((uint8_t *)segment->buf+r->prefix_len,bytes,n);
+   e->frame++;
+   s->enc.previous=p->decoded_curr_pic.picture_id;
+   s->enc.count++;
+   s->enc.keys+=key;
+   return 0;
+}

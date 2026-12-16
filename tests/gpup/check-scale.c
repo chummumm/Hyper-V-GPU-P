@@ -20,7 +20,7 @@ int main(int argc, char **argv) {
    if (argc != 10) return 2;
    int sw = dim(argv[1]), sh = dim(argv[2]), dw = dim(argv[3]), dh = dim(argv[4]);
    int ib = atoi(argv[5]), ob = atoi(argv[6]), linear = !strcmp(argv[7],"linear");
-   if ((ib != 1 && ib != 2) || (ob != 1 && ob != 2) || ob > ib || (linear && ob == 2))
+   if ((ib != 1 && ib != 2) || (ob != 1 && ob != 2) || ob > ib)
       return 2;
    FILE *in = fopen(argv[8],"rb"), *out = fopen(argv[9],"rb");
    size_t is = sw * sh * 3 / 2 * ib, os = dw * dh * 3 / 2 * ob;
@@ -95,6 +95,11 @@ int main(int argc, char **argv) {
                   int expected = (int)floor(ref + 0.5);
                   int offset = (step == 1 ? 0 : dw*dh) + j*dw + i*step + c;
                   int actual = sample(b,offset,ob);
+                  if (ob == 2 && linear) {
+                     if (actual & 63) return 4;
+                     actual >>= 6;
+                     expected = (int)floor(ref / 64 + 0.5);
+                  }
                   unsigned delta = abs(actual-expected);
                   if (delta > worst) worst = delta;
                   different += !!delta;

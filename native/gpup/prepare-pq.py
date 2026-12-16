@@ -53,16 +53,44 @@ def maximum(dst, a, b):
     op('add', dst, a, 52, sat=True)
     op('add', dst, dst, b)
 
-def shader(chroma):
+def shader(chroma, blend, p010):
     lines.clear()
     lines.append(prologue)
     # The sampler truncates fractional texel coordinates. Move exact centers
     # just past the boundary to absorb interpolation roundoff (less than
     # 1/512 texel even at width 3840). Edge coordinates are clamped.
-    for coord in [113, 115]:
+    for coord in ([] if p010 else [113, 115]):
         op("add", coord, coord, 2**-21)
+    if p010:
+        # Filter in UNORM16, then round *once* to ten bits and explicitly
+        # clear the low six bits before storing the P010 components.
+        lines.append('(W) send.smpl (16|M0) r12 r113 null:0 0x0 0x08840001')
+        for dst, reg in [(113,12), (115,14)]:
+            op('mul', reg, reg, 65535/64)
+            op('rnde', reg, reg)
+            op('mul', dst, reg, 64/65535)
+        return finish()
     for slot, reg in [(1, 12), (2, 20)]:
         lines.append(f'(W) send.smpl (16|M0) r{reg} r113 null:0 0x0 0x0884000{slot}')
+    if blend:
+        # Slot 1 is one plane of NV12. Slot 2 is premultiplied BGRA,
+        # returned by the sampler as RGBA. Apply limited-range offsets
+        # only in proportion to coverage, including on the chroma grid.
+        dot(28, [20,22,24], [0.2126,0.7152,0.0722], 0.0)
+        op('mul', 30, 26, -1.0)
+        op('add', 30, 30, 1.0)
+        if chroma:
+            for dst, base, component, k in [(113,12,24,0.0722), (115,14,20,0.2126)]:
+                gain = 112 / (255 * (1-k))
+                dot(dst, [component,28,26], [gain,-gain,128/255], 0.0)
+                op('mul', 32, base, 30)
+                op('add', dst, dst, 32, sat=True)
+        else:
+            dot(113, [28,26], [219/255,16/255], 0.0)
+            op('mul', 32, 12, 30)
+            op('add', 113, 113, 32, sat=True)
+            op('mov', 115, 0.0)
+        return finish()
     for reg, offset, span in [(12, 64, 876), (20, 512, 896), (22, 512, 896)]:
         op('mul', reg, reg, 65535 / (64 * span))
         op('add', reg, reg, -offset / span)
@@ -92,15 +120,18 @@ def shader(chroma):
     else:
         dot(113, [44], [219 / 255], 16 / 255)
         op('mov', 115, 0.0)
+    return finish()
+
+def finish():
     op('mov', 117, 0.0)
     op('mov', 119, 1.0)
     lines.append('(W) send.rc (16|M0) null r113 null:0 0x0 0x10031000 {EOT}')
     return '\n'.join(lines)+'\n'
 
 with Path('pq-state.inc').open('w') as out:
-    for plane in ['y', 'uv']:
+    for plane in ['y', 'uv', 'blend_y', 'blend_uv', 'p010']:
         asm = Path(f'pq-{plane}.asm')
-        asm.write_text(shader(plane == 'uv'))
+        asm.write_text(shader(plane.endswith('uv'), plane.startswith('blend'), plane == 'p010'))
         binary = asm.with_suffix('.bin')
         subprocess.run([os.getenv('IGA64', 'iga64'), '-p=12p71', '-Xauto-deps', '-a',
                         str(asm), '-o', str(binary)], check=True)

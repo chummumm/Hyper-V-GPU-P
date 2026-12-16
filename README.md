@@ -4,7 +4,7 @@
 
 [English overview](docs/README.en.md) · [中文构建与使用说明](docs/BUILD.zh-CN.md) · [验证范围](docs/VALIDATION.zh-CN.md) · [许可证与上游来源](NOTICE.md)
 
-**原生实验驱动**　[单模块、四种硬解、GPU 缩放、HDR10 转 SDR、H.264 硬编码、跨进程同步和 Vulkan 离屏测试](docs/NATIVE.zh-CN.md)。该目标独立于下图的默认 Mesa 路径。在已验证的 7D67 平台上，FFmpeg 硬件转码和离屏图像操作无需加载 D3D12、DXCore 或 Intel 的 libwsl_compute_helper。桌面应用请继续使用默认路径。
+**原生实验驱动**　[单模块、四种硬解、GPU 缩放、PGS 字幕合成、HDR10 保留与转 SDR、H.264 和 HEVC 硬编码、跨进程同步和 Vulkan 离屏测试](docs/NATIVE.zh-CN.md)。该目标独立于下图的默认 Mesa 路径。在已验证的 7D67 平台上，FFmpeg 硬件转码和离屏图像操作无需加载 D3D12、DXCore 或 Intel 的 libwsl_compute_helper。桌面应用请继续使用默认路径。
 
 ```mermaid
 flowchart LR

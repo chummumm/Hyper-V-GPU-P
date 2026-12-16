@@ -1,13 +1,13 @@
 # Intel GPU-P 原生实验驱动
 
-这套代码用一份 `gpup.ko` 管理 GPU-P 设备，用一份 `gpup.so` 实现四种 VA-API 硬解、GPU 缩放、HDR10 转 SDR、H.264 硬编码、离屏 3D 绘制和一条实验性 Vulkan 队列。默认的 [Mesa 路径](../README.md) 保持独立。当前只适合受控测试，无法替换运行桌面、Chromium 或 Plex 的完整驱动。
+这套代码用一份 `gpup.ko` 管理 GPU-P 设备，用一份 `gpup.so` 实现四种 VA-API 硬解、GPU 缩放、PGS 字幕合成、HDR10 保留与转 SDR、H.264 和 HEVC 硬编码、离屏 3D 绘制和一条实验性 Vulkan 队列。默认的 [Mesa 路径](../README.md) 保持独立。当前只适合受控测试，无法替换运行桌面、Chromium 或 Plex 的完整驱动。
 
 ## 从应用到核显
 
 1. 内核模块在 Hyper-V 的虚拟 PCI 渲染设备上注册 DRM。保留标准 `cardN` 和一个渲染节点。模块没有注册 `/dev/dxg`。Linux 自带的 `hv_vmbus`、`drm` 和 `drm_shmem_helper` 仍是依赖。
 2. libva 打开渲染节点，驱动复制调用方传入的文件描述符。3D 测试调用同一动态库的 `gpup_3d_*` 接口。实测设备编号为 `renderD128`，测试工具按这个编号打开。用户态要求只枚举到一块 GPU，且设备 ID 为 `8086:7D67`。
 3. [实验 ABI](../kernel/gpup/gpup_drm.h) 通过 `GPUP_INFO` 返回版本和操作掩码，通过 `GPUP_SUBMIT` 分派 18 种操作。操作号、长度、进程归属和嵌套参数仍须与配套驱动匹配。部分参数沿用微软 D3DKMT 结构。该接口只用于当前 64 位实验环境。
-4. 内核保留微软开源传输代码，经 VMBus 和宿主 WDDM 驱动提交。用户态用 [arl_abi.h](../native/gpup/arl_abi.h) 填写 144 字节的上下文记录和 184 字节的提交头。视频使用节点 1。MFX 处理 H.264，HCP 解码 HEVC 和 VP9，AVP 解码 AV1，VDEnc 配合 MFX 编码 H.264。绘制与缓冲区复制使用节点 0 的 3D 管线。完成条件同时检查宿主 fence 和 GPU 写回标记。实验路径没有加载 Intel 的 `libwsl_compute_helper.so`、D3D12、DXCore 或 Dozen。
+4. 内核保留微软开源传输代码，经 VMBus 和宿主 WDDM 驱动提交。用户态用 [arl_abi.h](../native/gpup/arl_abi.h) 填写 144 字节的上下文记录和 184 字节的提交头。视频使用节点 1。MFX 处理 H.264，HCP 解码 HEVC 和 VP9，AVP 解码 AV1，VDEnc 配合 MFX 编码 H.264，配合 HCP 编码 HEVC。绘制与缓冲区复制使用节点 0 的 3D 管线。完成条件同时检查宿主 fence 和 GPU 写回标记。实验路径没有加载 Intel 的 `libwsl_compute_helper.so`、D3D12、DXCore 或 Dozen。
 5. GEM 对象保存 Tile4 图像。DRM PRIME 在不同进程之间传递 DMA-BUF。`GPUP_BIND` 只接受该设备的原生对象，核对分配尺寸并持有 DRM 页引用，直至宿主映射释放。两个进程各有自己的 GPU 虚拟地址。位流、命令和运动矢量保留在私有内存。
 
 ## 共享的边界
@@ -44,7 +44,7 @@ VA 导出一个 Tile4 的 NV12 或 P010 对象。支持单层双平面与分层�
 | 进程与文件 | 32 次打开关闭，拒绝继承描述符提交。4 种分辨率下生产者退出，同一 DMA-BUF 仍可交给两个新消费者 |
 | 等待与参数 | 空闲队列拒绝导出，工作中的队列拒绝重复提交，编码器拒绝错误行距和 UV 偏移 |
 
-单个 VA 显示连接支持解码、视频处理和编码各一个上下文。最多有 96 个表面编号，硬件解码引用限前 32 个。解码范围为逐行 4:2:0、最大 3840×2160。H.264 和 HEVC 至多 16 个切片。HEVC 限 Main 10、最多 8 个活动参考图像，已测 I/P/B、加权预测、波前并行、缩放矩阵及多切片。暂不支持 HEVC 分块、依赖切片、PCM 和隔行画面。VP9 和 AV1 限分辨率固定的流。VP9 暂不接受 intra-only 帧。AV1 限单个 tile，未支持胶片颗粒、分割、帧内块复制或超分辨率。P010 转色单独验证，见下文。
+单个 VA 显示连接支持一个解码、两个视频处理和一个编码上下文。最多有 128 个表面编号。硬件解码引用限前 32 个，最后 32 个留给 BGRA 字幕。解码范围为逐行 4:2:0、最大 3840×2160。H.264 和 HEVC 至多 16 个切片。HEVC 支持 Main 和 Main 10，最多 8 个活动参考图像。Main 由下文 HEVC 编码回读覆盖。Main 10 已测 I/P/B、加权预测、波前并行、缩放矩阵及多切片。暂不支持 HEVC 分块、依赖切片、PCM 和隔行画面。VP9 和 AV1 限分辨率固定的流。VP9 暂不接受 intra-only 帧。AV1 限单个 tile，未支持胶片颗粒、分割、帧内块复制或超分辨率。P010 转色单独验证，见下文。
 
 ## H.264 硬编码
 
@@ -54,23 +54,50 @@ VA 导出一个 Tile4 的 NV12 或 P010 对象。支持单层双平面与分层�
 
 早期编码试验有一次 GPU 完成等待失败。补上统计与状态缓冲区后，后续完整测试通过。客机日志无法单独判断宿主是否触发 TDR。
 
+## HEVC 硬编码与回读
+
+`VAProfileHEVCMain` 对应 NV12，`VAProfileHEVCMain10` 对应 P010。两个配置都提供 `VAEntrypointVLD` 和 `VAEntrypointEncSliceLP`。主画面从解码或缩放表面经 PRIME 直接送入 VDEnc。VA 客户端提供 VPS、SPS、PPS、可选前缀 SEI 和切片头，HCP 与 VDEnc 生成压缩数据。CPU 仍负责打包命令、同步、处理码流和封装。
+
+当前编码器限定为 320×192 至 3840×2160、偶数宽高、4:2:0、64×64 CTU、单切片、CQP 10–51。使用 `-bf 0`，FFmpeg 把预测帧写成低延迟 GPB。两个参考列表都指向上一帧，不依赖未来画面。仅测过 QP 24、GOP 1 到 120 的部分组合。尚未实现码率控制、多参考、分块和帧重排序。
+
+| FFmpeg 7.1.6 硬编码输出 | 帧数 | IDR | GPB | 相对输入的最低单帧平均 PSNR |
+| --- | ---: | ---: | ---: | ---: |
+| Main，含全关键帧对照 | 408 | 27 | 381 | 45.70 dB |
+| Main 10 | 88 | 10 | 78 | 45.46 dB |
+
+每帧经过独立软件解码和新驱动硬解再下载，两份 NV12 或 P010 的 SHA-256 均一致。PSNR 比较的是有损编码前后画面。测试分开检查硬件解码正确性与编码失真。转码本身的 VA 下载次数为零。
+
+早期关键帧试验遇到 GPU 等待失败。为低延迟模式的参考槽绑定实际缓冲区后，常规样片通过。128×64 试验仍发生两次等待失败，包括关闭预取的对照。现通过 VA 尺寸属性和提交前检查拒绝小于已验证下限的请求。该下限是此实现的保守范围。未确定硬件的真实下限，也未用 Windows 日志判定这些失败是否触发宿主重置。
+
 ## GPU 缩放和 HDR10 转 SDR
 
-`VAProfileNone` 与 `VAEntrypointVideoProc` 接收同一显示连接的已完成解码表面。用 3D 管线分别写亮度和色度，两次绘制合成一次提交。支持原点开始、宽高均为偶数且不超过 3840×2160 的逐行画面，尺寸由请求给出。未支持旋转、混合、偏移矩形、字幕、通用 VA 滤镜或跨设备输入。输出宽度 854、1366 等也能继续送给 VA 硬编码。
+`VAProfileNone` 与 `VAEntrypointVideoProc` 接收同一显示连接的已完成解码表面。用 3D 管线分别写亮度和色度，两次绘制合成一次提交。支持原点开始、宽高均为偶数且不超过 3840×2160 的逐行画面，尺寸由请求给出。混合限下文的全画幅字幕。尚未支持旋转、偏移矩形、通用 VA 滤镜或跨设备输入。输出宽度 854、1366 等也能继续送给 VA 硬编码。
 
 | 请求 | 已验证的行为 |
 | --- | --- |
 | NV12 或普通 P010 到 NV12 | 默认双线性缩放，fast 使用最近邻。普通 10 位降至 8 位不执行色调映射 |
-| P010 到 P010 | fast 使用最近邻保留原始 10 位样本。核对像素与 FFmpeg 输出的色彩标签，容器和完整 HDR 元数据另需验证 |
+| P010 到 P010 | 默认双线性缩放，按 10 位取整并清零低 6 位。fast 使用最近邻保留原始样本。另测 HDR10 静态元数据，见下文 |
 | 有限范围 BT.2020 非恒定亮度 PQ 到有限范围 BT.709 | 必须显式请求目标色彩参数。P010 读入，GPU 同时缩放与转色，输出 NV12。编码器写入表明有限范围和 BT.709 的 H.264 SPS |
 
 [像素着色器](../native/gpup/prepare-pq.py) 按 ST 2084 还原光强，在线性空间转换原色，再以最亮分量为基准压缩高光。目标为 100 尼特、理想黑位、显示伽马 2.4。算法采用固定曲线和居中采样。它没有利用动态元数据、母版峰值或环境光信息。暂不支持 HLG 转 SDR、Dolby Vision 动态映射或全范围 HDR。对声明为 PQ 但未请求转换的 NV12 输出返回错误。缺失色彩信息时无法自动辨认 HDR。
 
-合成样片覆盖 12 组共 176 帧，含等尺寸、放大、非整数比例缩放、4K 到 1080p 和 P010 保留。最近邻要求来自同一源像素，等距位置允许任一相邻像素。普通双线性最大误差为 2 个 8 位色阶。28 帧 PQ 转 SDR 与 [独立双精度参考](../tests/gpup/check-pq.c) 相差最多 1 个色阶。另送入 H.264 硬编码 140 帧，转码过程的下载计数为 0。
+合成样片覆盖 13 组共 200 帧，含等尺寸、放大、非整数比例缩放、4K 到 1080p 和 P010 保留。最近邻要求来自同一源像素，等距位置允许任一相邻像素。普通双线性最大误差为 2 个 8 位色阶。28 帧 PQ 转 SDR 与 [独立双精度参考](../tests/gpup/check-pq.c) 相差最多 1 个色阶。另送入 H.264 硬编码 140 帧，转码过程的下载计数为 0。
 
 另用四段 4K HEVC Main 10 实片，各取 64 帧走 HDR10 基础层到 H.264 SDR。输出为 1920×1080、1920×802 或 1920×804。独立软件解码全部 256 帧。每段抽查前 12 帧，编码前与参考公式的 Y、Cb、Cr 最大偏差为 1。编码后对照编码前的 NV12 数据，最低单帧平均 PSNR 为 42.95 dB。校验使用单独的读回步骤。这些测试只验证短视频流和选定算法的数值结果，未评价显示器观感或客户端播放。
 
 对同四部片各另取 720 帧，使用 FFmpeg 7.1 的 `-fps_mode passthrough -enc_time_base:v demux` 保留片源时间精度，封装为只含视频的 MP4。2,880 帧经过 GPU 转色和硬编码。每段用软件解码为 720 帧，输出时间戳严格递增。四次运行各用 4.00 至 5.22 秒，含启动、定位和读写。结果来自短片段，可能命中缓存，无法推断长时间播放和多路并发性能。测试版 FFmpeg 读取其中三份 MKV 时提示不支持的编码类型，仅复制视频也能复现。这三份文件均有压缩的 PGS 字幕轨道。
+
+三组 P010 双线性采样对照共 64 帧，分别为 640×360 → 432×244、1280×720 → 854×480 和 3840×2160 → 1920×1080。第一组与上表缩放复验重叠。逐项核对输出的低 6 位和坐标插值结果，最大偏差依次为 2、2、1 个 10 位色阶。
+
+## 位图字幕与 HDR
+
+支持同一个 VA 连接的两个视频处理上下文。第一个负责缩放和转色，第二个把一个 BGRA 字幕画布混合到有限范围 BT.709 NV12 表面上。画布从左上角铺满目标，暂不支持任意位置的矩形、文字排版或直接在 PQ 表面叠字幕。字幕和视频的显示宽高比不同时，应先按片源准备合适的画布，避免字形变形。
+
+PGS 由 FFmpeg 在 CPU 解压并生成位图。FFmpeg 7.1.6 的 `overlay_vaapi` 对带透明度的输入设置预乘标志，所以先对未预乘的 PGS 调色板颜色应用 `premultiply`。经 `vaPutImage` 上传字幕，未变化的画布可以复用。GPU 按像素透明度和全局透明度混合亮度与色度。每个处理阶段都写独立的 GPU 表面。视频帧无需下载到 CPU，字幕上传与压缩码流仍需 CPU 传输。
+
+- 透明、红、半透明蓝、绿四种图样重复三轮。12 帧的全透明区域逐字节不变，其余 Y、Cb、Cr 与独立公式相差不超过 1 级。
+- 四段 4K HDR10 实片各截取 144 帧，比较同一字幕轨打开和关闭时的 H.264 和 HEVC SDR 输出。每个输出均核对帧数、时间戳和 BT.709 标记。首帧没有字幕时两版一致。按原尺寸稀疏抽查亮度，显著变化集中在下方。该检查不能确认字幕翻译、每个字形或每个时间点。
+- 另取每段 72 帧保留 HDR10 基础层，转为 P010 并编码为 HEVC Main 10。检查输出的 BT.2020、PQ、母版显示信息和内容亮度信息。仅比较每段首个视频包的静态 SEI。未验证 Dolby Vision 或 HDR10+ 动态元数据，也未验证播放器显示效果。
 
 ## Vulkan 离屏实验
 
@@ -189,6 +216,43 @@ LIBVA_DRIVER_NAME=gpup LIBVA_DRIVERS_PATH="$PWD" ffmpeg -nostdin -xerror \
   -c:v rawvideo -hash sha256 -f framehash -
 ```
 
+硬编码复验需要 FFmpeg 7.1.6 启用 VA-API、`hevc_vaapi`、`psnr` 和软件 HEVC 解码器。下列脚本从 `$BUILD/user` 运行，`repo` 与上文相同。HEVC 脚本以标准样片扩展名区分 8 位 H.264 与 10 位 HEVC 输入。每组分别复查帧数、关键帧数量、编码路径的下载计数、回读摘要和最低单帧 PSNR。
+
+```bash
+hevc="$repo/tests/gpup/verify-hevc.sh"
+for spec in 'b1 12 1' 'b1 12 6' 'm1 24 12' 's1 36 12' 'b2 48 24' 'h1 24 12' 'u1 12 6' 'long 240 120'; do
+    set -- $spec
+    "$hevc" "$BUILD/samples/$1.264" "$2" "$3"
+done
+for spec in 'p10 12 6' 'b10 24 12' 'hd10 36 12' 'f10 12 6' 'u10 4 4'; do
+    set -- $spec
+    "$hevc" "$BUILD/hevc/$1.hevc" "$2" "$3"
+done
+"$repo/tests/gpup/verify-overlay.sh" "$BUILD/samples/b1.264"
+```
+
+对已获授权的 16:9 片源，下面的示例选第一条 PGS 字幕，假设其画布是 1920×1080，时间点为 480 秒。片源以 BT.2020 PQ 标记。FFmpeg 需启用 zlib、`pgssub`、`premultiply`、`hwupload`、`scale_vaapi` 和 `overlay_vaapi`。画布尺寸与字幕轨要按输入调整。避免初始空画面采用视频尺寸而首张字幕采用另一种尺寸。输出已转 SDR，用 `-sei 0` 避免附上原 HDR 亮度信息。只处理视频。
+
+```bash
+export LIBVA_DRIVER_NAME=gpup LIBVA_DRIVERS_PATH="$PWD"
+ffmpeg -nostdin -xerror -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va \
+  -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi \
+  -canvas_size:s:0 1920x1080 -ss 480 -i "$INPUT" \
+  -filter_complex '[0:v:0]scale_vaapi=w=1920:h=1080:format=nv12:out_color_matrix=bt709:out_color_transfer=bt709:out_color_primaries=bt709:out_range=limited[bg];[0:s:0]format=gbrap,premultiply=inplace=1,format=bgra,hwupload[sub];[bg][sub]overlay_vaapi=w=1920:h=1080[o]' \
+  -map '[o]' -fps_mode passthrough -enc_time_base:v filter -frames:v 144 -an -sn \
+  -c:v hevc_vaapi -sei 0 -low_power 1 -qp 24 -rc_mode CQP -bf 0 -g 24 -async_depth 1 sub.mp4
+```
+
+保留 HDR10 时单独测试 P010 输出。以下命令不烧录字幕。
+
+```bash
+ffmpeg -nostdin -xerror -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va \
+  -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi -ss 480 -i "$INPUT" \
+  -map 0:v:0 -vf scale_vaapi=w=1920:h=1080:format=p010 -fps_mode passthrough \
+  -enc_time_base:v demux -frames:v 72 -an -sn -c:v hevc_vaapi -profile:v main10 \
+  -low_power 1 -qp 24 -rc_mode CQP -bf 0 -g 24 -async_depth 1 hdr.mp4
+```
+
 ## 后续工作
 
-下一步验证字幕合成、HDR 元数据保留、其他硬编码格式和设备丢失后的回收。图形仍需通用绘制和窗口呈现，OpenGL 与 OpenCL 也需独立接入。在 Chromium、Plex 和桌面分别验收前，请保留原来的驱动环境。
+下一步验证 AV1 硬编码、设备丢失后的回收、HDR 字幕、多路转码及音视频同步。图形仍需通用绘制和窗口呈现，OpenGL 与 OpenCL 也需独立接入。在 Chromium、Plex 和桌面分别验收前，请保留原来的驱动环境。
