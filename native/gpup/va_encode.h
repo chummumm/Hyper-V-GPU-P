@@ -45,7 +45,7 @@ static Status encode_params(struct session *s, const VABufferID *ids, int n) {
          s->enc.have_slice = true;
          break;
       case VAEncMiscParameterBufferType: {
-         REQ(avc_misc(&s->enc.rate, b));
+         REQ(rate_misc(&s->enc.rate, b));
          break;
       }
       default: return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
@@ -60,7 +60,7 @@ static Status encode_end(V c, struct session *s) {
    const VAEncSliceParameterBufferH264 *sl = &s->enc.slice;
    bool key = p->pic_fields.bits.idr_pic_flag;
    unsigned qp = s->enc.rate.active ?
-      avc_target_qp(&s->enc.rate, s->enc.width, s->enc.height) :
+      rate_target_qp(&s->enc.rate, s->enc.width, s->enc.height) :
       (unsigned)((int)p->pic_init_qp + sl->slice_qp_delta);
    REQ(qp >= 10 && qp <= 51 && !sl->macroblock_address &&
        sl->num_macroblocks == s->enc.width / 16 * (align_to(s->enc.height, 16) / 16) && sl->slice_type == (key ? 2 : 0));
@@ -106,7 +106,7 @@ static Status encode_end(V c, struct session *s) {
    }
    *segment = (VACodedBufferSegment){.size = length, .buf = segment + 1, .status = qp};
    memcpy(segment->buf, bytes, length);
-   if (s->enc.rate.active) avc_feedback(&s->enc.rate, qp, length, key);
+   if (s->enc.rate.active) rate_feedback(&s->enc.rate, qp, length, key);
    s->enc.previous = p->CurrPic.picture_id;
    s->enc.count++;
    s->enc.keys += key;

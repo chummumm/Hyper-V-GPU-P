@@ -11,6 +11,7 @@ python3 -B "$src/prepare-igt.py" "$IGT"
 python3 -B "$src/prepare-compute.py"
 python3 -B "$src/prepare-pq.py" "$IGT"
 python3 -B "$src/prepare-hevc.py" "$MESA"
+python3 -B "$src/prepare-av1.py" "$MESA"
 VA=${VA:-/usr/include}
 DRMINC=${DRMINC:-/usr/include/libdrm}
 gen="$MESA/src/intel/genxml"

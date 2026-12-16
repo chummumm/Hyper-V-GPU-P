@@ -27,7 +27,7 @@
 // a bounded slice buffer and direct-MV storage. Pictures use separate GEM objects.
 enum { VIDEO_MARKER = 16384, VIDEO_WORDS = VIDEO_MARKER / 4 - 16, UNIT = 65536, INPUT = 5 * UNIT, POOL = INPUT + 32 * UNIT, MAX_SURFACES = 32 };
 struct gpu {
-   bool failed, pending;
+   bool failed, pending, can_query_state;
    unsigned node, pending_node;
    int fd;
    struct d3dkmthandle adapter, dev, context, blt, queue, alloc;
@@ -146,11 +146,14 @@ static int init_hw(struct gpu *g, int render_fd, uint32_t span, unsigned node) {
    g->node = node;
    struct gpup_info info = {0};
 #define GPUP_REQUIRE(name, id) | (1ull << (id))
-   const uint64_t required = 0 GPUP_OPS(GPUP_REQUIRE);
+   // GETDEVICESTATE is optional so an older DRM module can still run normal jobs.
+   const uint64_t diagnostics = 1ull << GPUP_OP_GETDEVICESTATE;
+   const uint64_t required = (0 GPUP_OPS(GPUP_REQUIRE)) & ~diagnostics;
 #undef GPUP_REQUIRE
    if (ioctl(render_fd, DRM_IOCTL_GPUP_INFO, &info) != 0 || info.abi != GPUP_ABI ||
        !(info.flags & GPUP_CAP_GEM_BIND) || (info.operations & required) != required)
       return -1;
+   g->can_query_state = !!(info.operations & diagnostics);
    int fd = g->fd = fcntl(render_fd, F_DUPFD_CLOEXEC, 0);
    if (fd < 0)
       return -1;
@@ -264,6 +267,30 @@ static int submit_hw(struct gpu *g, unsigned words) {
    return submit_on(g, words, g->node);
 }
 
+// Query before retiring the context. Log only offsets within our own heap,
+// never process virtual addresses. Failure to obtain details is non-fatal.
+static void report_device_state(struct gpu *g) {
+   if (!g->can_query_state) return;
+   struct d3dkmt_getdevicestate state = {
+      .device = g->dev, .state_type = _D3DKMT_DEVICESTATE_EXECUTION};
+   int status = GPUP_CALL(g->fd, GETDEVICESTATE, &state);
+   int execution = status < 0 ? -errno : (int)state.execution_state;
+   state = (struct d3dkmt_getdevicestate){
+      .device = g->dev, .state_type = _D3DKMT_DEVICESTATE_PAGE_FAULT};
+   if (GPUP_CALL(g->fd, GETDEVICESTATE, &state) < 0) {
+      fprintf(stderr, "native-video state=%d page_fault_query=%d\n", execution, errno);
+      return;
+   }
+   const struct d3dkmt_devicepagefault_state *f=&state.page_fault_state;
+   uint64_t va=f->faulted_virtual_address, off=va-(uintptr_t)g->mem;
+   const char *region=off<g->span?"heap":va<UNIT?"low":off-g->span<UNIT?"past-end":"other";
+   fprintf(stderr,"native-video state=%d region=%s offset=%u write=%d flags=%x stage=%u specific=%u code=%u\n",
+           execution, region, (unsigned)(off<g->span?off:va%UNIT),
+           !!(f->page_fault_flags&_DXGK_PAGE_FAULT_WRITE), (unsigned)f->page_fault_flags,
+           (unsigned)f->faulted_pipeline_stage, f->fault_error_code.is_device_specific_code,
+           (unsigned)f->fault_error_code.device_specific_code);
+}
+
 // The queue owns the batch and all its references until this fence passes.
 static int complete_hw(struct gpu *g) {
    if (!g->pending || g->failed)
@@ -274,6 +301,7 @@ static int complete_hw(struct gpu *g) {
       fprintf(stderr, "native-video fence %s node=%u expected=%llu observed=%llu\n",
               seen == UINT64_MAX ? "removed" : "timeout", g->pending_node,
               (unsigned long long)value, seen);
+      report_device_state(g);
       return fail_hw(g);
    }
    __sync_synchronize();

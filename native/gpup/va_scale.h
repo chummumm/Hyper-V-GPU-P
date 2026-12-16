@@ -4,13 +4,39 @@
 
 
 static Status scale_filters(V c, VAContextID ctx, VAProcFilterType *list, unsigned *count) {
-   *count = 0;
+   REQ(count);
+   unsigned capacity=*count;
+   *count=1;
+   if (!capacity || !list) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+   list[0]=VAProcFilterHighDynamicRangeToneMapping;
    return VA_STATUS_SUCCESS;
 }
 
 static Status filter_caps(V c, VAContextID ctx, VAProcFilterType type, void *caps, unsigned *count) {
-   *count = 0;
-   return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
+   REQ(count);
+   if (type!=VAProcFilterHighDynamicRangeToneMapping) {
+      *count=0;
+      return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
+   }
+   unsigned capacity=*count;
+   *count=1;
+   if (!capacity || !caps) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+   *(VAProcFilterCapHighDynamicRange *)caps=(VAProcFilterCapHighDynamicRange){
+      .metadata_type=VAProcHighDynamicRangeMetadataHDR10, .caps_flag=VA_TONE_MAPPING_HDR_TO_SDR};
+   return VA_STATUS_SUCCESS;
+}
+
+// Only static HDR10 to SDR. The fixed PQ curve does not retain or dereference
+// the client's mastering metadata pointer. Reject dynamic and HDR pass filters.
+static bool hdr10_filter(const struct session *s, const VABufferID *ids, unsigned count) {
+   if (count!=1 || !ids || !*ids || *ids>=SLOTS) return false;
+   const struct buffer *b=&s->b[*ids];
+   if (!b->data || b->type!=VAProcFilterParameterBufferType ||
+       b->bytes!=sizeof(VAProcFilterParameterBufferHDRToneMapping)) return false;
+   const VAProcFilterParameterBufferHDRToneMapping *hdr=(const void *)b->data;
+   return hdr->type==VAProcFilterHighDynamicRangeToneMapping &&
+          hdr->data.metadata_type==VAProcHighDynamicRangeMetadataHDR10 &&
+          hdr->data.metadata_size==sizeof(VAHdrMetaDataHDR10) && hdr->data.metadata;
 }
 
 static Status pipeline_caps(V c, VAContextID ctx, VABufferID *ids, unsigned count, VAProcPipelineCaps *caps) {
@@ -18,8 +44,8 @@ static Status pipeline_caps(V c, VAContextID ctx, VABufferID *ids, unsigned coun
    static VAProcColorStandardType colors[] = {VAProcColorStandardNone, VAProcColorStandardBT601,
                                              VAProcColorStandardBT709, VAProcColorStandardBT2020,
                                              VAProcColorStandardExplicit};
-   if (count)
-      return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
+   SESSION;
+   if (count && !hdr10_filter(s,ids,count)) return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
    *caps = (VAProcPipelineCaps){
       .pipeline_flags = VA_PROC_PIPELINE_FAST, .filter_flags = VA_FILTER_SCALING_FAST | VA_FILTER_SCALING_HQ,
       .input_color_standards = colors, .num_input_color_standards = sizeof colors / sizeof colors[0],
@@ -51,7 +77,10 @@ static Status scale_params(struct session *s, unsigned ctx, VABufferID *ids, int
        s->b[k].bytes == sizeof(VAProcPipelineParameterBuffer));
    const VAProcPipelineParameterBuffer *p = (void *)s->b[k].data;
    REQ(p->surface && p->surface <= VA_SLOTS && p->surface != v->target && s->valid[p->surface]);
-   REQ(!p->num_filters && !p->num_forward_references && !p->num_backward_references &&
+   bool tonemap=p->num_filters!=0;
+   if (tonemap && (v->input || !hdr10_filter(s,p->filters,p->num_filters)))
+      return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
+   REQ(!p->num_forward_references && !p->num_backward_references &&
        !p->rotation_state && !p->mirror_state && !p->num_additional_outputs &&
        !(p->pipeline_flags & ~VA_PROC_PIPELINE_FAST) &&
        (p->filter_flags == VA_FILTER_SCALING_DEFAULT || p->filter_flags == VA_FILTER_SCALING_FAST ||
@@ -90,6 +119,7 @@ static Status scale_params(struct session *s, unsigned ctx, VABufferID *ids, int
              out->colour_primaries == 1 && out->transfer_characteristics == 1 &&
              out->matrix_coefficients == 1 && in->color_range == VA_SOURCE_RANGE_REDUCED &&
              out->color_range == VA_SOURCE_RANGE_REDUCED && p->filter_flags != VA_FILTER_SCALING_FAST;
+   if (tonemap && !pq) return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
    if (!pq) {
       REQ(p->surface_color_standard == p->output_color_standard &&
           in->color_range == out->color_range && in->matrix_coefficients == out->matrix_coefficients &&

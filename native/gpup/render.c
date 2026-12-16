@@ -10,7 +10,7 @@
 #include "gen9_render.h"
 #include "xe2_render.h"
 
-enum { WIDTH=128, HEIGHT=96, ROW=WIDTH*4, SOURCE=UNIT, DEST=2*UNIT };
+enum { WIDTH=128, HEIGHT=96, ROW=WIDTH*4, VERTEX_PAGE=24576, SOURCE=UNIT, DEST=2*UNIT };
 struct intel_buf {
    unsigned width,height,bpp,depth,handle,tiling,compression,mocs_index,format;
    struct { uint64_t offset; } addr;
@@ -21,6 +21,7 @@ struct intel_bb {
    unsigned pos,handle,devid;
    uint64_t batch_offset, source, dest;
    uint8_t *mem;
+   unsigned vertex_count;
    bool triangle;
    bool scale, linear, p010_filter;
    const struct intel_buf *uv;
@@ -77,7 +78,7 @@ static uint64_t intel_bb_offset_reloc_with_delta(struct intel_bb *b,unsigned han
 }
 static void intel_bb_emit_reloc(struct intel_bb *b,unsigned h,unsigned r,unsigned w,
           unsigned delta,uint64_t addr) {
-   assert(h==b->handle && addr==b->batch_offset && delta<4096);
+   assert(h==b->handle && addr==b->batch_offset && (delta<4096 || (b->vertex_count && delta==VERTEX_PAGE)));
    uint64_t va=addr+delta;
    intel_bb_out(b,va);
    intel_bb_out(b,va>>32);
@@ -169,6 +170,44 @@ const uint32_t *gpup_3d_shape(struct gpu *g, const uint32_t *texture, uint32_t b
    unsigned bytes = emit_blit(g->mem, (uintptr_t)src, (uintptr_t)dst,
                               ROW, 32, WIDTH, HEIGHT, SHAPE, triangle);
    return run_hw(g, bytes / 4) ? NULL : dst;
+}
+
+const uint32_t *gpup_3d_draw(struct gpu *g, unsigned width, unsigned height,
+                            const uint32_t *texture, unsigned tex_w, unsigned tex_h,
+                            const struct gpup_vertex *vertices, unsigned count,
+                            uint32_t background, unsigned *stride) {
+   _Static_assert(sizeof(struct gpup_vertex)==VERTEX_SIZE && VERTEX_PAGE+4096<=SOURCE,
+                  "R16G16_SSCALED + R32G32_FLOAT");
+   if (!g || g->failed || g->pending || !vertices || !texture || !stride ||
+       !width || !height || width>3840 || height>2160 ||
+       !tex_w || tex_w>128 || !tex_h || tex_h>128 ||
+       !count || count%3 || count>4096/VERTEX_SIZE) return NULL;
+   unsigned pitch=(width*4+127)&~127u, tp=(tex_w*4+127)&~127u;
+   if (DEST+pitch*height>g->span) return NULL;
+   for (unsigned i=0;i<count;i++) {
+      const struct gpup_vertex *v=vertices+i;
+      if (v->x>width || v->y>height ||
+          !(v->u>=0 && v->u<=1 && v->v>=0 && v->v<=1)) return NULL;
+   }
+   uint8_t *base=g->mem;
+   uint32_t *dst=(void *)(base+DEST);
+   memcpy(base+VERTEX_PAGE,vertices,count*VERTEX_SIZE);
+   for (unsigned y=0;y<tex_h;y++)
+      memcpy(base+SOURCE+tp*y,texture+tex_w*y,tex_w*4);
+   for (unsigned i=0;i<pitch*height/4;i++) dst[i]=background;
+   memset(base,0,4096);
+   struct intel_bb b={.handle=1,.devid=0x7d67,.mem=base,.batch_offset=(uintptr_t)base,
+                      .source=(uintptr_t)base+SOURCE,.dest=(uintptr_t)dst,
+                      .triangle=true,.vertex_count=count};
+   struct intel_buf in={.width=tex_w,.height=tex_h,.handle=2,.bpp=32,.depth=32,.mocs_index=5,
+                        .addr.offset=b.source,.surface[0].stride=tp};
+   struct intel_buf out={.width=width,.height=height,.handle=3,.bpp=32,.depth=32,.mocs_index=5,
+                         .addr.offset=b.dest,.surface[0].stride=pitch};
+   _gen9_render_op(&b,&in,0,0,width,height,&out,0,0,NULL,NULL,
+                   gen12p71_render_copy,sizeof(gen12p71_render_copy));
+   if (run_hw(g,b.pos/4)) return NULL;
+   *stride=pitch;
+   return dst;
 }
 
 static int submit_planes(struct gpu *g, unsigned y, unsigned c) {
@@ -414,7 +453,7 @@ int gpup_draw_rect(struct gpu *g, const struct gpup_rect *r) {
    uint32_t sw = r->clear ? 16 : r->src_width, sh = r->clear ? 1 : r->src_height;
    uint32_t dw = r->dst_width, dh = r->dst_height;
    if (g->failed || g->pending || !sw || !sh || !dw || !dh || !r->width || !r->height ||
-       sw > 1024 || sh > 1024 || dw > 1024 || dh > 1024 ||
+       sw > 2048 || sh > 2048 || dw > 2048 || dh > 2048 ||
        r->x >= dw || r->y >= dh || r->width > dw-r->x || r->height > dh-r->y ||
        r->src > capacity || r->dst > capacity || (r->dst | r->src) % 64 ||
        ((dw+15)&~15u)*dh*4 > capacity-r->dst || (!r->clear && (((sw+15)&~15u)*sh*4 > capacity-r->src ||

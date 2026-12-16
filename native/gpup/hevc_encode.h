@@ -46,8 +46,7 @@ static Status hevc_params(struct session *s, VABufferID *ids, int n) {
          break;
       }
       case VAEncMiscParameterBufferType:
-         REQ(b->bytes>=sizeof(VAEncMiscParameterBuffer) &&
-             ((VAEncMiscParameterBuffer *)b->data)->type == VAEncMiscParameterTypeFrameRate);
+         REQ(rate_misc(&s->enc.rate,b));
          break;
       default: return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
       }
@@ -56,6 +55,7 @@ static Status hevc_params(struct session *s, VABufferID *ids, int n) {
 }
 
 #include "hevc_crop.h"
+#include "hevc_rate.h"
 #include "hevc_batch.h"
 static Status hevc_end(V c, struct session *s) {
    struct hevc_request *r=&s->enc.req;
@@ -88,6 +88,11 @@ static Status hevc_end(V c, struct session *s) {
        (s->enc.count && sl->slice_type==0 && !sl->num_ref_idx_l0_active_minus1 &&
         !sl->num_ref_idx_l1_active_minus1 && sl->ref_pic_list0[0].picture_id==s->enc.previous &&
         sl->ref_pic_list1[0].picture_id==s->enc.previous));
+   if (s->enc.rate.active) {
+      if (key) REQ(rate_pps(r));
+      qp=rate_target_qp(&s->enc.rate,w,h);
+      REQ(qp>=10 && qp<=51 && rate_slice(r,qp));
+   }
    bool extend=h==64;
    if (extend && key) REQ(extend_sps(r,w,h,8));
    REQ(p->coded_buf && p->coded_buf<SLOTS);
@@ -96,7 +101,7 @@ static Status hevc_end(V c, struct session *s) {
    if (!s->enc.hw) {
       const struct drm_state *drm=c->drm_state;
       REQ(drm && drm->fd>=0);
-      s->enc.hw=open_encoder(drm->fd,s->enc.width,extend?72:s->enc.height,qp,120,true,s->enc.tenbit);
+      s->enc.hw=open_encoder(drm->fd,s->enc.width,extend?72:s->enc.height,qp,120,ENC_HEVC,s->enc.tenbit);
       REQ(s->enc.hw);
    }
    struct gpup_encoder *e=s->enc.hw;
@@ -147,6 +152,7 @@ static Status hevc_end(V c, struct session *s) {
    *segment=(VACodedBufferSegment){.size=n+r->prefix_len,.buf=segment+1,.status=qp};
    memcpy(segment->buf,r->prefix,r->prefix_len);
    memcpy((uint8_t *)segment->buf+r->prefix_len,bytes,n);
+   if (s->enc.rate.active) rate_feedback(&s->enc.rate,qp,segment->size,key);
    e->frame++;
    s->enc.previous=p->decoded_curr_pic.picture_id;
    s->enc.count++;

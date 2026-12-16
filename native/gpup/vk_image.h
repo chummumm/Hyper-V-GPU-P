@@ -85,11 +85,11 @@ static VkResult d_CreateImage(VkDevice d, const VkImageCreateInfo *ci,
    if (a || ci->pNext || !image_supported(ci->format,ci->imageType,ci->tiling,ci->usage,ci->flags) ||
        ci->arrayLayers != 1 || ci->mipLevels != 1 || ci->samples != VK_SAMPLE_COUNT_1_BIT ||
        ci->extent.depth != 1 || ci->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED ||
-       !w || !h || w > 1024 || h > 1024 || w*h*4 > SLOT_BYTES) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+       !w || !h || w > 2048 || h > 2048 || w*h*4 > MAX_RESOURCE) return VK_ERROR_FORMAT_NOT_SUPPORTED;
    VkImage im = calloc(1, sizeof *im);
    if (!im) return VK_ERROR_OUT_OF_HOST_MEMORY;
    *im = (struct VkImage_T){.dev=d,.width=w,.height=h,.usage=ci->usage,.size=((w+15)&~15u)*4*h};
-   if (im->size > SLOT_BYTES) {
+   if (im->size > MAX_RESOURCE) {
       free(im);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
@@ -176,18 +176,60 @@ static void d_CmdBlitImage(VkCommandBuffer c,VkImage src,VkImageLayout sl,VkImag
                 .width=v.x-u.x,.height=v.y-u.y}};
    }
 }
-static void d_CmdCopyImageToBuffer(VkCommandBuffer c,VkImage src,VkImageLayout sl,VkBuffer dst,
-                                  uint32_t n,const VkBufferImageCopy *r) {
-   if (n!=1 || !record_image(c,src,VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !dst->mem ||
-       dst->dev!=src->dev || !(dst->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
-       (sl!=VK_IMAGE_LAYOUT_GENERAL && sl!=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) ||
-       !single_layer(r->imageSubresource) || r->bufferOffset%64 || r->bufferOffset>dst->size ||
-       r->bufferRowLength || r->bufferImageHeight || r->imageOffset.x || r->imageOffset.y ||
-       r->imageOffset.z || r->imageExtent.width!=src->width || r->imageExtent.height!=src->height ||
-       r->imageExtent.depth!=1 || src->width%16 || src->size > dst->size-r->bufferOffset) {
-      c->state = INVALID;
+// Full BGRA subresources. Dense aligned copies use the copy engine. If an
+// image has padding, sample only active texels so the padding stays intact.
+static void copy_pixels(VkCommandBuffer c, VkImage src, VkImage dst, VkImageLayout sl,
+                        VkImageLayout dl, uint32_t from, uint32_t to, uint32_t w, uint32_t h) {
+   unsigned size=((w+15)&~15u)*h*4;
+   if (from<to+size && to<from+size) {
+      c->state=INVALID;
       return;
    }
-   c->copies[c->count++] = (struct copy){.source=src,.before=sl,.src=src->offset,
-      .dst=dst->offset+r->bufferOffset,.size=src->size};
+   struct copy op={.source=src,.target=dst,.before=sl,.after=dl,.src=from,.dst=to,.size=size};
+   if (w%16) {
+      op.kind=DRAW;
+      op.rect=(struct gpup_rect){.src=from,.dst=to,.src_width=w,.src_height=h,.dst_width=w,
+                                  .dst_height=h,.width=w,.height=h};
+   }
+   c->copies[c->count++]=op;
+}
+static bool full_image(VkCommandBuffer c, VkImage im, VkImageLayout layout, bool read,
+                       VkImageSubresourceLayers layer, VkOffset3D off, VkExtent3D size) {
+   return record_image(c,im,read?VK_IMAGE_USAGE_TRANSFER_SRC_BIT:VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+          (layout==VK_IMAGE_LAYOUT_GENERAL ||
+           layout==(read?VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)) &&
+          single_layer(layer) && !off.x && !off.y && !off.z && size.width==im->width &&
+          size.height==im->height && size.depth==1;
+}
+static void copy_buffer_image(VkCommandBuffer c, VkImage im, VkImageLayout layout, VkBuffer buf,
+                              bool read, uint32_t n, const VkBufferImageCopy *r) {
+   if (n!=1 || !full_image(c,im,layout,read,r->imageSubresource,r->imageOffset,r->imageExtent) ||
+       !buf->mem || buf->dev!=im->dev ||
+       !(buf->usage & (read?VK_BUFFER_USAGE_TRANSFER_DST_BIT:VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) ||
+       r->bufferOffset%64 || r->bufferOffset>buf->size || im->size>buf->size-r->bufferOffset ||
+       (r->bufferRowLength?r->bufferRowLength:im->width)!=((im->width+15)&~15u) ||
+       (r->bufferImageHeight && r->bufferImageHeight<im->height)) {
+      c->state=INVALID;
+      return;
+   }
+   unsigned off=buf->offset+r->bufferOffset;
+   copy_pixels(c,read?im:NULL,read?NULL:im,layout,layout,read?im->offset:off,
+               read?off:im->offset,im->width,im->height);
+}
+static void d_CmdCopyImageToBuffer(VkCommandBuffer c,VkImage src,VkImageLayout sl,VkBuffer dst,
+                                   uint32_t n,const VkBufferImageCopy *r) {
+   copy_buffer_image(c,src,sl,dst,true,n,r);
+}
+static void d_CmdCopyBufferToImage(VkCommandBuffer c,VkBuffer src,VkImage dst,VkImageLayout dl,
+                                   uint32_t n,const VkBufferImageCopy *r) {
+   copy_buffer_image(c,dst,dl,src,false,n,r);
+}
+static void d_CmdCopyImage(VkCommandBuffer c,VkImage src,VkImageLayout sl,VkImage dst,VkImageLayout dl,
+                           uint32_t n,const VkImageCopy *r) {
+   if (n!=1 || !full_image(c,src,sl,true,r->srcSubresource,r->srcOffset,r->extent) ||
+       !full_image(c,dst,dl,false,r->dstSubresource,r->dstOffset,r->extent)) {
+      c->state=INVALID;
+      return;
+   }
+   copy_pixels(c,src,dst,sl,dl,src->offset,dst->offset,src->width,src->height);
 }

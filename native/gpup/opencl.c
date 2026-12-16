@@ -34,7 +34,8 @@ struct _cl_mem {
    dev_t dev;
    ino_t ino;
    cl_mem_flags flags;
-   bool acquired;
+   size_t bytes;
+   bool external, acquired;
 };
 struct _cl_program { OBJECT; cl_context ctx; };
 struct _cl_kernel {
@@ -200,12 +201,78 @@ static cl_int finish(cl_command_queue q) {
    return failed ? CL_OUT_OF_RESOURCES : CL_SUCCESS;
 }
 
+// The DRM allocation is rounded to UNIT. Access and kernel bounds use the
+// logical size requested by the caller, including non-page-aligned buffers.
+static int transfer_buffer(cl_mem m, size_t offset, size_t n, void *host, bool write) {
+   struct dma_buf_sync sync={.flags=DMA_BUF_SYNC_START | (write?DMA_BUF_SYNC_WRITE:DMA_BUF_SYNC_READ)};
+   void *base=mmap(NULL,m->frame.size,PROT_READ|(write?PROT_WRITE:0),MAP_SHARED,m->frame.prime,0);
+   if (base==MAP_FAILED) return -1;
+   int rc=ioctl(m->frame.prime,DMA_BUF_IOCTL_SYNC,&sync);
+   if (!rc) {
+      uint8_t *device=(uint8_t *)base+offset;
+      if (write) memcpy(device,host,n);
+      else memcpy(host,device,n);
+      sync.flags|=DMA_BUF_SYNC_END;
+      rc=ioctl(m->frame.prime,DMA_BUF_IOCTL_SYNC,&sync);
+   }
+   return munmap(base,m->frame.size) || rc;
+}
+
+static cl_mem new_buffer(cl_context ctx, cl_mem_flags flags, size_t bytes, void *host, cl_int *err) {
+   if (!ctx) return result(NULL,err,CL_INVALID_CONTEXT);
+   if (!bytes || bytes>DXGDRM_MAX_SIZE) return result(NULL,err,CL_INVALID_BUFFER_SIZE);
+   if (!!host!=!!(flags & CL_MEM_COPY_HOST_PTR))
+      return result(NULL,err,CL_INVALID_HOST_PTR);
+   cl_mem_flags access=flags & ~CL_MEM_COPY_HOST_PTR;
+   if (!access) flags|=CL_MEM_READ_WRITE;
+   else if (access!=CL_MEM_READ_ONLY && access!=CL_MEM_WRITE_ONLY && access!=CL_MEM_READ_WRITE)
+      return result(NULL,err,CL_INVALID_VALUE);
+   cl_mem m=calloc(1,sizeof *m);
+   if (!m) return result(NULL,err,CL_OUT_OF_HOST_MEMORY);
+   pthread_mutex_lock(&ctx->lock);
+   if (acquire_frame(&ctx->gpu,&m->frame,(bytes+UNIT-1)&~(size_t)(UNIT-1),-1) ||
+       (host && transfer_buffer(m,0,bytes,host,true))) {
+      release_frame(&ctx->gpu,&m->frame);
+      pthread_mutex_unlock(&ctx->lock);
+      free(m);
+      return result(NULL,err,CL_MEM_OBJECT_ALLOCATION_FAILURE);
+   }
+   m->table=&dispatch;
+   atomic_init(&m->refs,1);
+   retain_context(ctx);
+   m->ctx=ctx;
+   m->flags=flags;
+   m->bytes=bytes;
+   m->acquired=true;
+   m->next=ctx->buffers;
+   ctx->buffers=m;
+   pthread_mutex_unlock(&ctx->lock);
+   return result(m,err,CL_SUCCESS);
+}
+
+static cl_int memory_info(cl_mem m, cl_mem_info id, size_t cap, void *out, size_t *len) {
+   if (!m) return CL_INVALID_MEM_OBJECT;
+   switch (id) {
+   case CL_MEM_TYPE: VALUE(cl_mem_object_type,CL_MEM_OBJECT_BUFFER);
+   case CL_MEM_FLAGS: VALUE(cl_mem_flags,m->flags);
+   case CL_MEM_SIZE: VALUE(size_t,m->bytes);
+   case CL_MEM_CONTEXT: VALUE(cl_context,m->ctx);
+   case CL_MEM_REFERENCE_COUNT: VALUE(cl_uint,atomic_load(&m->refs));
+   case CL_MEM_HOST_PTR: VALUE(void *,NULL);
+   case CL_MEM_ASSOCIATED_MEMOBJECT: VALUE(cl_mem,NULL);
+   case CL_MEM_OFFSET: VALUE(size_t,0);
+   case CL_MEM_MAP_COUNT: VALUE(cl_uint,0);
+   default: return CL_INVALID_VALUE;
+   }
+}
+
 // One binding per live DMA-BUF. Refuse aliases so a second import cannot
 // modify a decoder-owned reference or bypass external ownership tracking.
 static cl_mem import_buffer(cl_context ctx, const cl_mem_properties *props, cl_mem_flags flags,
                             size_t bytes, void *host, cl_int *err) {
    if (!ctx) return result(NULL, err, CL_INVALID_CONTEXT);
-   if (!props || *props != CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR ||
+   if (!props || !*props) return new_buffer(ctx,flags,bytes,host,err);
+   if (*props != CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR ||
        props[1] > INT_MAX || props[2]) return result(NULL, err, CL_INVALID_PROPERTY);
    if (!bytes || bytes > DXGDRM_MAX_SIZE || bytes % UNIT)
       return result(NULL, err, CL_INVALID_BUFFER_SIZE);
@@ -239,6 +306,8 @@ static cl_mem import_buffer(cl_context ctx, const cl_mem_properties *props, cl_m
    retain_context(ctx);
    m->ctx = ctx;
    m->flags = flags;
+   m->external = true;
+   m->bytes = bytes;
    m->dev = st.st_dev;
    m->ino = st.st_ino;
    m->next = ctx->buffers;
@@ -264,6 +333,29 @@ static bool member(cl_context ctx, cl_mem m) {
       if (it == m) return true;
    return false;
 }
+static cl_int host_io(cl_command_queue q, cl_mem m, size_t offset, size_t n, void *host,
+                      cl_uint nw, const cl_event *wait, cl_event *event, bool write) {
+   if (!q) return CL_INVALID_COMMAND_QUEUE;
+   if (nw || wait || event) return CL_INVALID_OPERATION;
+   cl_context ctx=q->ctx;
+   cl_int rc=CL_SUCCESS;
+   pthread_mutex_lock(&ctx->lock);
+   if (!member(ctx,m)) rc=CL_INVALID_MEM_OBJECT;
+   // External frames use tiled video layouts and explicit ownership.
+   if (!rc && m->external) rc=CL_INVALID_OPERATION;
+   if (!rc && (!host || !n || offset>m->bytes || n>m->bytes-offset)) rc=CL_INVALID_VALUE;
+   if (!rc && (ctx->gpu.failed || transfer_buffer(m,offset,n,host,write))) rc=CL_OUT_OF_RESOURCES;
+   pthread_mutex_unlock(&ctx->lock);
+   return rc;
+}
+static cl_int read_buffer(cl_command_queue q, cl_mem m, cl_bool blocking, size_t offset, size_t n,
+                          void *dst, cl_uint nw, const cl_event *wait, cl_event *event) {
+   return host_io(q,m,offset,n,dst,nw,wait,event,false);
+}
+static cl_int write_buffer(cl_command_queue q, cl_mem m, cl_bool blocking, size_t offset, size_t n,
+                           const void *src, cl_uint nw, const cl_event *wait, cl_event *event) {
+   return host_io(q,m,offset,n,(void *)src,nw,wait,event,true);
+}
 static cl_int ownership(cl_command_queue q, cl_uint n, const cl_mem *objects, bool acquire) {
    if (!q) return CL_INVALID_COMMAND_QUEUE;
    if (!n || !objects) return CL_INVALID_VALUE;
@@ -272,7 +364,7 @@ static cl_int ownership(cl_command_queue q, cl_uint n, const cl_mem *objects, bo
    pthread_mutex_lock(&ctx->lock);
    for (cl_uint i = 0; i < n && !rc; i++) {
       if (!member(ctx, objects[i])) rc = CL_INVALID_MEM_OBJECT;
-      else if (objects[i]->acquired == acquire) rc = CL_INVALID_OPERATION;
+      else if (!objects[i]->external || objects[i]->acquired == acquire) rc = CL_INVALID_OPERATION;
       for (cl_uint j = 0; j < i; j++)
          if (objects[i] == objects[j]) rc = CL_INVALID_VALUE;
    }
@@ -358,10 +450,10 @@ static cl_int enqueue(cl_command_queue q, cl_kernel k, cl_uint dims, const size_
    cl_int rc = CL_SUCCESS;
    if (!member(ctx, src) || !member(ctx, dst)) rc = CL_INVALID_MEM_OBJECT;
    else if (src == dst || !src->acquired || !dst->acquired ||
-            src->flags == CL_MEM_WRITE_ONLY || dst->flags == CL_MEM_READ_ONLY)
+            (src->flags & CL_MEM_WRITE_ONLY) || (dst->flags & CL_MEM_READ_ONLY))
       rc = CL_INVALID_OPERATION;
-   else if (!k->args[0] || k->args[0] > src->frame.size/4 ||
-            k->args[0] > dst->frame.size/4 || k->args[1] > k->args[0])
+   else if (!k->args[0] || k->args[0] > src->bytes/4 ||
+            k->args[0] > dst->bytes/4 || k->args[1] > k->args[0])
       rc = CL_INVALID_ARG_VALUE;
    else if (compute_plane(&ctx->gpu, src->frame.addr, dst->frame.addr, k->args, *global/1024))
       rc = CL_OUT_OF_RESOURCES;
@@ -394,6 +486,8 @@ static const cl_icd_dispatch dispatch = {
    .clCreateContext = new_context, .clRetainContext = retain_context, .clReleaseContext = release_context,
    .clCreateCommandQueue = new_queue, .clCreateCommandQueueWithProperties = queue_props,
    .clRetainCommandQueue = retain_queue, .clReleaseCommandQueue = release_queue,
+   .clCreateBuffer = new_buffer, .clGetMemObjectInfo = memory_info,
+   .clEnqueueReadBuffer = read_buffer, .clEnqueueWriteBuffer = write_buffer,
    .clCreateBufferWithProperties = import_buffer, .clRetainMemObject = retain_memory,
    .clReleaseMemObject = release_memory, .clCreateProgramWithBuiltInKernels = builtin,
    .clRetainProgram = retain_program, .clReleaseProgram = release_program,

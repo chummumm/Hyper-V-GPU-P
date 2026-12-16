@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #define CALL(fn) do { VkResult rc = (fn); if (rc != VK_SUCCESS) { \
    fprintf(stderr, "%s failed (%d)\n", #fn, rc); exit(1); } } while (0)
-enum { CAPACITY = 1 << 20 };
+enum { CAPACITY = 8 << 20 };
 int main(void) {
    setbuf(stdout, NULL);
    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -56,7 +56,7 @@ int main(void) {
    VkCommandPoolCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
    VkCommandPool pool;
    CALL(vkCreateCommandPool(dev, &pc, NULL, &pool));
-   const VkBufferCopy tests[] = {{0,0,64}, {64,128,4352}, {4096,65536,49152}, {0,0,CAPACITY}};
+   const VkBufferCopy tests[] = {{0,0,64}, {64,128,4352}, {4096,65536,49152}, {0,0,1<<20}, {0,0,CAPACITY}};
    for (unsigned i = 0; i < sizeof tests/sizeof tests[0]; i++) {
       VkCommandBufferAllocateInfo ac = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
                                          .commandPool = pool, .commandBufferCount = 1};
@@ -180,6 +180,67 @@ int main(void) {
    for (unsigned i=0; i<2; i++) {
       vkDestroyImage(dev,im[i],NULL);
       vkFreeMemory(dev,mem[i],NULL);
+   }
+   const VkExtent3D sizes[]={{93,53,1},{854,480,1},{1366,768,1},{1920,1080,1}};
+   for (unsigned pass=0;pass<sizeof sizes/sizeof *sizes;pass++) {
+      VkExtent3D d=sizes[pass];
+      unsigned row=(d.width+15)&~15u;
+      for (unsigned i=0;i<2;i++) {
+         VkImageCreateInfo ic={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
+            .format=VK_FORMAT_B8G8R8A8_UNORM,.extent=d,.mipLevels=1,.arrayLayers=1,
+            .samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,
+            .usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+         CALL(vkCreateImage(dev,&ic,NULL,&im[i]));
+         VkMemoryRequirements req;
+         vkGetImageMemoryRequirements(dev,im[i],&req);
+         VkMemoryAllocateInfo mc={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req.size};
+         CALL(vkAllocateMemory(dev,&mc,NULL,&mem[i]));
+         CALL(vkBindImageMemory(dev,im[i],mem[i],0));
+         barriers[i].image=im[i];
+      }
+      VkCommandBufferAllocateInfo ac={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                      .commandPool=pool,.commandBufferCount=1};
+      VkCommandBuffer cmd;
+      CALL(vkAllocateCommandBuffers(dev,&ac,&cmd));
+      VkCommandBufferBeginInfo bi={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      CALL(vkBeginCommandBuffer(cmd,&bi));
+      vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           0,0,NULL,0,NULL,2,barriers);
+      VkBufferImageCopy cp={.imageSubresource=layers,.imageExtent=d,.bufferOffset=128,.bufferRowLength=row};
+      vkCmdCopyBufferToImage(cmd,buffer[0],im[0],VK_IMAGE_LAYOUT_GENERAL,1,&cp);
+      VkImageCopy copy={.srcSubresource=layers,.dstSubresource=layers,.extent=d};
+      for (unsigned i=0;i<2;i++) {
+         VkImageMemoryBarrier ready=barriers[i];
+         ready.oldLayout=ready.newLayout;
+         ready.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+         ready.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0,0,NULL,0,NULL,1,&ready);
+         if (!i) vkCmdCopyImage(cmd,im[0],VK_IMAGE_LAYOUT_GENERAL,im[1],VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+      }
+      cp.bufferOffset=64;
+      vkCmdCopyImageToBuffer(cmd,im[1],VK_IMAGE_LAYOUT_GENERAL,buffer[1],1,&cp);
+      CALL(vkEndCommandBuffer(cmd));
+      VkSubmitInfo info={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cmd};
+      for (unsigned j=0;j<CAPACITY/4;j++) ((uint32_t*)ptr[0])[j]=j*0x1354abcdu+pass;
+      memset(ptr[1],0x7a,CAPACITY);
+      CALL(vkQueueSubmit(q,1,&info,VK_NULL_HANDLE));
+      CALL(vkQueueWaitIdle(q));
+      for (unsigned j=0;j<CAPACITY/4;j++) {
+         unsigned pixel=j-16;
+         uint32_t expected=pixel<row*d.height && pixel%row<d.width ?
+            ((uint32_t*)ptr[0])[pixel+32]:0x7a7a7a7a;
+         if (((uint32_t*)ptr[1])[j]!=expected) {
+            fprintf(stderr,"round-trip pass=%u pixel=%u mismatch\n",pass,j);
+            return 10;
+         }
+      }
+      printf("BGRA upload+copy+download %ux%u row=%u guards+pixels exact\n",d.width,d.height,row);
+      vkFreeCommandBuffers(dev,pool,1,&cmd);
+      for (unsigned i=0;i<2;i++) {
+         vkDestroyImage(dev,im[i],NULL);
+         vkFreeMemory(dev,mem[i],NULL);
+      }
    }
    vkDestroyCommandPool(dev, pool, NULL);
    for (unsigned i = 0; i < 2; i++) {

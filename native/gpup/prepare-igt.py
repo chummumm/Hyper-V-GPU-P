@@ -46,6 +46,14 @@ def replace_exact(token, replacement, count=1):
     assert out.count(token) == count
     out = out.replace(token, replacement)
 
+# A caller-supplied triangle list uses a dedicated vertex page, separate
+# from the fixed three vertices produced by the IGT texture copy path.
+replace_exact('offset, ibb->batch_offset);',
+              'ibb->vertex_count ? VERTEX_PAGE : offset, ibb->batch_offset);')
+replace_exact('intel_bb_out(ibb, 3 * VERTEX_SIZE);',
+              'intel_bb_out(ibb, (ibb->vertex_count ? ibb->vertex_count : 3) * VERTEX_SIZE);')
+replace_exact('intel_bb_out(ibb, 3);\t/* vertex count */',
+              'intel_bb_out(ibb, ibb->vertex_count ? ibb->vertex_count : 3);')
 # Center the 8-bit fractional sample bin for bilinear P010.
 replace_exact("u.f = f / total;", "u.f = (f + (ibb->p010_filter ? 1.0f/512 : 0.0f)) / total;")
 replace_exact('gen4_surface_format(buf->bpp, buf->depth)',

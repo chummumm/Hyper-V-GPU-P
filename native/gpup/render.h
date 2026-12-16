@@ -9,6 +9,13 @@ struct gpu *gpup_3d_open(int fd, uint32_t output_bytes);
 int gpup_3d_close(struct gpu *g);
 int gpup_3d_queue(struct gpu *g);
 const uint32_t *gpup_3d_shape(struct gpu *g, const uint32_t *texture, uint32_t bg, bool triangle);
+// One textured triangle list. Coordinates are pixel edges. Texture coordinates
+// are normalized. The returned stride and output allocation are in bytes.
+struct gpup_vertex { uint16_t x,y; float u,v; };
+const uint32_t *gpup_3d_draw(struct gpu *g, unsigned width, unsigned height,
+                            const uint32_t *texture, unsigned tex_w, unsigned tex_h,
+                            const struct gpup_vertex *vertices, unsigned count,
+                            uint32_t background, unsigned *stride);
 const uint8_t *gpup_3d_sample(struct gpu *g, int prime, unsigned size, unsigned pitch,
                                unsigned uv, unsigned width, unsigned height, bool p010);
 

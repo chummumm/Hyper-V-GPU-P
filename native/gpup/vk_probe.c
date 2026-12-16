@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #include "transfer.h"
 
-enum { SLOT_BYTES = 1 << 20, SLOT_COUNT = 8, ARENA = SLOT_BYTES * SLOT_COUNT, MAX_COPIES = 64 };
+enum { SLOT_BYTES = 1 << 20, SLOT_COUNT = 32, MAX_RESOURCE = 16 * SLOT_BYTES, ARENA = SLOT_BYTES * SLOT_COUNT, MAX_COPIES = 64 };
 struct VkPhysicalDevice_T { VK_LOADER_DATA dispatch; };
 struct VkInstance_T {
    VK_LOADER_DATA dispatch;
@@ -25,7 +25,7 @@ struct VkDevice_T {
    unsigned occupied;
    bool lost;
 };
-struct VkDeviceMemory_T { VkDevice dev; uint32_t base, size; bool mapped; };
+struct VkDeviceMemory_T { VkDevice dev; uint32_t base, size, slots; bool mapped; };
 struct VkBuffer_T { VkDevice dev; VkDeviceMemory mem; uint32_t size, offset; VkBufferUsageFlags usage; };
 struct VkCommandPool_T { VkDevice dev; VkCommandBuffer head; };
 struct copy {
@@ -91,7 +91,7 @@ static void d_GetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDevicePr
       .apiVersion = VK_API_VERSION_1_0, .driverVersion = VK_MAKE_VERSION(0, 1, 0),
       .vendorID = 0x8086, .deviceID = 0x7d67, .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
       .deviceName = "Intel 7D67 GPU-P (experimental offscreen probe)",
-      .limits = {.maxImageDimension2D = 1024, .maxImageArrayLayers = 1, .maxMemoryAllocationCount = SLOT_COUNT, .minMemoryMapAlignment = 64,
+      .limits = {.maxImageDimension2D = 2048, .maxImageArrayLayers = 1, .maxMemoryAllocationCount = SLOT_COUNT, .minMemoryMapAlignment = 64,
                  .nonCoherentAtomSize = 64, .bufferImageGranularity = 64,
                  .optimalBufferCopyOffsetAlignment = 64}
    };
@@ -122,8 +122,8 @@ static VkResult d_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice p, VkF
    VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *out) {
    *out = (VkImageFormatProperties){0};
    if (!image_supported(f,t,tiling,usage,flags)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   *out = (VkImageFormatProperties){.maxExtent={1024,1024,1}, .maxMipLevels=1,
-          .maxArrayLayers=1,.sampleCounts=VK_SAMPLE_COUNT_1_BIT,.maxResourceSize=SLOT_BYTES};
+   *out = (VkImageFormatProperties){.maxExtent={2048,2048,1}, .maxMipLevels=1,
+          .maxArrayLayers=1,.sampleCounts=VK_SAMPLE_COUNT_1_BIT,.maxResourceSize=MAX_RESOURCE};
    return VK_SUCCESS;
 }
 static void d_GetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice p, VkFormat f, VkImageType t,
@@ -164,21 +164,25 @@ static void d_GetDeviceQueue(VkDevice d, uint32_t family, uint32_t idx, VkQueue 
 }
 static VkResult d_AllocateMemory(VkDevice d, const VkMemoryAllocateInfo *ci,
                                  const VkAllocationCallbacks *a, VkDeviceMemory *out) {
-   if (a || ci->memoryTypeIndex || !ci->allocationSize || ci->allocationSize > SLOT_BYTES)
+   if (a || ci->memoryTypeIndex || !ci->allocationSize || ci->allocationSize > MAX_RESOURCE)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   unsigned i = 0;
-   while (i < SLOT_COUNT && (d->occupied & (1u << i))) i++;
-   if (i == SLOT_COUNT) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   // Contiguous 1 MiB spans. Keep the whole device arena resident and
+   // reject allocation requests that cannot fit without compaction.
+   unsigned n=(ci->allocationSize+SLOT_BYTES-1)/SLOT_BYTES;
+   uint32_t mask=(1u<<n)-1;
+   unsigned i=0;
+   while (i<=SLOT_COUNT-n && (d->occupied & (mask<<i))) i++;
+   if (i>SLOT_COUNT-n) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    VkDeviceMemory m = calloc(1, sizeof *m);
    if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
-   d->occupied |= 1u << i;
-   *m = (struct VkDeviceMemory_T){.dev = d, .base = i * SLOT_BYTES, .size = ci->allocationSize};
+   d->occupied |= mask << i;
+   *m = (struct VkDeviceMemory_T){.dev = d, .base = i * SLOT_BYTES, .size = ci->allocationSize, .slots = mask << i};
    *out = m;
    return VK_SUCCESS;
 }
 static void d_FreeMemory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
    if (!m) return;
-   d->occupied &= ~(1u << (m->base / SLOT_BYTES));
+   d->occupied &= ~m->slots;
    free(m);
 }
 static VkResult d_MapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSize off, VkDeviceSize size,
@@ -192,7 +196,7 @@ static VkResult d_MapMemory(VkDevice d, VkDeviceMemory m, VkDeviceSize off, VkDe
 static void d_UnmapMemory(VkDevice d, VkDeviceMemory m) { m->mapped = false; }
 static VkResult d_CreateBuffer(VkDevice d, const VkBufferCreateInfo *ci,
                                const VkAllocationCallbacks *a, VkBuffer *out) {
-   if (a || ci->flags || !ci->size || ci->size > SLOT_BYTES ||
+   if (a || ci->flags || !ci->size || ci->size > MAX_RESOURCE ||
        ci->usage & ~(VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT))
       return VK_ERROR_FEATURE_NOT_PRESENT;
    *out = calloc(1, sizeof **out);
@@ -332,6 +336,7 @@ static PFN_vkVoidFunction d_GetDeviceProcAddr(VkDevice d, const char *name) {
    ENTRY(CmdCopyBuffer); ENTRY(EndCommandBuffer); ENTRY(QueueSubmit);
    ENTRY(CreateImage); ENTRY(DestroyImage); ENTRY(GetImageMemoryRequirements); ENTRY(BindImageMemory);
    ENTRY(CmdPipelineBarrier); ENTRY(CmdClearColorImage); ENTRY(CmdBlitImage); ENTRY(CmdCopyImageToBuffer);
+   ENTRY(CmdCopyBufferToImage); ENTRY(CmdCopyImage);
    ENTRY(CreateFence); ENTRY(DestroyFence); ENTRY(ResetFences); ENTRY(GetFenceStatus); ENTRY(WaitForFences);
    ENTRY(QueueWaitIdle); ENTRY(DeviceWaitIdle);
    return NULL;

@@ -36,12 +36,51 @@ static int draw(struct gpu *g, bool triangle) {
    return mismatches!=0;
 }
 
+static int draw_list(struct gpu *g, unsigned w, unsigned h) {
+   const uint32_t bg=0x12345678;
+   uint32_t pixels[64*64];
+   for (int y=0;y<64;y++)
+      for (int x=0;x<64;x++) pixels[y*64+x]=color(x,y);
+   unsigned stride=0;
+   // Two triangles share a diagonal. A third overlaps them with a
+   // mirrored, 1:1 sampled texture. Use even triangle dimensions whose
+   // reduced ratio has one even term so no sample lies on its hypotenuse.
+   unsigned x0=w/4,y0=h/4;
+   struct gpup_vertex verts[]={
+      {w-1,h-1,.25f,.25f},{1,h-1,.25f,.25f},{1,1,.25f,.25f},
+      {1,1,.25f,.25f},{w-1,1,.25f,.25f},{w-1,h-1,.25f,.25f},
+      {x0+64,y0+48,0,.75f},{x0,y0+48,1,.75f},{x0,y0,1,0},
+   };
+   if (gpup_3d_draw(g,w,h,pixels,64,64,verts,10,bg,&stride) ||
+       gpup_3d_draw(g,w,h,pixels,64,64,verts,342,bg,&stride) ||
+       gpup_3d_draw(g,w,h,pixels,129,64,verts,9,bg,&stride)) return 1;
+   const uint32_t *p=gpup_3d_draw(g,w,h,pixels,64,64,verts,9,bg,&stride);
+   if (!p || stride!=((w*4+127)&~127u)) return 1;
+   unsigned bad=0, guard=0, overlap=0;
+   for (unsigned y=0;y<h;y++)
+      for (unsigned x=0;x<stride/4;x++) {
+         uint32_t want=x>=1 && x<w-1 && y>=1 && y<h-1 ? color(16,16) : bg;
+         unsigned u=x-x0, v=y-y0;
+         if (u<64 && v<48 && (u*2+1)*48 < (v*2+1)*64) {
+            want=color(63-u,v);
+            overlap++;
+         }
+         if (p[y*(stride/4)+x]!=want) {
+            if (x>=w) guard++;
+            else bad++;
+         }
+      }
+   printf("3D list %ux%u pixels=%u overlap=%u bad=%u guard=%u\n",w,h,w*h,overlap,bad,guard);
+   return bad || guard || overlap!=1536;
+}
+
 int main(int argc, char **argv) {
    bool p010 = argc == 9 && !strcmp(argv[2], "p010");
    bool video = p010 || (argc == 9 && !strcmp(argv[2], "nv12"));
    if (argc != 3 && !video)
       return 2;
    unsigned size = video ? strtoul(argv[4], NULL, 10) : WIDTH * HEIGHT * 4;
+   if (!strcmp(argv[2],"list")) size=3840*2160*4;
    int fd = open(argv[1], O_RDWR | O_CLOEXEC);
    if (fd < 0)
       return 3;
@@ -63,6 +102,11 @@ int main(int argc, char **argv) {
                rc = 5;
          }
       }
+   } else if (!strcmp(argv[2],"list")) {
+      static const unsigned sizes[][2]={{128,96},{854,480},{1366,768},{1920,1080},{3840,2160}};
+      rc=0;
+      for (unsigned i=0;!rc && i<sizeof sizes/sizeof *sizes;i++)
+         rc=draw_list(g,sizes[i][0],sizes[i][1]);
    } else if (!strcmp(argv[2], "queue")) {
       rc = gpup_3d_queue(g);
       if (!rc)

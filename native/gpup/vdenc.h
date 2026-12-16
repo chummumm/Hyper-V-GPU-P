@@ -286,7 +286,8 @@ static unsigned encode_batch(struct gpup_encoder *e, uintptr_t input) {
    return dw-storage;
 }
 
-static struct gpup_encoder *open_encoder(int fd, unsigned w, unsigned h, unsigned qp, unsigned gop, bool hevc, bool tenbit) {
+enum enc_codec { ENC_AVC, ENC_HEVC, ENC_AV1 };
+static struct gpup_encoder *open_encoder(int fd, unsigned w, unsigned h, unsigned qp, unsigned gop, enum enc_codec codec, bool tenbit) {
    if (w<128 || w>3840 || w%16 || h<64 || h>2160 || h%2 || qp<10 || qp>51 || !gop || gop>120)
       return NULL;
    struct gpup_encoder *e=calloc(1,sizeof *e);
@@ -302,7 +303,7 @@ static struct gpup_encoder *open_encoder(int fd, unsigned w, unsigned h, unsigne
    e->ds_pitch=align_to(e->ds_w,128);
    e->ds_size=align_to(e->ds_pitch*e->ds_h*3/2,UNIT);
    unsigned span=ENC_SOURCE+3*e->surface+2*e->ds_size+UNIT+ENC_OUTPUT;
-   if (hevc) {
+   if (codec!=ENC_AVC) {
       unsigned cols=(w+63)/64, rows=(h+63)/64;
       e->ds8_pitch=align_to(cols*8,128);
       e->ds8_size=align_to(e->ds8_pitch*e->ds_h*3/2,UNIT);
@@ -313,12 +314,14 @@ static struct gpup_encoder *open_encoder(int fd, unsigned w, unsigned h, unsigne
       e->mv_size=align_to(w/16*((h+15)/16)*128,UNIT);
    }
    span+=2*e->mv_size;
+   // Keep both LAST and GOLDEN live while reconstructing the next frame.
+   if (codec==ENC_AV1) span+=e->surface+e->ds_size+e->ds8_size+e->mv_size;
    if (init_hw(&e->gpu,fd,span,1)) { free(e); return NULL; }
    return e;
 }
 
 struct gpup_encoder *gpup_encode_open(int fd, unsigned w, unsigned h, unsigned qp, unsigned gop) {
-   return open_encoder(fd,w,h,qp,gop,false,false);
+   return open_encoder(fd,w,h,qp,gop,ENC_AVC,false);
 }
 
 int gpup_encode_framerate(struct gpup_encoder *e, unsigned num, unsigned den) {

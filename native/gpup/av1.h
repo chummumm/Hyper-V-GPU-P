@@ -33,6 +33,45 @@ static void av1_init_cdf(uintptr_t base) {
    }
 }
 
+static void av1_external_lines(struct GFX125_AVP_PIPE_BUF_ADDR_STATE *buf, uintptr_t scratch,
+                               struct GFX125_MEMORYADDRESSATTRIBUTES sys) {
+#define LINE(field, num) buf->field##Address = scratch + AV1_LINE*(num); buf->field##AddressAttributes = sys
+   LINE(BitstreamLineRowstoreBuffer, 0);
+   LINE(BitstreamTileLineRowstoreBuffer, 1);
+   LINE(IntraPredictionLineRowstoreBuffer, 2);
+   LINE(IntraPredictionTileLineRowstoreBuffer, 3);
+   LINE(SpatialMotionVectorLineBuffer, 4);
+   LINE(SpatialMotionVectorTileLineBuffer, 5);
+   LINE(LoopRestorationMetaTileColumnBuffer, 6);
+   LINE(LoopRestorationFilterTileLineYBuffer, 7);
+   LINE(LoopRestorationFilterTileLineUBuffer, 8);
+   LINE(LoopRestorationFilterTileLineVBuffer, 9);
+   LINE(DeblockerFilterLineYBuffer, 10);
+   LINE(DeblockerFilterLineUBuffer, 11);
+   LINE(DeblockerFilterLineVBuffer, 12);
+   LINE(DeblockerFilterTileLineYBuffer, 13);
+   LINE(DeblockerFilterTileLineUBuffer, 14);
+   LINE(DeblockerFilterTileLineVBuffer, 15);
+   LINE(DeblockerFilterTileColumnYBuffer, 16);
+   LINE(DeblockerFilterTileColumnUBuffer, 17);
+   LINE(DeblockerFilterTileColumnVBuffer, 18);
+   LINE(CDEFFilterLineBuffer, 19);
+   LINE(CDEFFilterTileLineBuffer, 20);
+   LINE(CDEFFilterTileColumnBuffer, 21);
+   LINE(CDEFFilterMetaTileLineBuffer, 22);
+   LINE(CDEFFilterMetaTileColumnBuffer, 23);
+   LINE(CDEFFilterTopLeftCornerBuffer, 24);
+   LINE(SuperResTileColumnYBuffer, 25);
+   LINE(SuperResTileColumnUBuffer, 26);
+   LINE(SuperResTileColumnVBuffer, 27);
+   LINE(LoopRestorationFilterTileColumnYBuffer, 28);
+   LINE(LoopRestorationFilterTileColumnUBuffer, 29);
+   LINE(LoopRestorationFilterTileColumnVBuffer, 30);
+   LINE(DecodedFrameStatusErrorBuffer, 31);
+   LINE(DecodedBlockDataStreamoutBuffer, 32);
+#undef LINE
+}
+
 static unsigned av1_decode(struct session *s, const VADecPictureParameterBufferAV1 *p,
                            const VASliceParameterBufferAV1 *sl) {
    const __typeof__(p->pic_info_fields.bits) f = p->pic_info_fields.bits;
@@ -126,7 +165,6 @@ static unsigned av1_decode(struct session *s, const VADecPictureParameterBufferA
            ss.SurfaceFormat = s->tenbit ? AVP_P010 : AVP_PLANAR_420_8;
            ss.SurfacePitchMinus1 = s->pitch - 1;
            ss.YOffsetforUCb = s->uv);
-#define LINE(field, num) buf.field##Address = scratch + AV1_LINE*(num); buf.field##AddressAttributes = sys
    EMIT(AVP_PIPE_BUF_ADDR_STATE, buf,
         buf.DecodedOutputFrameBufferAddress = surf_addr(s, s->target);
         buf.DecodedOutputFrameBufferAddressAttributes = tile;
@@ -145,39 +183,7 @@ static unsigned av1_decode(struct session *s, const VADecPictureParameterBufferA
         buf.CDFTablesBackwardAdaptationBufferAddressAttributes = sys;
         buf.AV1SegmentIDReadBufferAddressAttributes = sys;
         buf.AV1SegmentIDWriteBufferAddressAttributes = sys;
-        LINE(BitstreamLineRowstoreBuffer, 0);
-        LINE(BitstreamTileLineRowstoreBuffer, 1);
-        LINE(IntraPredictionLineRowstoreBuffer, 2);
-        LINE(IntraPredictionTileLineRowstoreBuffer, 3);
-        LINE(SpatialMotionVectorLineBuffer, 4);
-        LINE(SpatialMotionVectorTileLineBuffer, 5);
-        LINE(LoopRestorationMetaTileColumnBuffer, 6);
-        LINE(LoopRestorationFilterTileLineYBuffer, 7);
-        LINE(LoopRestorationFilterTileLineUBuffer, 8);
-        LINE(LoopRestorationFilterTileLineVBuffer, 9);
-        LINE(DeblockerFilterLineYBuffer, 10);
-        LINE(DeblockerFilterLineUBuffer, 11);
-        LINE(DeblockerFilterLineVBuffer, 12);
-        LINE(DeblockerFilterTileLineYBuffer, 13);
-        LINE(DeblockerFilterTileLineUBuffer, 14);
-        LINE(DeblockerFilterTileLineVBuffer, 15);
-        LINE(DeblockerFilterTileColumnYBuffer, 16);
-        LINE(DeblockerFilterTileColumnUBuffer, 17);
-        LINE(DeblockerFilterTileColumnVBuffer, 18);
-        LINE(CDEFFilterLineBuffer, 19);
-        LINE(CDEFFilterTileLineBuffer, 20);
-        LINE(CDEFFilterTileColumnBuffer, 21);
-        LINE(CDEFFilterMetaTileLineBuffer, 22);
-        LINE(CDEFFilterMetaTileColumnBuffer, 23);
-        LINE(CDEFFilterTopLeftCornerBuffer, 24);
-        LINE(SuperResTileColumnYBuffer, 25);
-        LINE(SuperResTileColumnUBuffer, 26);
-        LINE(SuperResTileColumnVBuffer, 27);
-        LINE(LoopRestorationFilterTileColumnYBuffer, 28);
-        LINE(LoopRestorationFilterTileColumnUBuffer, 29);
-        LINE(LoopRestorationFilterTileColumnVBuffer, 30);
-        LINE(DecodedFrameStatusErrorBuffer, 31);
-        LINE(DecodedBlockDataStreamoutBuffer, 32);
+        av1_external_lines(&buf,scratch,sys);
         buf.OriginalUncompressedPictureSourceBufferAddressAttributes = sys;
         buf.DownscaledUncompressedPictureSourceBufferAddressAttributes = sys;
         buf.TileSizeStreamoutBufferAddressAttributes = sys;
@@ -187,7 +193,6 @@ static unsigned av1_decode(struct session *s, const VADecPictureParameterBufferA
         buf.SSETileLineReadWriteBufferAddressAttributes = sys;
         buf.PostCDEFPixelsBufferAddressAttributes = sys;
         );
-#undef LINE
    EMIT(AVP_IND_OBJ_BASE_ADDR_STATE, ind,
         ind.AVPIndirectBitstreamObjectBaseAddress = base + INPUT;
         ind.AVPIndirectBitstreamObjectAddressAttributes = sys;
