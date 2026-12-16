@@ -1,6 +1,6 @@
 # Sources and licenses
 
-- Mesa is based on commit [4e4fed8f5c6c4a53d42da4b853a93539303258c4](https://gitlab.freedesktop.org/mesa/mesa/-/commit/4e4fed8f5c6c4a53d42da4b853a93539303258c4). The patch series preserves the copyright notices and SPDX identifiers carried by upstream files. See [Mesa's licensing notes](https://docs.mesa3d.org/license.html).
+- The legacy D3D12 patches are based on commit [4e4fed8f5c6c4a53d42da4b853a93539303258c4](https://gitlab.freedesktop.org/mesa/mesa/-/commit/4e4fed8f5c6c4a53d42da4b853a93539303258c4). The patch series preserves the copyright notices and SPDX identifiers carried by upstream files. See [Mesa's licensing notes](https://docs.mesa3d.org/license.html).
 - Original userspace code, shader sources and scripts are under the [MIT License](LICENSES/MIT.txt). The DXIL headers in the video patch correspond to the included HLSL. The optional ahead-of-time media program tool accepts user-supplied OpenCL sources. The originating program's license governs those sources and generated programs.
 - The `dxgdrm` kernel module is GPL-2.0-only. The userspace ABI header includes the Linux syscall exception. See [GPL version 2](LICENSES/GPL-2.0-only.txt) and the [Linux syscall note](LICENSES/Linux-syscall-note.txt).
 - The VA loader patch targets [libva 2.22.0](https://github.com/intel/libva/tree/2.22.0) under the applicable upstream file license. The DRM adapter identification example targets [libdrm 2.4.124](https://gitlab.freedesktop.org/mesa/drm/-/tags/libdrm-2.4.124).
@@ -20,4 +20,4 @@
 
 - The native media ICD uses the portable C implementation of [BLAKE3 1.8.2](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.2) shipped in Mesa to match precompiled media programs. It is available under [CC0-1.0](https://github.com/BLAKE3-team/BLAKE3/blob/1.8.2/LICENSE_CC0). No third-party filter source is bundled.
 
-- The experimental Iris backend targets [Debian Mesa 25.0.7-2+deb13u1](https://sources.debian.org/src/mesa/25.0.7-2%2Bdeb13u1/). Its conditional trace queue initialization follows the newer Mesa u_trace implementation in the pinned tree. The render-node patch applies to [libdrm 2.4.124](https://gitlab.freedesktop.org/mesa/drm/-/tags/libdrm-2.4.124). The original copyright and license notices of the modified sources apply. The script builds against the standard Debian runtime ABI.
+- The unified native driver uses [Mesa 26.3.2](https://archive.mesa3d.org/mesa-26.3.2.tar.xz) for Iris, ANV, Vulkan WSI and video tables. The source archive SHA-256 is `a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d`. The render-node patch targets [libdrm 2.4.124](https://gitlab.freedesktop.org/mesa/drm/-/tags/libdrm-2.4.124). Original notices and licenses apply. Application runtime packages are provided separately.

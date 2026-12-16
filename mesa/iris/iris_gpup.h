@@ -2,7 +2,7 @@
 #include "iris_fine_fence.h"
 // Private implementation included after struct iris_bufmgr.
 static uint32_t pv_create(struct iris_bufmgr *bm, const struct intel_memory_class_instance **r,
-                          uint16_t nr, uint64_t size, enum iris_heap heap, unsigned flags)
+                          uint16_t nr, uint64_t size, enum iris_heap heap, enum bo_alloc_flags flags)
 {
    if (flags & BO_ALLOC_PROTECTED)
       return 0;
@@ -23,7 +23,7 @@ static enum pipe_reset_status pv_reset(struct iris_batch *batch)
 {
    return batch->i915.ctx_id ? PIPE_NO_RESET : PIPE_UNKNOWN_CONTEXT_RESET;
 }
-static bool pv_bind(struct iris_bo *bo)
+static bool pv_bind(struct iris_bo *bo, enum bo_alloc_flags flags)
 {
    return !gpup_bind_bo(bo->bufmgr->pv, bo->gem_handle, bo->address, bo->size, &bo->pv_alloc);
 }

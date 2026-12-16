@@ -4,7 +4,25 @@
 
 [English overview](docs/README.en.md) · [中文构建与使用说明](docs/BUILD.zh-CN.md) · [验证范围](docs/VALIDATION.zh-CN.md) · [许可证与上游来源](NOTICE.md)
 
-**原生实验驱动**　[单模块、六个节点的分工与并发测试、四种硬解、GPU 缩放、PGS 字幕合成、HDR10 保留与转 SDR、H.264、HEVC 与 AV1 帧间硬编码和平均码率控制、跨进程同步、OpenCL 内置计算与 Vulkan 离屏测试](docs/NATIVE.zh-CN.md)。该目标独立于下图的默认 Mesa 路径。在已验证的 7D67 平台上，FFmpeg 硬件转码和离屏图像操作无需加载 D3D12、DXCore 或 Intel 的 libwsl_compute_helper。[Mesa Iris 实验路径](docs/IRIS.zh-CN.md)在 Debian 13 的 Wayland 会话下验证了核显合成、WebGL 2、视频硬解和 WebGPU 兼容模式。日常桌面仍建议使用已验证的原有环境。
+## 原生 GPU-P 驱动
+
+在已验证的 Intel Arrow Lake-S 上，使用 [Mesa 26.3.2 统一构建](docs/IRIS.zh-CN.md)。[原生内核模块](docs/NATIVE.zh-CN.md)提供 DRM 渲染节点。用户态只构建一份 GPU 驱动，供 Chromium、Plex、FFmpeg 和 Vulkan 应用加载。图形、视频和计算共用同一份文件，各应用仍有独立的上下文和队列。
+
+```mermaid
+flowchart LR
+    A["OpenGL / Vulkan / VA-API / 媒体 OpenCL"] --> B["gpup.so<br/>Iris / ANV / 视频与计算"]
+    B --> C["gpup.ko<br/>DRM renderD128"]
+    C --> D["VMBus / GPU-P"]
+    D --> E["Windows Intel 驱动与核显"]
+```
+
+- 原生路径无需 D3D12、DXCore、Intel WSL 计算助手或 `/dev/dxg`。保留系统加载器和所需运行库。Plex 的 musl 运行库与系统 glibc 分开，加载同一份驱动。
+- 已实测 Wayland 窗口的 Vulkan 纹理绘制与呈现、Chromium 硬件合成、WebGL 2、WebGPU 兼容模式、四种视频硬解、三种帧间硬编码和 Plex HDR10 转 SDR。
+- 仅覆盖所列硬件和测试。实验 Vulkan 后端尚未通过一致性认证。浏览器使用 GL 路径，原生无头、浏览器硬编码和 WebGPU Core 仍有限制。
+
+## 旧版 D3D12 兼容路径
+
+下面的说明和 [D3D12 构建步骤](docs/BUILD.zh-CN.md) 供继续使用 `dxgkrnl` 的环境参考。两条路径不能同时接管同一设备。
 
 ```mermaid
 flowchart LR
@@ -22,7 +40,7 @@ flowchart LR
 - **浏览器**通过 `gpup-wayland` 启动离屏 Weston 会话。符合条件的 NV12/P010 解码表面可在 Mesa GL 中直接读取，省去视频帧搬回 CPU 再上传的步骤。
 - **Plex** 可以在转码进程内加载与 Chromium、FFmpeg 相同的 Mesa 文件。转码进程仍使用与其 libc 匹配的 VA、DRM 等依赖。公开树包含驱动、接口适配和本地生成色调映射程序的工具。
 
-## 驱动由哪些部分组成
+### 旧版驱动的组成
 
 系统上的 Vulkan、OpenGL 和 VA-API 可以加载同一个 `libgallium` 文件。Dozen 和 Gallium 共用 DXCore 工厂函数的加载逻辑，仍各自管理设备和队列。GLVND、Vulkan Loader 和 libva 保留各自的标准入口。
 
@@ -35,7 +53,7 @@ flowchart LR
 | `libgallium-*.so` | 同时提供 Vulkan ICD、OpenGL DRI 和 VA-API。ICD 清单及 VA 驱动链接指向同一文件 |
 | Wayland 和 DXCore 辅助库 | 管理进程内的共享纹理、同步和提交时的映射生命周期 |
 
-默认构建 `unified` 即可。在验证过的 glibc 和 Plex 的 musl 环境中，VA 驱动链接可以指向同一份 `libgallium`。驱动支持运行时分配线程局部存储，按需加载 X11 符号。各进程仍有各自的设备、队列和同步状态。仅需无窗口视频功能时，可选 `video` 裁剪构建。
+在 D3D12 兼容路径中，默认构建 `unified`。在验证过的 glibc 和 Plex 的 musl 环境中，VA 驱动链接可以指向同一份 `libgallium`。驱动支持运行时分配线程局部存储，按需加载 X11 符号。各进程仍有各自的设备、队列和同步状态。仅需无窗口视频功能时，可选 `video` 裁剪构建。
 
 详见 [DXG 查询修复与内核模块构建](docs/DXG.zh-CN.md)。全局功能查询通过全局通道发送，特定可选探测的预期失败保留返回码并改用调试日志。
 

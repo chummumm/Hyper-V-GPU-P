@@ -18,6 +18,12 @@ static inline uint64_t combine_media_address(struct bounds *b, void *location, u
 }
 #define __gen_combine_address combine_media_address
 #include "gen125_video_pack.h"
+/* Xe-LPM+ uses VDEnc surface code 3 for P010 references. Mesa 26.3
+ * names this code in the shared table but lacks the VDENC-specific alias. */
+#ifndef VDENC_P010_VARIANT
+#define VDENC_P010_VARIANT P010Variant
+#endif
+_Static_assert(VDENC_P010_VARIANT == 3, "unexpected Xe-LPM+ P010 reference format");
 #define EMIT(cmd, v, ...)                                                                               \
    do {                                                                                                 \
       struct GFX125_##cmd v = {GFX125_##cmd##_header};                                                  \

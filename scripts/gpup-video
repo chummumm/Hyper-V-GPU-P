@@ -1,0 +1,62 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+root=${GPUP_TOOLS:-/opt/mesa-gpup/video}
+native=${GPUP_PREFIX:-/opt/gpup}/lib
+export LD_LIBRARY_PATH="$native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+unset GALLIUM_DRIVER
+export LIBVA_DRIVERS_PATH="$native" LIBVA_DRIVER_NAME=gpup
+select_native() {
+  for path in /sys/class/drm/renderD[0-9]*; do
+    [ "$(readlink -f "$path/device/driver/module")" = /sys/module/gpup ] || continue
+    node=/dev/dri/${path##*/}
+    [ -c "$node" ] && [ -r "$node" ] && [ -w "$node" ] && return 0
+  done
+  echo 'gpup-video: no accessible GPU-P DRM render device' >&2
+  exit 1
+}
+case "${1:-}" in info|decode|encode|transcode) select_native;; esac
+usage() {
+  cat <<'END'
+gpup-video info
+gpup-video decode INPUT OUTPUT.nv12
+gpup-video encode h264|hevc|av1 INPUT OUTPUT.mkv
+gpup-video transcode h264|hevc|av1 INPUT OUTPUT.mkv
+
+Decode the first video stream to raw NV12 using VAAPI. No audio is written.
+Encode uses software input decoding and VAAPI hardware encoding. Frames use
+inter prediction with a 30-frame GOP. The first audio stream is copied when present.
+Transcode keeps decoded VAAPI frames on the GPU for the VAAPI encoder.
+Use 8-bit 4:2:0 SDR H.264, HEVC, VP9 or AV1 input with supported hardware.
+Both encoding modes accept MP4 or Matroska. Files are never overwritten.
+END
+}
+case "${1:-}" in
+  info) echo "DRM render node: $node" >&2; exec "$root/vainfo" --display drm --device "$node" ;;
+  decode)
+    [ "$#" -eq 3 ] || { usage >&2; exit 2; }
+    exec "$root/ffmpeg" -hide_banner -nostdin -xerror -n -hwaccel vaapi -hwaccel_device "$node" -hwaccel_output_format vaapi -i "$2" -map 0:v:0 -an -vf hwdownload,format=nv12 -pix_fmt nv12 -f rawvideo "$3" ;;
+  encode|transcode)
+    [ "$#" -eq 4 ] || { usage >&2; exit 2; }
+    case "$2" in h264|hevc|av1) ;; *) usage >&2;exit 2 ;; esac
+    case "$4" in *.mkv|*.mp4) ;; *) usage >&2;exit 2 ;; esac
+    cmd=("$root/ffmpeg" -hide_banner -nostdin -xerror -n -init_hw_device "vaapi=va:$node" -filter_hw_device va)
+    if [[ "$1" == transcode ]]; then
+      cmd+=(-hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi)
+    fi
+    cmd+=(-i "$3" -map 0:v:0 -map '0:a:0?' -c:a copy)
+    if [[ "$1" == encode ]]; then cmd+=(-vf format=nv12,hwupload); fi
+    cmd+=(-c:v "${2}_vaapi" -low_power 1 -qp 24 -bf 0 -g 30 -async_depth 1)
+    if [[ "$2" == h264 && "$4" == *.mkv ]]; then
+      # AVC SPS/PPS arrive in the first IDR. Delay the container header
+      # until then, and copy compressed packets into Matroska without
+      # downloading raw video or writing a second file.
+      [[ ! -e "$4" && ! -L "$4" ]] || { echo "Output already exists" >&2; exit 1; }
+      "${cmd[@]}" -movflags +frag_keyframe+delay_moov+default_base_moof -f mp4 pipe:1 |
+        "$root/ffmpeg" -hide_banner -nostdin -xerror -n -i pipe:0 -map 0 -c copy "$4"
+    else
+      exec "${cmd[@]}" "$4"
+    fi ;;
+  -h|--help|'') usage ;;
+  *) usage >&2; exit 2 ;;
+esac

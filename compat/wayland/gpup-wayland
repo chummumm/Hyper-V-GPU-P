@@ -4,11 +4,27 @@ set -euo pipefail
 umask 077
 if [ "$#" = 0 ]; then echo "usage: gpup-wayland command [args...]" >&2; exit 2; fi
 if (( EUID == 0 )); then echo "Run gpup-wayland as an ordinary render-group user." >&2; exit 2; fi
-base=${GPUP_PREFIX:-/opt/mesa-gpup}
-test -r /dev/dxg && test -w /dev/dxg || { echo 'GPU-P device unavailable' >&2; exit 1; }
 command -v weston >/dev/null || { echo 'Weston is required' >&2; exit 1; }
-for g in /sys/class/drm/renderD*;do
- if test -r "$g/device/vendor" && test "$(cat "$g/device/vendor")" = 0x1414 && test -w "/dev/dri/${g##*/}";then device=$g;break;fi
+if [[ -d /sys/module/gpup && ! -e /dev/dxg ]]; then
+  native=1
+  base=${GPUP_PREFIX:-/opt/gpup}
+  [[ -r "$base/lib/gpup.so" && "$base/lib/gpup.so" -ef "$base/lib/gpup_drv_video.so" ]] ||
+    { echo 'Native GPU-P driver unavailable' >&2; exit 1; }
+else
+  native=0
+  base=${GPUP_PREFIX:-/opt/mesa-gpup}
+  [[ -r /dev/dxg && -w /dev/dxg ]] || { echo 'GPU-P device unavailable' >&2; exit 1; }
+fi
+device=
+for g in /sys/class/drm/renderD*; do
+  [[ -r "/dev/dri/${g##*/}" && -w "/dev/dri/${g##*/}" ]] || continue
+  if (( native )); then
+    [[ $(readlink -f "$g/device/driver/module") == /sys/module/gpup ]] || continue
+  else
+    [[ -r "$g/device/vendor" && $(cat "$g/device/vendor") == 0x1414 ]] || continue
+  fi
+  device=$g
+  break
 done
 test -n "${device:-}" || { echo 'No usable GPU-P render device' >&2;exit 1; }
 # Chromium creates a further directory and a SingletonSocket below TMPDIR.
@@ -52,10 +68,16 @@ trap 'exit 130' INT
 
 unset DISPLAY WAYLAND_DISPLAY
 export TMPDIR="$d" TMP="$d" TEMP="$d" XDG_RUNTIME_DIR="$d" XDG_SESSION_TYPE=wayland
-export GBM_BACKENDS_PATH="$base/browser" LIBVA_DRIVERS_PATH="$base/browser"
-export LD_LIBRARY_PATH="$base/browser:$base/experimental:$base/lib:$base/video/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export LOCAL_DXG_NV12=1 GALLIUM_DRIVER=d3d12
-LOCAL_DXG_WINDOW=r weston --backend=headless-backend.so --renderer=gl --idle-time=0 --no-config --shell=kiosk-shell.so --width=1440 --height=900 --socket=gpup-wl > "$d/compositor.log" 2>&1 &
+if (( native )); then
+  unset GBM_BACKENDS_PATH GALLIUM_DRIVER LIBVA_DRIVER_NAME LOCAL_DXG_NV12 LOCAL_DXG_WINDOW
+  export LIBVA_DRIVERS_PATH="$base/lib"
+  export LD_LIBRARY_PATH="$base/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+else
+  export GBM_BACKENDS_PATH="$base/browser" LIBVA_DRIVERS_PATH="$base/browser"
+  export LD_LIBRARY_PATH="$base/browser:$base/experimental:$base/lib:$base/video/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export LOCAL_DXG_NV12=1 GALLIUM_DRIVER=d3d12 LOCAL_DXG_WINDOW=r
+fi
+weston --backend=headless-backend.so --renderer=gl --idle-time=0 --no-config --shell=kiosk-shell.so --width=1440 --height=900 --socket=gpup-wl > "$d/compositor.log" 2>&1 &
 pid=$!
 for ((i=0;i<100;i++));do
  if test -S "$d/gpup-wl";then break;fi
@@ -63,5 +85,6 @@ for ((i=0;i<100;i++));do
  sleep .05
 done
 if ! test -S "$d/gpup-wl";then tail -6 "$d/compositor.log" >&2;exit 1;fi
-export WAYLAND_DISPLAY=gpup-wl LOCAL_DXG_WINDOW=w
+export WAYLAND_DISPLAY=gpup-wl
+if (( ! native )); then export LOCAL_DXG_WINDOW=w; fi
 "$@"

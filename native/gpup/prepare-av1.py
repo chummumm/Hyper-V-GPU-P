@@ -11,17 +11,30 @@ def take(fn, start, end):
     i = section.index(start)
     return section[i:section.index(end, i)]
 
-cost = take('vdenc_cmd1', 'uint16_t param0 = av1_vdenc_cmd1_par0', 'if (!batch)')
-cost = cost.replace('lists.low_delay', 'true')
-# No rolling intra refresh. Keep the single-reference CQP state on either side.
-control = take('vdenc_cmd2', 'cmd2.POCNumberForRefid0InL0', 'if (!is_intra && picture_type == 1)')
-control += take('vdenc_cmd2', 'cmd2.QpPrimeYDc =', '\n   }')
+if (Path(sys.argv[1]) / 'VERSION').read_text().strip() == '26.3.2':
+    # In 26.3 the three blocks are still inline in the AV1 encode path.
+    av1 = src[src.index('pic.IntraFrameWidthinPixelMinus1'):]
+    start = av1.index('uint16_t param0 = av1_vdenc_cmd1_par0')
+    cost = av1[start:av1.index('anv_batch_emit(', start)].replace('low_delay ?', 'true ?')
+    start = av1.index('cmd2.POCNumberForRefid0InL0', start)
+    end = 'cmd2.AV1L1RefID3 = 1;'
+    control = av1[start:av1.index(end, start) + len(end)]
+    for name in ('poc_l0', 'poc_l1', 'num_ref_l0', 'num_ref_l1',
+                 'frame_idx_l0', 'frame_idx_l1', 'low_delay'):
+        control = control.replace(name, 'lists.' + name)
+    size = av1[:av1.index('pic.ReferenceFrameSide = ref_frame_side;')]
+else:
+    cost = take('vdenc_cmd1', 'uint16_t param0 = av1_vdenc_cmd1_par0', 'if (!batch)')
+    cost = cost.replace('lists.low_delay', 'true')
+    # No rolling intra refresh. Keep the single-reference CQP state on either side.
+    control = take('vdenc_cmd2', 'cmd2.POCNumberForRefid0InL0', 'if (!is_intra && picture_type == 1)')
+    control += take('vdenc_cmd2', 'cmd2.QpPrimeYDc =', '\n   }')
+    size = take('avp_pic_state', 'pic.IntraFrameWidthinPixelMinus1', 'pic.ReferenceFrameSide = ref_frame_side;')
 control = control.replace('pic_info->frame_type', '1u')
 # Arrow Lake uses Intel's Xe_LPM_plus tables. InitArlMediaWa does not
 # select Wa_22011549751 (force a key frame to the P picture type).
 assert control.count('wa_549751 = 1') == 1
 control = control.replace('wa_549751 = 1', 'wa_549751 = 0')
-size = take('avp_pic_state', 'pic.IntraFrameWidthinPixelMinus1', 'pic.ReferenceFrameSide = ref_frame_side;')
 assert 'v[29]' in cost and 'cmd2.AV1L1RefID3' in control and 'HorizontalScaleFactorForALTREF' in size
 Path('av1-state.inc').write_text(f'''
 static void av1_costs(struct GFX125_VDENC_CMD1 *out, unsigned base_q_idx, bool is_intra) {{

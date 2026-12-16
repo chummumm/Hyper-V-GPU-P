@@ -1,44 +1,73 @@
-# 在 GPU-P 上运行 Mesa Iris 与 Chromium
+# 统一原生驱动与 Mesa 26.3.2
 
-这条实验路径只验证了 Debian 13 x86-64、Intel Arrow Lake-S `8086:7D67` 和原生 `gpup.ko`。浏览器使用系统 EGL、GBM、Wayland 和 libva。驱动通过渲染节点完成图形与视频操作。当前无需升级系统 Mesa，也无需给网页合成或四种测试视频添加 `--ignore-gpu-blocklist`。需要编译带本项目改动的 Gallium。
+适用范围为 Debian 13 x86-64、Intel Arrow Lake-S `8086:7D67` 和本项目的 [gpup.ko](NATIVE.zh-CN.md)。本次选择 [Mesa 26.3.2 稳定版](https://docs.mesa3d.org/relnotes/26.3.2.html)。固定的是这次构建的上游源码。升级时应一起更新补丁和加载库并复测。系统的 Mesa 软件包可以继续由发行版管理。
 
-## 工作原理
+## 一个文件如何提供多种 API
 
-Mesa Iris 编译 OpenGL 着色器，生成渲染命令。新增的后端把 GEM 对象绑定到 Iris 指定的 GPU 虚拟地址，通过 GPU-P 提交并等待完成，再更新 DRM 同步对象。队列 0 执行绘图及计算，队列 2 用于复制。初始化会核对 DRM 驱动名、设备 ABI、绑定能力和实际适配器编号。设备信息复用了 Iris 的 i915 数据结构，内核请求由 gpup 处理。
+| 应用接口 | 入口与实现 |
+| --- | --- |
+| OpenGL、OpenGL ES | EGL 或 GLX 加载 Gallium，Iris 编译着色器并提交绘制 |
+| Vulkan | Vulkan Loader 按 ICD 清单加载同一文件，ANV 编译 SPIR-V 并实现图形管线和交换链 |
+| VA-API | libva 按驱动名加载同一文件，支持视频解码、处理和编码 |
+| 媒体 OpenCL | 仅支持已列出的预编译程序和表面共享，详情见[原生媒体测试](NATIVE.zh-CN.md) |
 
-- 这个接口没有提供 i915 的 HWCONFIG 表。这里为这款设备指定拓扑和 192 KiB 的 URB 预算。使用 768 KiB 的离线编译占位值时，独立绘图可通过，浏览器空白页的绘制仍会超时。192 KiB 是实测可用的配置，物理上限还需另行确认。
-- 当前关闭 CCS 压缩和辅助页表。提交后同步等待，跨队列并行度有限。解码画面可通过 DMA-BUF 共享。视频驱动仍可执行 GPU 布局转换，浏览器合成也有自己的渲染目标。
-- 此构建在 gpup 路径停用 Iris 的后台预编译、磁盘着色器缓存和线程化上下文，按需初始化跟踪队列，避免 GPU 进程在 Chromium 设置沙箱前已有工作线程。首次着色器编译可能更慢。
-- 配套的 libdrm 通过已打开设备的驱动名和 `GPUP_INFO` 确认渲染节点。这个请求仅在 render 文件上成功。其他设备沿用原始检测。未修改浏览器、libva 和系统访问权限。
+`gpup.so`、`gpup_drv_video.so`、`libgallium-26.3.2.so` 是同一个文件的硬链接。它们在同一文件系统中共享一个 inode。系统和媒体服务可以使用不同的加载库。各进程仍分别创建 GPU 上下文。合并不会自动把进程间传输变成零拷贝。
+
+Iris 和 ANV 用同一个 WDDM 后端把 GEM 对象绑定到指定的 GPU 虚拟地址，提交到 GPU-P，等待宿主完成后再更新 DRM 同步对象。内核保留一个渲染节点和 `cardN`。原生路径无需 `/dev/dxg`、D3D12 或 DXCore。
+
+- 当前 Vulkan 后端提供一条渲染队列，面向 Vulkan 1.1 应用。GPU-P 没有 ANV 需要的稀疏空页映射。驱动给命令缓冲区额外分配已映射的预取空间，向应用报告的可写长度保持不变。稀疏绑定、导入用户指针和性能查询不受支持。单次分配上限 256 MiB。
+- 在 Wayland 下，Vulkan WSI 将线性 DMA-BUF 交给合成器。交换链可能包含 GPU 内部的复制。提交后同步等待限制了并行度。未验证 Vulkan 一致性、任意游戏、X11 呈现或完整桌面。
+- 接口没有提供 i915 的 HWCONFIG 表。当前仅为这款设备指定拓扑和实测可用的 192 KiB URB 预算。768 KiB 离线占位值曾引发浏览器绘制超时。关闭 CCS 压缩和辅助页表。
+- Iris 停用后台预编译、磁盘着色器缓存和线程化上下文。没有编译队列时忽略调整线程数的请求。文件描述符比较使用 Mesa 的 KCMP_FILE 路径，避免 Chromium 沙箱不接受的 F_DUPFD_QUERY。无需修改浏览器或关闭沙箱。
 
 ## 构建
 
-先按[原生驱动说明](NATIVE.zh-CN.md)构建 native 目标，保留对应的对象文件。媒体代码的生成器仍使用 [NOTICE](../NOTICE.md) 钉住的 Mesa 源码。以下第二棵源码树用于图形部分，需要与运行环境的 Gallium ABI 匹配。这里使用 Debian 应用完发行补丁的 Mesa 源码和 libdrm 2.4.124 上游原始源码。安装 Debian 的 Mesa 构建依赖，使用配套的 LLVM、Clang、libclc 和 SPIR-V 工具链。编译机还需要 GNU binutils、Meson、Ninja、patch 和 Python 3。
+先按[原生环境要求](NATIVE.zh-CN.md#构建)准备 IGT 2.0、IGC 的 iga64、ocloc、D3DKMT、libva 2.22 和 libdrm 头文件。另需 libdrm 2.4.124 源码、GCC 14 或兼容工具链、GNU binutils、chrpath、Meson、Ninja、patch、Python 3、Mesa 的 X11、Wayland、GLVND、LLVM、Clang、libclc 和 SPIR-V 构建依赖。以下命令在仓库根目录运行。使用没有空格的新输出目录。
 
 ```bash
-# Debian 源码仓库需已启用。请在独立构建目录中执行。
-apt-get source mesa=25.0.7-2+deb13u1
-export MESA25="$PWD/mesa-25.0.7"
-export DRM_SRC=/path/to/libdrm-2.4.124
-export DXG=/path/to/d3dkmt/include/directory
-bash /path/to/repo/scripts/build-gpup-iris.sh /path/to/native-objects "$PWD/iris-build"
+# 从 https://archive.mesa3d.org/ 下载 mesa-26.3.2.tar.xz 后核对
+echo 'a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d  mesa-26.3.2.tar.xz' | sha256sum -c -
+tar -xf mesa-26.3.2.tar.xz
+export MESA="$PWD/mesa-26.3.2" DRM_SRC=/path/to/libdrm-2.4.124
+export IGT=/path/to/igt-gpu-tools-2.0 DXG=/path/to/WSL2-Linux-Kernel/include/uapi/misc
+export IGA64=/path/to/iga64 OCLOC=/path/to/ocloc
+scripts/build-gpup.sh "$PWD/gpup-build"
 ```
 
-脚本使用新的输出目录。构建结果保存在 `iris-build/lib/`。其中 `gpup.so`、`gpup_drv_video.so` 和 `libgallium-25.0.7-2+deb13u1.so` 是同一文件的三个名字。GL 与视频加载器各自使用约定的名字。另有配套的标准库 `libdrm.so.2`。使用保留硬链接的复制方式。此版本依赖 libstdc++ 和发行版的图形运行库，尚未用这个合并文件复测 Plex。
+统一入口用同一棵 Mesa 树生成媒体表和图形代码。只链接一次 GPU 驱动。旧的专项离屏探针 `vk_probe.o` 不参与链接。输出在 `gpup-build/lib/`。其中还有匹配的 EGL、GLX、GBM、DRI 和 libdrm 加载库。构建过程不替换系统文件。
 
-请为测试会话单独选用此目录，保留系统原件。合成器和应用均需继承同一设置。运行时应已有原生渲染节点和有效的 Wayland 会话。Debian 发行版更新 Gallium ABI 后应重新检查脚本中的版本限制和符号版本。
+## 部署与验证
+
+1. 按[内核说明](NATIVE.zh-CN.md#构建)准备并签名 `gpup.ko`。确认该模块独占目标 GPU-P 设备，应用用户有渲染节点权限。
+2. 用保留硬链接的复制方式将 `gpup-build/lib/.` 部署至受管理员控制的新目录 `/opt/gpup/lib/`。GBM 和 DRI 后端按这个前缀编译。部署时确保目录可遍历、库与清单可读，并仅允许管理员写入。更新时先暂存新文件，再原子替换各入口，避免截断正在映射的库。已有进程要在下次启动时才能使用新文件。
+3. 使应用和合成器优先加载该目录中的配套库。在独立测试会话中可以按下例选择目录。常驻环境可使用单独的动态加载器配置和 Vulkan ICD 清单。若清单位于 `/etc/vulkan/icd.d/`，将其中的 `library_path` 改为 `/opt/gpup/lib/gpup.so`。保留其他用途的 ICD。
+4. 无桌面的虚拟机可把 [gpup-wayland](../compat/wayland/gpup-wayland) 安装到 PATH，从普通渲染组用户启动。已有 Wayland 桌面可直接运行应用。测试需要 `vulkan-tools`。窗口应小于或等于虚拟桌面。
 
 ```bash
-export LIBVA_DRIVERS_PATH="$PWD/iris-build/lib"
-export LD_LIBRARY_PATH="$LIBVA_DRIVERS_PATH:/usr/lib/x86_64-linux-gnu"
-chromium
+export LD_LIBRARY_PATH="/opt/gpup/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LIBVA_DRIVERS_PATH=/opt/gpup/lib
+export VK_DRIVER_FILES=/opt/gpup/lib/gpup_icd.json
+gpup-wayland tests/gpup/check-stack.sh
+gpup-wayland chromium
 ```
 
-## WebGPU 与验证
+[检查脚本](../tests/gpup/check-stack.sh)验证硬链接、ICD 目标、核显名称和 Mesa 版本，再用 vkcube 绘制多个分辨率。可依次传入库目录、ICD 路径和媒体库目录。若使用 [gpup-video](../scripts/gpup-video)，用 `GPUP_TOOLS` 指向含有 VA-API 支持的 FFmpeg 和 vainfo 工具目录。
 
-Chromium 156 的 Linux GL 合成路径下，默认 WebGPU 适配器请求返回空。选择 `--use-webgpu-adapter=opengles` 后，页面可用 `requestAdapter({featureLevel:"compatibility"})`。再加 `--force-webgpu-compat`，普通请求也能走兼容模式。需要默认启用时可参考[可选的 Debian 启动配置](../compat/wayland/zz-gpup-iris)。构建脚本不会安装它。该配置只在原生模块和配套驱动会话中生效，尊重显式指定的图形后端。兼容模式的限制仍然适用，不能据此推断 Vulkan 或 WebGPU Core 可用。
+### Plex
 
-- [EGL 测试](../tests/gpup/iris.c)可用 `cc iris.c -o iris $(pkg-config --cflags --libs egl glesv2 gbm)` 编译。它检查渲染器，清屏后绘制 100 次，每次读回并核对 128×128 个像素。
-- 通过 localhost 静态服务器打开[浏览器测试页](../tests/gpup/iris.html)。检查 WebGL 2、4× MSAA、8 位模板、32 次模板读回。WebGPU 应显示 Intel、非回退适配器，计算和绘制结果均为 true。
-- 实测使用 Weston 无头 Wayland 输出和普通 Chromium 窗口。七次全新浏览器配置分别覆盖默认、网页主动请求兼容模式、五种桌面尺寸下的可选配置。桌面尺寸覆盖 1280×720、1365×767、1920×1080、2560×1440 和 3840×2160。每轮播放 H.264、HEVC、VP9、AV1 四个 720p 短片，核对媒体事件、沙箱状态和画布采样。28 个画面按 16×9 个区域比较，最大单通道平均绝对误差为 1.84/255。测试只覆盖短片和启动阶段。驱动上报的视频下载计数为零，未验证全链路零拷贝。
-- 原生 Chromium `--headless` 与上述会话不同。开发版对照中，纯无头默认使用软件合成，指定 GL 后仍未跑通四种硬解。浏览器 WebCodecs 硬编码也尚未验证成功。请勿从图形功能状态页推断视频实际使用的解码器或 WebGPU 可用性。
+Plex 的 musl 服务与系统 glibc 使用同一个 GPU 驱动。按[媒体环境说明](NATIVE.zh-CN.md#应用如何找到驱动)准备服务专用的 libva 和 libdrm。把 `/opt/gpup/lib/gpup.so` 硬链接到服务库目录的 `gpup_drv_video.so`，仅在服务中优先搜索该目录，并启用 `GPUP_MEDIA_ICD=1`。媒体库文件仍按常规方式提供。没有驱动挂载、转码代理或对 Plex 文件的修改。
+
+实测服务还需要能在其加载器中运行的 Expat、libstdc++、libgcc_s、libbsd、libxcb、libXdmcp、libxshmfence 和 Wayland 客户端依赖。装载整个图形驱动时会解析这些依赖，即使本次只做视频处理。测试使用配套的 musl C++ 和 Expat 库、Debian 12 的 libbsd0、libxcb1、libxdmcp6、libxshmfence1，以及 Wayland 1.23.1 的客户端库。后者按 x86-64 的旧转换函数与文件接口编译，使用 `-D_GNU_SOURCE -include /path/to/mesa/iris/c23.h`。服务专用库应留在受控目录，保留原有应用库路径，按各自项目的更新策略维护。
+
+用 `readelf -dW` 检查所有新依赖。实测旧 musl 加载器遇到含 DT_RELR 的库时，列出依赖可以成功，实际初始化仍可能崩溃。请在兼容的工具链上关闭打包相对重定位，并实际执行转码决策和播放测试。服务重启后同时检查初始化、完整硬件链路、画面及重启次数。
+
+### Chromium
+
+Debian 的 Chromium 启动器可以读取 [/etc/chromium.d/zz-intel-gpup](../compat/wayland/zz-gpup-iris)。将该片段安装为管理员所有、权限 0644 的文件即可。它只在原生驱动和 Wayland 会话中自动选择 OpenGL ES 和 WebGPU 兼容模式。显式指定图形后端或无头模式时不会追加这两个选项。
+
+## 已验证与限制
+
+- 同一份 Mesa 26.3.2 构建在两台 Debian 13 客机上通过。系统 Mesa 分别为 25.0.7 与 26.1.6。两台均通过 [EGL 像素测试](../tests/gpup/iris.c)，100 次绘制各核对 128×128 个像素。
+- 标准 vkcube 在 Weston 的 Wayland 窗口绘制带纹理的立方体。两台均验证 320×240、800×600、1280×720、1920×1080。另在 1280×720 连续呈现 176 和 179 帧，抓取合成后的两帧核对纹理与转角。使用虚拟输出，未验证物理显示器直出。
+- Chromium 使用 GL 合成和 WebGPU 兼容模式。[Debian 启动片段](../compat/wayland/zz-gpup-iris)在匹配的 Wayland 会话中选择 OpenGL ES 适配器和兼容模式。两台均验证了沙箱、硬件合成、WebGL 2、4× MSAA、32 次模板绘制、非回退 WebGPU 计算和绘制。H.264、HEVC、VP9、AV1 四段 720p 视频的媒体事件均为 VaapiVideoDecoder。纯 `--headless`、WebGPU Core 和 Chromium 硬编码还未打通。
+- 单机 Plex 复测五段实片各 12 秒，含一段 SDR、四段 4K HDR10 转 SDR，全部使用 VA 硬解和 H.264 硬编码。四段 HDR 使用 GPU 缩放和 OpenCL 转色。独立软件解码合计 1,440 帧。另做 H.264、HEVC、AV1 编码与转码的 MP4 和 MKV 回读，共 12 组 288 帧。未据此推断长时间稳定性、所有客户端表现或全链路零拷贝。

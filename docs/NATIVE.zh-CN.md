@@ -1,6 +1,6 @@
 # Intel GPU-P 原生实验驱动
 
-这套代码用一份 `gpup.ko` 管理 GPU-P 设备，用一份 `gpup.so` 实现四种 VA-API 硬解、GPU 缩放、PGS 字幕合成、HDR10 保留与转 SDR、H.264、HEVC 和 AV1 硬编码、离屏 3D 绘制、一条实验性 Vulkan 队列、GBM 视频缓冲区和有限的 OpenCL 计算及图像共享。默认的 [Mesa 路径](../README.md) 保持独立。当前只适合受控测试，无法替换运行桌面、Chromium 或 Plex 的完整驱动。
+完整构建使用 [Mesa 26.3.2 的 Iris 与 ANV](IRIS.zh-CN.md)，生成 `gpup.ko` 配套的单一用户态驱动 `gpup.so`。同一文件提供图形、视频和媒体计算入口。下文记录各阶段的专项验证。历史离屏探针和独立媒体测试程序用于诊断，部署仅需统一构建。旧的 D3D12 路线仍由单独脚本维护。
 
 ## 从应用到核显
 
@@ -74,7 +74,7 @@ VA 导出一个 Tile4 的 NV12 或 P010 对象。支持单层双平面与分层�
 
 ### Chromium 显示验证
 
-新增的 [Iris 路径与测试步骤](IRIS.zh-CN.md)使用 Debian 的 25.0.7 源码，合并视频与图形驱动入口。搭配识别原生渲染节点的 libdrm，Chromium 在沙箱开启的 Wayland 会话中默认启用核显合成、WebGL 2 和四种视频硬解。WebGPU 兼容模式仍需显式选择。
+[Iris 与 ANV 构建](IRIS.zh-CN.md)使用 Mesa 26.3.2，合并视频与图形驱动入口。搭配识别原生渲染节点的 libdrm，Chromium 在沙箱开启的 Wayland 会话中默认启用核显合成、WebGL 2 和四种视频硬解。安装[启动片段](../compat/wayland/zz-gpup-iris)后，匹配的 Wayland 会话自动选择 WebGPU 兼容模式。
 
 #### 早期 llvmpipe 对照
 
@@ -231,7 +231,9 @@ PGS 由 FFmpeg 在 CPU 解压并生成位图。FFmpeg 7.1.6 的 `overlay_vaapi` 
 - 四段 4K HDR10 实片各截取 144 帧，比较同一字幕轨打开和关闭时的 H.264 和 HEVC SDR 输出。每个输出均核对帧数、时间戳和 BT.709 标记。首帧没有字幕时两版一致。按原尺寸稀疏抽查亮度，显著变化集中在下方。该检查不能确认字幕翻译、每个字形或每个时间点。
 - 另取每段 72 帧保留 HDR10 基础层，转为 P010 并编码为 HEVC Main 10。检查输出的 BT.2020、PQ、母版显示信息和内容亮度信息。仅比较每段首个视频包的静态 SEI。未验证 Dolby Vision 或 HDR10+ 动态元数据，也未验证播放器显示效果。
 
-## 原生三角形与 Vulkan 离屏实验
+## 原生三角形与早期 Vulkan 离屏探针
+
+这一节只描述 `vk_probe.c` 和专用三角形测试。完整构建不链接 `vk_probe.o`，改由 [ANV 后端](IRIS.zh-CN.md) 处理 Vulkan 图形管线与 Wayland 交换链。
 
 `gpup_3d_draw` 接受一组顶点、纹理坐标和一张最高 128×128 的 BGRA8 纹理。当前支持整数屏幕坐标和固定最近邻采样程序，背景由 CPU 初始化。测试用两枚三角形拼接矩形，再覆盖一枚镜像纹理三角形，检查边界、重叠顺序和行尾填充。128×96、854×480、1366×768、1920×1080、3840×2160 均逐像素通过。尚未验证深度、模板、多重采样和窗口呈现。
 
@@ -254,7 +256,7 @@ modinfo "$BUILD/kernel/gpup.ko"
 
 单独的 DKMS 模板在生成的内核目录，默认关闭自动安装。签名、加载和撤销由测试机管理员按现有策略处理。原模块与新模块争用同一虚拟设备。请先保留可恢复的驱动和服务配置。
 
-用户态构建需要 GCC 14 或兼容工具链、Ninja、Python 3、Mesa 生成工具所需的 Python 包、libdrm 与 libva 2.22 头文件。准备 [Mesa 和 IGT 2.0](../NOTICE.md) 源码以及 Intel IGC 2.43.9 中的 `iga64`。另需 [Intel ocloc 26.44.40734.8](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8) 和 IGC 2.43.9+23453 的 OpenCL 编译库。构建时组装像素着色器并编译计算程序。离线生成脚本校验整个计算内核的指令摘要，工具版本不匹配时停止构建。运行时无需组装器或编译器。IGT 使用 [Debian 上游归档](https://deb.debian.org/debian/pool/main/i/intel-gpu-tools/intel-gpu-tools_2.0.orig.tar.xz)，SHA-256 为 `ab060a2652509e3bbaeb19d8b227c3b063074c9a905a37508830360435d2bb8f`。状态生成脚本依赖该版本的函数布局。
+正式部署请运行[统一构建](IRIS.zh-CN.md)。下面是旧的分项测试流程，供复现文中历史样本。用户态构建需要 GCC 14 或兼容工具链、Ninja、Python 3、Mesa 生成工具所需的 Python 包、libdrm 与 libva 2.22 头文件。准备 [Mesa 和 IGT 2.0](../NOTICE.md) 源码以及 Intel IGC 2.43.9 中的 `iga64`。另需 [Intel ocloc 26.44.40734.8](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8) 和 IGC 2.43.9+23453 的 OpenCL 编译库。构建时组装像素着色器并编译计算程序。离线生成脚本校验整个计算内核的指令摘要，工具版本不匹配时停止构建。运行时无需组装器或编译器。IGT 使用 [Debian 上游归档](https://deb.debian.org/debian/pool/main/i/intel-gpu-tools/intel-gpu-tools_2.0.orig.tar.xz)，SHA-256 为 `ab060a2652509e3bbaeb19d8b227c3b063074c9a905a37508830360435d2bb8f`。状态生成脚本依赖该版本的函数布局。
 
 ```bash
 export MESA=/path/to/mesa
@@ -422,4 +424,4 @@ ffmpeg -nostdin -xerror -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_
 
 ## 后续工作
 
-下一步验证更多 AV1 片源、长时间码率收敛、运行中移除设备、HDR 字幕、多路持续负载及音视频同步。Iris 已通过初步的 OpenGL ES 绘制与 Wayland 窗口验证，长时间运行、通用 Vulkan、完整 WebGPU 与通用 OpenCL 程序仍需验证。在 Chromium、Plex 和桌面分别验收前，请保留原来的驱动环境。
+下一步验证更多 AV1 片源、长时间码率收敛、运行中移除设备、HDR 字幕、多路持续负载及音视频同步。Iris 已通过初步的 OpenGL ES 绘制与 Wayland 窗口验证，长时间运行、更多 Vulkan 应用、完整 WebGPU 与通用 OpenCL 程序仍需验证。在 Chromium、Plex 和桌面分别验收前，请保留原来的驱动环境。

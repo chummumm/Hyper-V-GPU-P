@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 set -euo pipefail
-test $# -eq 1 || { echo "Usage: $0 output-dir" >&2;exit 2; }
+objects=false
+if [[ ${1:-} == --objects-only ]]; then objects=true; shift; fi
+test $# -eq 1 || { echo "Usage: $0 [--objects-only] output-dir" >&2;exit 2; }
 root="$(cd "$(dirname "$0")/.." && pwd)"
 src="$root/native/gpup"
 mkdir -p "$1" && cd "$1"
@@ -37,6 +39,10 @@ build b3_dispatch.o: cc $MESA/src/util/blake3/blake3_dispatch.c
   extra = -Wno-unused-function -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512
 build gpup.so: link va.o gbm.o gfx.o vk_probe.o cl.o b3.o b3_portable.o b3_dispatch.o | $src/exports.map
 NINJA
+if "$objects"; then
+  ninja -f build.ninja va.o gbm.o gfx.o cl.o b3.o b3_portable.o b3_dispatch.o
+  exit 0
+fi
 ninja -f build.ninja
 for alias in gpup_drv_video.so gpup_gbm.so; do
   if [[ -e "$alias" || -L "$alias" ]]; then

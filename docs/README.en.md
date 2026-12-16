@@ -2,7 +2,11 @@
 
 GPU-P support for Linux guests on Hyper-V, tested primarily with Debian 13 x86-64 and the Intel Arrow Lake iGPU (PCI ID `8086:7D67`).
 
-The separate [experimental native driver](NATIVE.zh-CN.md) uses one kernel module and a shared userspace library. It has run H.264, HEVC Main and Main 10, VP9 and AV1 decode, scaling, BGRA subtitle blending, HDR10 passthrough of static metadata, limited-range BT.2020 PQ to BT.709 conversion, low-power H.264, HEVC and AV1 inter-frame encode (CQP and AVBR), an isolated OpenCL ICD with one built-in kernel for shared NV12 and P010 buffers, explicit cross-process fences and offscreen Vulkan blits on the test device. It packs two driver-specific WDDM records locally and uses neither the Intel WSL compute helper nor D3D12 at runtime. Validate the records again before changing host drivers. This target has no general Vulkan pipelines, window presentation or desktop integration.
+The [native build](IRIS.zh-CN.md) pins Mesa 26.3.2. One `gpup.ko` provides the render node. One `gpup.so` contains Iris, ANV, VA-API and a limited OpenCL media ICD. Run `scripts/build-gpup.sh NEW_OUTPUT` with the [native prerequisites](NATIVE.zh-CN.md). The graphics and video code consume the same Mesa source tree. The musl service uses compatible runtime libraries and a hard link to the system driver. No D3D12, DXCore, Intel WSL compute helper or application binary changes are required for this path.
+
+The experimental Vulkan backend has rendered a textured cube to Wayland windows using the standard loader. It exposes a single render queue and has no conformance certification. The Chromium tests use GL and compatibility WebGPU. Full WebGPU, Chromium hardware encoding and an all-GPU path in pure headless mode remain unverified.
+
+## Legacy D3D12 path
 
 The default build combines Mesa's Dozen (Vulkan) and Gallium D3D12 (OpenGL/VA-API) with a small GPL-licensed DRM module. The `dxgdrm` module exposes a render node and PRIME buffer allocation. GPU submission goes through the D3D12 userspace runtime and Microsoft `dxgkrnl` over GPU-P.
 
