@@ -16,7 +16,8 @@ def info(fd):
     data = bytearray(16)
     fcntl.ioctl(fd, INFO, data)
     abi, flags, ops = struct.unpack('IIQ', data)
-    assert abi == 1 and flags & 1 and ops & 2
+    required = (1 << 19) - 2  # Includes op 18, CREATESYNCFILE.
+    assert abi == 1 and flags & 1 and (ops & required) == required
     return ops
 
 def expect_error(code, fd, cmd, data):

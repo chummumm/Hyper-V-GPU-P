@@ -4,7 +4,6 @@
 #include "device.h"
 #include "shared.h"
 #include "transfer.h"
-#include <sys/stat.h>
 #include <i915_drm.h>
 #include "gen9_render.h"
 #include "xe2_render.h"
@@ -21,6 +20,7 @@ struct intel_bb {
    uint64_t batch_offset, source, dest;
    uint8_t *mem;
    bool triangle;
+   bool scale;
 };
 
 #define igt_assert assert
@@ -81,57 +81,17 @@ static void intel_bb_emit_reloc(struct intel_bb *b,unsigned h,unsigned r,unsigne
 #include "igt-state.inc"
 
 
-// Only the dedicated render context imports external images. Keep one
-// open PRIME fd per cached binding, so the identity cannot be recycled.
-enum { CACHE_SLOTS = 8, FIRST_STATE = 8192, SECOND_STATE = 12288 };
-struct imported {
-   struct gpup_frame frame;
-   dev_t device;
-   ino_t inode;
-   uint64_t used;
-};
+enum { FIRST_STATE = 8192, SECOND_STATE = 12288 };
 struct render_context {
    struct gpu gpu;
-   struct imported images[CACHE_SLOTS];
-   struct gpup_3d_stats stats;
-   uint64_t serial;
+   struct import_cache cache;
+   uint64_t submitted, completions;
 };
 
-static struct gpup_frame *get_image(struct render_context *ctx, int prime, uint32_t size) {
-   struct stat st;
-   if (fstat(prime, &st) || st.st_size != size)
-      return NULL;
-   struct imported *slot = &ctx->images[0];
-   for (unsigned i = 0; i < CACHE_SLOTS; i++) {
-      struct imported *image = &ctx->images[i];
-      if (image->frame.size && image->device == st.st_dev && image->inode == st.st_ino) {
-         if (image->frame.size != size)
-            return NULL;
-         image->used = ++ctx->serial;
-         ctx->stats.reuse++;
-         return &image->frame;
-      }
-      if (image->used < slot->used)
-         slot = image;
-   }
-   struct gpup_frame fresh = {0};
-   if (acquire_frame(&ctx->gpu, &fresh, size, prime))
-      return NULL;
-   if (slot->frame.size) {
-      if (release_frame(&ctx->gpu, &slot->frame)) {
-         release_frame(&ctx->gpu, &fresh);
-         return NULL;
-      }
-      ctx->stats.evictions++;
-   }
-   *slot = (struct imported){.frame = fresh, .device = st.st_dev, .inode = st.st_ino,
-                             .used = ++ctx->serial};
-   ctx->stats.imports++;
-   return &slot->frame;
-}
-
 void gpup_3d_counters(struct gpu *g, struct gpup_3d_stats *out) {
-   *out = ((struct render_context *)g)->stats;
+   const struct render_context *ctx = (struct render_context *)g;
+   *out = (struct gpup_3d_stats){ctx->cache.imports, ctx->cache.reuse, ctx->cache.evictions,
+                                ctx->submitted, ctx->completions};
 }
 
 struct gpu *gpup_3d_open(int fd, uint32_t output_bytes) {
@@ -141,6 +101,7 @@ struct gpu *gpup_3d_open(int fd, uint32_t output_bytes) {
    if (!g)
       return NULL;
    g->fd = -1;
+   ((struct render_context *)g)->cache.limit = CACHE_SLOTS;
    unsigned span = DEST + ((output_bytes + UNIT - 1) & ~(UNIT - 1));
    if (init_hw(g, fd, span, 0)) {
       free(g);
@@ -151,8 +112,7 @@ struct gpu *gpup_3d_open(int fd, uint32_t output_bytes) {
 int gpup_3d_close(struct gpu *g) {
    struct render_context *ctx = (struct render_context *)g;
    int rc = g->pending ? complete_hw(g) : 0;
-   for (unsigned i = 0; i < CACHE_SLOTS; i++)
-      rc |= release_frame(g, &ctx->images[i].frame);
+   rc |= clear_imports(g, &ctx->cache);
    rc |= shutdown_hw(g);
    free(g);
    return rc;
@@ -203,7 +163,7 @@ int gpup_3d_begin(struct gpu *g, int prime, unsigned size, unsigned pitch,
        size < uv + pitch * ((height / 2 + 31) & ~31u) || size > g->span - DEST)
       return -1;
    struct render_context *ctx = (struct render_context *)g;
-   struct gpup_frame *frame = get_image(ctx, prime, size);
+   struct gpup_frame *frame = get_image(g, &ctx->cache, prime, size);
    if (!frame)
       return -1;
 
@@ -225,14 +185,14 @@ int gpup_3d_begin(struct gpu *g, int prime, unsigned size, unsigned pitch,
    memcpy(g->mem + y + sizeof stall, chroma, c);
    if (submit_hw(g, len / 4))
       return -1;
-   ctx->stats.submitted++;
+   ctx->submitted++;
    return 0;
 }
 
 const uint8_t *gpup_3d_finish(struct gpu *g) {
    if (complete_hw(g))
       return NULL;
-   ((struct render_context *)g)->stats.completions++;
+   ((struct render_context *)g)->completions++;
    return g->mem + DEST;
 }
 
@@ -268,4 +228,46 @@ int gpup_transfer(struct gpu *g, uint32_t from, uint32_t to, uint32_t size) {
       to += pitch * rows;
    }
    return 0;
+}
+
+int gpup_3d_sync_file(struct gpu *g) {
+   if (!g || !g->pending || g->failed) {
+      errno = EINVAL;
+      return -1;
+   }
+   struct d3dkmt_createsyncfile file = {
+      .device = g->dev, .monitored_fence = g->fence.sync_object, .fence_value = g->done + 1,
+   };
+   if (GPUP_CALL(g->fd, CREATESYNCFILE, &file) < 0)
+      return -1;
+   return (int)file.sync_file_handle;
+}
+
+// BGRA8 rectangle with nearest sampling. For solid fills upload a single
+// cache line to the context scratch space and stretch it across the target.
+int gpup_draw_rect(struct gpu *g, const struct gpup_rect *r) {
+   uint32_t capacity = g->span - DEST;
+   uint32_t sw = r->clear ? 16 : r->src_width, sh = r->clear ? 1 : r->src_height;
+   uint32_t dw = r->dst_width, dh = r->dst_height;
+   if (g->failed || g->pending || !sw || !sh || !dw || !dh || !r->width || !r->height ||
+       sw > 1024 || sh > 1024 || dw > 1024 || dh > 1024 ||
+       r->x >= dw || r->y >= dh || r->width > dw-r->x || r->height > dh-r->y ||
+       r->src > capacity || r->dst > capacity || (r->dst | r->src) % 64 ||
+       ((dw+15)&~15u)*dh*4 > capacity-r->dst || (!r->clear && (((sw+15)&~15u)*sh*4 > capacity-r->src ||
+       (r->src < r->dst + ((dw+15)&~15u)*dh*4 && r->dst < r->src + ((sw+15)&~15u)*sh*4))))
+      return -1;
+   uintptr_t base = (uintptr_t)gpup_transfer_base(g);
+   uintptr_t src = r->clear ? (uintptr_t)g->mem + SOURCE : base + r->src;
+   if (r->clear)
+      for (unsigned i = 0; i < 16; i++) ((uint32_t *)src)[i] = r->color;
+   memset(g->mem, 0, 4096);
+   struct intel_bb b = {.handle=1, .devid=0x7d67, .batch_offset=(uintptr_t)g->mem,
+                        .source=src, .dest=base + r->dst, .mem=g->mem, .scale=true};
+   struct intel_buf in = {.width=sw, .height=sh, .handle=2, .bpp=32, .depth=32, .mocs_index=5,
+                          .addr.offset=src, .surface[0].stride=((sw+15)&~15u)*4};
+   struct intel_buf out = {.width=dw, .height=dh, .handle=3, .bpp=32, .depth=32, .mocs_index=5,
+                           .addr.offset=b.dest, .surface[0].stride=((dw+15)&~15u)*4};
+   _gen9_render_op(&b, &in, 0, 0, r->width, r->height, &out, r->x, r->y,
+                   NULL, NULL, gen12p71_render_copy, sizeof(gen12p71_render_copy));
+   return run_hw(g, b.pos / 4);
 }

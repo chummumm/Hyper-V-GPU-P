@@ -158,7 +158,7 @@ static const struct drm_ioctl_desc gpup_ioctls[] = {
 };
 DEFINE_DRM_GEM_FOPS(gpup_fops);
 static const struct drm_driver gpup_driver = {
-	.driver_features = DRIVER_GEM | DRIVER_RENDER,
+	.driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
 	.fops = &gpup_fops,
 	.open = gpup_open,
 	.postclose = gpup_close,

@@ -2,7 +2,9 @@
 
 GPU-P support for Linux guests on Hyper-V, tested primarily with Debian 13 x86-64 and the Intel Arrow Lake iGPU (PCI ID `8086:7D67`).
 
-The project combines Mesa's Dozen (Vulkan) and Gallium D3D12 (OpenGL/VA-API) with a small GPL-licensed DRM module. The `dxgdrm` module exposes a render node and PRIME buffer allocation. GPU submission goes through the D3D12 userspace runtime and Microsoft `dxgkrnl` over GPU-P.
+The separate [experimental native driver](NATIVE.zh-CN.md) uses one kernel module and a shared userspace library. It has run H.264, HEVC Main 10, VP9 and AV1 decode, low-power H.264 encode from NV12 decoder surfaces, explicit cross-process fences and offscreen Vulkan blits on the test device. This target has no general Vulkan pipelines, window presentation or desktop integration.
+
+The default build combines Mesa's Dozen (Vulkan) and Gallium D3D12 (OpenGL/VA-API) with a small GPL-licensed DRM module. The `dxgdrm` module exposes a render node and PRIME buffer allocation. GPU submission goes through the D3D12 userspace runtime and Microsoft `dxgkrnl` over GPU-P.
 
 The `unified` target links the Vulkan ICD, OpenGL driver and VA-API entry point into one Mesa library. The loader and API dispatch libraries retain their standard interfaces. On Linux, dynamic thread-local storage and lazy X11 imports let the tested glibc applications and musl-based media process load the same Mesa file. The media process still needs ABI-compatible dependencies. The optional `video` target builds a smaller VA-only library. Run `tests/unified.py` with both initialization orders to check that all three APIs use one mapped backend.
 

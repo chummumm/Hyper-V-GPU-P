@@ -16,11 +16,34 @@ COUNTS = struct.Struct('=5Q')
 NV12 = 0x3231564e
 P010 = 0x30313050
 
-def reader(sock):
+class Completion:
+    """Import a consumer's GPU sync_file into a producer-owned DRM syncobj."""
+    def __init__(self):
+        self.drm = c.CDLL('libdrm.so.2')
+        self.fd = os.open('/dev/dri/renderD128', os.O_RDWR)
+        self.handle = U()
+        check(self.drm.drmSyncobjCreate(self.fd, 0, c.byref(self.handle)) == 0, 'syncobj create')
+
+    def wait(self, sock):
+        msg, fds, flags, _ = socket.recv_fds(sock, 1, 1, socket.MSG_CMSG_CLOEXEC)
+        check(msg == b'F' and len(fds) == 1, 'missing sync_file')
+        try:
+            check(self.drm.drmSyncobjImportSyncFile(self.fd, self.handle, fds[0]) == 0, 'import fence')
+        finally:
+            os.close(fds[0])
+        deadline = c.c_int64(time.monotonic_ns() + 2_000_000_000)
+        check(self.drm.drmSyncobjWait(self.fd, c.byref(self.handle), 1, deadline, 1, None) == 0, 'fence timeout')
+
+    def close(self):
+        check(self.drm.drmSyncobjDestroy(self.fd, self.handle) == 0, 'destroy syncobj')
+        os.close(self.fd)
+
+def reader(sock, fences=False):
     lib = c.CDLL('./gpup_drv_video.so')
     lib.gpup_3d_open.argtypes = [c.c_int, U]
     lib.gpup_3d_open.restype = c.c_void_p
     lib.gpup_3d_begin.argtypes = [c.c_void_p, c.c_int, U, U, U, U, U, c.c_bool]
+    lib.gpup_3d_sync_file.argtypes = [c.c_void_p]
     lib.gpup_3d_finish.argtypes = [c.c_void_p]
     lib.gpup_3d_finish.restype = c.c_void_p
     lib.gpup_3d_counters.argtypes = [c.c_void_p, c.c_void_p]
@@ -30,6 +53,7 @@ def reader(sock):
     context = lib.gpup_3d_open(dev, 32 << 20)
     os.close(dev)
     check(context, 'render open failed')
+    check(lib.gpup_3d_sync_file(context) < 0, 'exported an idle queue')
     try:
         while True:
             header, fds, flags, _ = socket.recv_fds(sock, FRAME.size, 1, socket.MSG_CMSG_CLOEXEC)
@@ -45,6 +69,14 @@ def reader(sock):
                 check(lib.gpup_3d_begin(*params) < 0, 'accepted a busy queue')
             finally:
                 os.close(fd)
+            if fences:
+                sync = lib.gpup_3d_sync_file(context)
+                check(sync >= 0, 'sync_file export failed')
+                try:
+                    check(not os.get_inheritable(sync), 'missing CLOEXEC')
+                    check(socket.send_fds(sock, [b'F'], [sync]) == 1, 'send fence')
+                finally:
+                    os.close(sync)
             dst = lib.gpup_3d_finish(context)
             check(dst, 'incomplete draw')
             digest = hashlib.sha256()
@@ -71,6 +103,7 @@ def produce(sock, video, ref):
     display = c.c_void_p()
     check(dec.start(os.fsencode(video), c.byref(display)) == 0, 'decoder open')
     surface, width, height = U(), U(), U()
+    completion = Completion()
     count, objects, held = 0, set(), None
     try:
         while True:
@@ -78,6 +111,7 @@ def produce(sock, video, ref):
             rc = dec.next_frame(c.byref(surface), c.byref(width), c.byref(height))
             if held is not None:
                 check(rc != 1 or surface.value != held, 'reused a retained VA surface')
+                completion.wait(sock)
                 check(sock.recv(32) == hashes[count-1], ('pixel mismatch', video, count-1))
                 dec.release_frame()
                 held = None
@@ -106,6 +140,7 @@ def produce(sock, video, ref):
     finally:
         dec.release_frame()
         dec.end_decode()
+        completion.close()
     check(count == len(hashes), 'missing frames')
     sock.shutdown(socket.SHUT_WR)
     imports, reuse, evictions, submitted, completed = COUNTS.unpack(sock.recv(COUNTS.size))
@@ -113,13 +148,13 @@ def produce(sock, video, ref):
     if len(objects) <= 8:
         check(imports == len(objects) and evictions == 0, 'avoidable import')
     print(f'{width.value}x{height.value} matched={count} imports={imports} hits={reuse} '
-          f'evictions={evictions} batches={submitted} waits={completed}', flush=True)
+          f'evictions={evictions} batches={submitted} waits={completed} sync_files={count}', flush=True)
 
 def main(video, ref):
     start = time.monotonic()
     sock, other = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     sock.settimeout(12)
-    with subprocess.Popen([sys.executable, '-B', __file__, '--reader', str(other.fileno())],
+    with subprocess.Popen([sys.executable, '-B', __file__, '--reader', str(other.fileno()), '--fences'],
                           pass_fds=(other.fileno(),)) as child:
         other.close()
         with sock:
@@ -129,6 +164,6 @@ def main(video, ref):
 
 if __name__ == '__main__':
     if sys.argv[1] == '--reader':
-        reader(socket.socket(fileno=int(sys.argv[2])))
+        reader(socket.socket(fileno=int(sys.argv[2])), '--fences' in sys.argv[3:])
     else:
         main(*sys.argv[1:])

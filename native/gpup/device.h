@@ -104,7 +104,11 @@ static int init_hw(struct gpu *g, int render_fd, uint32_t span, unsigned node) {
       return -1;
    g->node = node;
    struct gpup_info info = {0};
-   if (ioctl(render_fd, DRM_IOCTL_GPUP_INFO, &info) != 0 || info.abi != GPUP_ABI)
+#define GPUP_REQUIRE(name, id) | (1ull << (id))
+   const uint64_t required = 0 GPUP_OPS(GPUP_REQUIRE);
+#undef GPUP_REQUIRE
+   if (ioctl(render_fd, DRM_IOCTL_GPUP_INFO, &info) != 0 || info.abi != GPUP_ABI ||
+       !(info.flags & GPUP_CAP_GEM_BIND) || (info.operations & required) != required)
       return -1;
    int fd = g->fd = fcntl(render_fd, F_DUPFD_CLOEXEC, 0);
    if (fd < 0)
@@ -228,7 +232,7 @@ static int complete_hw(struct gpu *g) {
       return -1;
    uint64_t value = g->done + 1;
    if (!wait_for(g->fence.info.monitored_fence.fence_cpu_virtual_address, value)) {
-      fputs("native-video fence failed\n", stderr);
+      fprintf(stderr, "native-video fence failed (value=%llu)\n", *g->fence.info.monitored_fence.fence_cpu_virtual_address);
       g->failed = true;
       return -1;
    }

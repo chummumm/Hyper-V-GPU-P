@@ -21,3 +21,7 @@ struct gpup_3d_stats {
    uint64_t imports, reuse, evictions, submitted, completions;
 };
 void gpup_3d_counters(struct gpu *g, struct gpup_3d_stats *out);
+
+// Export a Linux sync_file for the one in-flight draw. The caller owns the fd.
+// The submitting process must still check the completion marker via finish.
+int gpup_3d_sync_file(struct gpu *g);

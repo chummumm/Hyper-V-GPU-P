@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
-// Explicit opt-in Vulkan loader experiment. Only a synchronous transfer queue.
+// Explicit opt-in Vulkan loader experiment. Synchronous copies and offscreen blits.
 // No default manifest, graphics/compute pipelines, WSI or conformance claim.
 #define VK_NO_PROTOTYPES
 #include <vulkan/vk_icd.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <unistd.h>
 #include <string.h>
 #include <stdio.h>
@@ -27,7 +28,13 @@ struct VkDevice_T {
 struct VkDeviceMemory_T { VkDevice dev; uint32_t base, size; bool mapped; };
 struct VkBuffer_T { VkDevice dev; VkDeviceMemory mem; uint32_t size, offset; VkBufferUsageFlags usage; };
 struct VkCommandPool_T { VkDevice dev; VkCommandBuffer head; };
-struct copy { uint32_t src, dst, size; };
+struct copy {
+   uint32_t src, dst, size;
+   enum { COPY_BUFFER, DRAW, TRANSITION } kind;
+   VkImage source, target;
+   VkImageLayout before, after;
+   struct gpup_rect rect;
+};
 struct VkCommandBuffer_T {
    VK_LOADER_DATA dispatch;
    VkCommandPool pool;
@@ -36,6 +43,8 @@ struct VkCommandBuffer_T {
    unsigned count;
    struct copy copies[MAX_COPIES];
 };
+
+#include "vk_image.h"
 
 static VkResult d_CreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a,
                                  VkInstance *out) {
@@ -81,8 +90,8 @@ static void d_GetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDevicePr
    *out = (VkPhysicalDeviceProperties){
       .apiVersion = VK_API_VERSION_1_0, .driverVersion = VK_MAKE_VERSION(0, 1, 0),
       .vendorID = 0x8086, .deviceID = 0x7d67, .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
-      .deviceName = "Intel 7D67 GPU-P (experimental copy queue only)",
-      .limits = {.maxMemoryAllocationCount = SLOT_COUNT, .minMemoryMapAlignment = 64,
+      .deviceName = "Intel 7D67 GPU-P (experimental offscreen probe)",
+      .limits = {.maxImageDimension2D = 1024, .maxImageArrayLayers = 1, .maxMemoryAllocationCount = SLOT_COUNT, .minMemoryMapAlignment = 64,
                  .nonCoherentAtomSize = 64, .bufferImageGranularity = 64,
                  .optimalBufferCopyOffsetAlignment = 64}
    };
@@ -90,7 +99,7 @@ static void d_GetPhysicalDeviceProperties(VkPhysicalDevice p, VkPhysicalDevicePr
 static void d_GetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice p, uint32_t *n,
                                                      VkQueueFamilyProperties *out) {
    if (out && !*n) return;
-   if (out) *out = (VkQueueFamilyProperties){.queueFlags = VK_QUEUE_TRANSFER_BIT, .queueCount = 1};
+   if (out) *out = (VkQueueFamilyProperties){.queueFlags = VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT, .minImageTransferGranularity = {1,1,1}, .queueCount = 1};
    *n = 1;
 }
 static void d_GetPhysicalDeviceMemoryProperties(VkPhysicalDevice p, VkPhysicalDeviceMemoryProperties *out) {
@@ -105,11 +114,17 @@ static void d_GetPhysicalDeviceFeatures(VkPhysicalDevice p, VkPhysicalDeviceFeat
 }
 static void d_GetPhysicalDeviceFormatProperties(VkPhysicalDevice p, VkFormat f, VkFormatProperties *out) {
    *out = (VkFormatProperties){0};
+   if (f == VK_FORMAT_B8G8R8A8_UNORM)
+      out->optimalTilingFeatures = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                                   VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
 }
 static VkResult d_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice p, VkFormat f, VkImageType t,
    VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *out) {
    *out = (VkImageFormatProperties){0};
-   return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if (!image_supported(f,t,tiling,usage,flags)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   *out = (VkImageFormatProperties){.maxExtent={1024,1024,1}, .maxMipLevels=1,
+          .maxArrayLayers=1,.sampleCounts=VK_SAMPLE_COUNT_1_BIT,.maxResourceSize=SLOT_BYTES};
+   return VK_SUCCESS;
 }
 static void d_GetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice p, VkFormat f, VkImageType t,
    VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkImageTiling tiling,
@@ -260,7 +275,7 @@ static void d_CmdCopyBuffer(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst,
          cmd->state = INVALID;
          return;
       }
-      cmd->copies[cmd->count++] = (struct copy){src->offset + from, dst->offset + to, size};
+      cmd->copies[cmd->count++] = (struct copy){.src=src->offset + from, .dst=dst->offset + to, .size=size};
    }
 }
 static VkResult d_EndCommandBuffer(VkCommandBuffer cmd) {
@@ -269,7 +284,7 @@ static VkResult d_EndCommandBuffer(VkCommandBuffer cmd) {
    return VK_SUCCESS;
 }
 static VkResult d_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *infos, VkFence fence) {
-   if (fence) return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (fence && d_GetFenceStatus(q->dev, fence) == VK_SUCCESS) return VK_ERROR_INITIALIZATION_FAILED;
    if (q->dev->lost) return VK_ERROR_DEVICE_LOST;
    for (unsigned i = 0; i < n; i++) {
       if (infos[i].waitSemaphoreCount || infos[i].signalSemaphoreCount || infos[i].pNext)
@@ -280,12 +295,26 @@ static VkResult d_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *infos, 
             return VK_ERROR_INITIALIZATION_FAILED;
          for (unsigned k = 0; k < cmd->count; k++) {
             struct copy op = cmd->copies[k];
-            if (gpup_transfer(q->dev->gpu, op.src, op.dst, op.size)) {
+            if (op.kind == TRANSITION) {
+               if (op.before != VK_IMAGE_LAYOUT_UNDEFINED && op.target->layout != op.before)
+                  return VK_ERROR_INITIALIZATION_FAILED;
+               op.target->layout = op.after;
+               continue;
+            }
+            if ((op.source && op.source->layout != op.before) || (op.target && op.target->layout != op.after))
+               return VK_ERROR_INITIALIZATION_FAILED;
+            int rc = op.kind == DRAW ? gpup_draw_rect(q->dev->gpu, &op.rect) :
+                                       gpup_transfer(q->dev->gpu, op.src, op.dst, op.size);
+            if (rc) {
                q->dev->lost = true;
                return VK_ERROR_DEVICE_LOST;
             }
          }
       }
+   }
+   if (fence && eventfd_write(fence->fd, 1)) {
+      q->dev->lost = true;
+      return VK_ERROR_DEVICE_LOST;
    }
    return VK_SUCCESS;
 }
@@ -301,6 +330,9 @@ static PFN_vkVoidFunction d_GetDeviceProcAddr(VkDevice d, const char *name) {
    ENTRY(BindBufferMemory); ENTRY(CreateCommandPool); ENTRY(DestroyCommandPool);
    ENTRY(AllocateCommandBuffers); ENTRY(FreeCommandBuffers); ENTRY(BeginCommandBuffer);
    ENTRY(CmdCopyBuffer); ENTRY(EndCommandBuffer); ENTRY(QueueSubmit);
+   ENTRY(CreateImage); ENTRY(DestroyImage); ENTRY(GetImageMemoryRequirements); ENTRY(BindImageMemory);
+   ENTRY(CmdPipelineBarrier); ENTRY(CmdClearColorImage); ENTRY(CmdBlitImage); ENTRY(CmdCopyImageToBuffer);
+   ENTRY(CreateFence); ENTRY(DestroyFence); ENTRY(ResetFences); ENTRY(GetFenceStatus); ENTRY(WaitForFences);
    ENTRY(QueueWaitIdle); ENTRY(DeviceWaitIdle);
    return NULL;
 }

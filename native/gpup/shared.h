@@ -100,3 +100,59 @@ fail:
    release_frame(g, f);
    return -1;
 }
+
+// Each 3D or encoder context has its own GPU address space. Keep one
+// open PRIME fd per cached binding so the identity cannot be recycled.
+#include <sys/stat.h>
+enum { CACHE_SLOTS = 8 };
+struct imported {
+   struct gpup_frame frame;
+   dev_t device;
+   ino_t inode;
+   uint64_t used;
+};
+struct import_cache {
+   struct imported images[MAX_SURFACES];
+   unsigned limit;
+   uint64_t imports, reuse, evictions;
+   uint64_t serial;
+};
+
+static struct gpup_frame *get_image(struct gpu *g, struct import_cache *ctx, int prime, uint32_t size) {
+   struct stat st;
+   if (g->pending || g->failed || prime < 0 || fstat(prime, &st) || st.st_size != size)
+      return NULL;
+   struct imported *slot = &ctx->images[0];
+   for (unsigned i = 0; i < ctx->limit; i++) {
+      struct imported *image = &ctx->images[i];
+      if (image->frame.size && image->device == st.st_dev && image->inode == st.st_ino) {
+         if (image->frame.size != size)
+            return NULL;
+         image->used = ++ctx->serial;
+         ctx->reuse++;
+         return &image->frame;
+      }
+      if (image->used < slot->used)
+         slot = image;
+   }
+   struct gpup_frame fresh = {0};
+   if (acquire_frame(g, &fresh, size, prime))
+      return NULL;
+   if (slot->frame.size) {
+      if (release_frame(g, &slot->frame)) {
+         release_frame(g, &fresh);
+         return NULL;
+      }
+      ctx->evictions++;
+   }
+   *slot = (struct imported){.frame = fresh, .device = st.st_dev, .inode = st.st_ino,
+                             .used = ++ctx->serial};
+   ctx->imports++;
+   return &slot->frame;
+}
+static int clear_imports(struct gpu *g, struct import_cache *ctx) {
+   int rc = 0;
+   for (unsigned i = 0; i < ctx->limit; i++)
+      rc |= release_frame(g, &ctx->images[i].frame);
+   return rc;
+}

@@ -33,4 +33,10 @@ assert 'gen12_emit_' not in out and 'intel_bb_pxp' not in out
 out = out[:out.index('if (fast_clear || dst->cc.disable)')] + 'assert(!fast_clear);\n' + out[out.index('gen8_emit_sip(ibb);'):]
 out = out[:out.index('intel_bb_emit_bbe(ibb);')] + 'assert(intel_bb_offset(ibb) + 32 < BATCH_STATE_SPLIT);\n}\n'
 out = out.replace('static struct {', 'static _Thread_local struct {')
+# For a scaled full-source rectangle the source endpoints span the
+# texture, independently of the destination rectangle's dimensions.
+for axis, dim in [('x', 'width'), ('y', 'height')]:
+    token = 'src_' + axis + ' + ' + dim
+    assert out.count(token) == (1 if axis == 'x' else 2)
+    out = out.replace(token, f'(ibb->scale ? intel_buf_{dim}(src) : {token})')
 Path('igt-state.inc').write_text(out)

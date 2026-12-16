@@ -4,6 +4,99 @@
 #pragma once
 enum { HCP_SCRATCH = 4 * UNIT, HCP_AUX = 9 * HCP_SCRATCH };
 
+static unsigned hcp_setup(struct session *s, const uint8_t *ids, unsigned refs,
+                          uintptr_t scratch, uintptr_t prob, uintptr_t mv, uintptr_t prev) {
+   bool vp9 = prob != 0;
+   uintptr_t base = (uintptr_t)s->gpu.mem;
+
+   uint32_t *storage = (void *)s->gpu.mem, *dw = storage;
+   struct bounds bounds = {base, s->gpu.span, s->frames, 0};
+   struct GFX125_MEMORYADDRESSATTRIBUTES sys = {.MOCS = 5 << 1};
+   struct GFX125_MEMORYADDRESSATTRIBUTES tile = {.MOCS = 5 << 1, .TiledResourceMode = TRMODE_TILEF};
+   EMIT(MI_FLUSH_DW, flush, flush.VideoPipelineCacheInvalidate = 1);
+   EMIT(MI_FORCE_WAKEUP, power, power.HEVCPowerWellControl = 1; power.MaskBits = 768);
+   EMIT(VD_CONTROL_STATE, cs, cs.PipelineInitialization = true);
+   EMIT(MFX_WAIT, wait, wait.MFXSyncControlFlag = 1);
+   EMIT(HCP_PIPE_MODE_SELECT, mode, mode.CodecSelect = Decode; mode.CodecStandardSelect = vp9 ? VP9 : HEVC);
+   EMIT(MFX_WAIT, wait, wait.MFXSyncControlFlag = 1);
+   for (unsigned ref = 0; ref < (vp9 ? 1 + refs : 2); ref++) {
+      EMIT(HCP_SURFACE_STATE, ss,
+           ss.SurfacePitch = s->pitch - 1;
+           ss.SurfaceID = vp9 ? (ref ? ref + 1 : 0) : (ref ? HCP_ReferencePicture : HCP_CurrentDecodedPicture);
+           ss.SurfaceFormat = s->tenbit ? P010 : PLANAR_420_8;
+           ss.YOffsetforUCb = s->uv;
+           ss.DefaultAlphaValue = 0xffff);
+   }
+#define ROW_STORE(field, index) \
+   buf.field##Address = scratch + HCP_SCRATCH * (index); buf.field##AddressAttributes = sys
+   EMIT(HCP_PIPE_BUF_ADDR_STATE, buf,
+        // Even unused address records require a valid cache policy.
+        buf.OriginalUncompressedPictureSourceAddressAttributes = sys;
+        buf.StreamOutDataDestinationAddressAttributes = sys;
+        buf.DecodedPictureStatusBufferAddressAttributes = sys;
+        buf.LCUILDBStreamOutBufferAddressAttributes = sys;
+        buf.VP9ProbabilityBufferAddressAttributes = sys;
+        buf.VP9SegmentIDBufferAddressAttributes = sys;
+        buf.VP9HVDLineRowStoreBufferAddressAttributes = sys;
+        buf.VP9HVDTileRowStoreBufferAddressAttributes = sys;
+        buf.SAOStreamOutDataDestinationBufferAddressAttributes = sys;
+        buf.FrameStatisticsStreamOutDataDestinationBufferAddressAttributes = sys;
+        buf.SSESourcePixelRowStoreBufferAddressAttributes = sys;
+        buf.HCPScalabilitySliceStateBufferAddressAttributes = sys;
+        buf.HCPScalabilityCABACDecodedSyntaxElementsBufferAddressAttributes = sys;
+        buf.MVUpperRightColumnStoreBufferAddressAttributes = sys;
+        buf.IntraPredictionUpperRightColumnStoreBufferAddressAttributes = sys;
+        buf.IntraPredictionLeftReconColumnStoreBufferAddressAttributes = sys;
+        buf.DecodedPictureAddress = surf_addr(s, s->target);
+        buf.DecodedPictureAddressAttributes = tile;
+        ROW_STORE(DeblockingFilterLineBuffer, 0);
+        ROW_STORE(DeblockingFilterTileLineBuffer, 1);
+        ROW_STORE(DeblockingFilterTileColumnBuffer, 2);
+        ROW_STORE(MetadataLineBuffer, 3);
+        ROW_STORE(MetadataTileLineBuffer, 4);
+        ROW_STORE(MetadataTileColumnBuffer, 5);
+        if (vp9) {
+           buf.SAOLineBufferAddressAttributes = sys;
+           buf.SAOTileLineBufferAddressAttributes = sys;
+           buf.SAOTileColumnBufferAddressAttributes = sys;
+           ROW_STORE(VP9HVDLineRowStoreBuffer, 6);
+           ROW_STORE(VP9HVDTileRowStoreBuffer, 7);
+           ROW_STORE(VP9SegmentIDBuffer, 8);
+           buf.VP9ProbabilityBufferAddress = prob;
+           if (refs) {
+              buf.CurrentMVTemporalBufferAddress = mv;
+              buf.CollocatedMVTemporalBufferAddress[0] = prev;
+           }
+        } else {
+           ROW_STORE(SAOLineBuffer, 6);
+           ROW_STORE(SAOTileLineBuffer, 7);
+           ROW_STORE(SAOTileColumnBuffer, 8);
+           buf.CurrentMVTemporalBufferAddress = mv_addr(s, s->target);
+        }
+        buf.CurrentMVTemporalBufferAddressAttributes = sys;
+        buf.ReferencePictureAddressAttributes = tile;
+        buf.CollocatedMVTemporalBufferAddressAttributes = sys;
+        for (unsigned i = 0; i < (vp9 ? refs : 8); i++) {
+           unsigned id = i < refs ? ids[i] : (refs ? ids[0] : s->target);
+           buf.ReferencePictureAddress[i] = surf_addr(s, id);
+           if (!vp9) buf.CollocatedMVTemporalBufferAddress[i] = mv_addr(s, id);
+        });
+#undef ROW_STORE
+   EMIT(HCP_IND_OBJ_BASE_ADDR_STATE, ind,
+        // Even unused address records require a valid cache policy.
+        ind.HCPIndirectCUObjectAddressAttributes = sys;
+        ind.HCPPAKBSEObjectAddressAttributes = sys;
+        ind.HCPVP9PAKCompressedHeaderSyntaxStreamInAddressAttributes = sys;
+        ind.HCPVP9PAKProbabilityCounterStreamOutAddressAttributes = sys;
+        ind.HCPVP9PAKProbabilityDeltasStreamInAddressAttributes = sys;
+        ind.HCPVP9PAKTileRecordStreamOutAddressAttributes = sys;
+        ind.HCPVP9PAKCULevelStatisticStreamOutAddressAttributes = sys;
+        ind.HCPIndirectBitstreamObjectBaseAddress = base + INPUT;
+        ind.HCPIndirectBitstreamObjectAddressAttributes = sys;
+        ind.HCPIndirectBitstreamObjectAccessUpperBound = base + POOL);
+   return dw - storage;
+}
+
 static unsigned hevc_decode(struct session *s, const VAPictureParameterBufferHEVC *p,
                             const VASliceParameterBufferHEVC *sl) {
    const __typeof__(p->pic_fields.bits) f = p->pic_fields.bits;
@@ -93,78 +186,9 @@ static unsigned hevc_decode(struct session *s, const VAPictureParameterBufferHEV
    }
    memset(s->gpu.mem + INPUT + total, 0, 4096);
    uintptr_t base = (uintptr_t)s->gpu.mem;
-   uintptr_t scratch = base + s->gpu.span - HCP_AUX;
-   uint32_t *storage = (void *)s->gpu.mem, *dw = storage;
-   struct bounds bounds = {base, s->gpu.span, s->frames};
-   struct GFX125_MEMORYADDRESSATTRIBUTES sys = {.MOCS = 5 << 1};
-   struct GFX125_MEMORYADDRESSATTRIBUTES tile = {.MOCS = 5 << 1, .TiledResourceMode = TRMODE_TILEF};
-   EMIT(MI_FLUSH_DW, flush, flush.VideoPipelineCacheInvalidate = 1);
-   EMIT(MI_FORCE_WAKEUP, power, power.HEVCPowerWellControl = 1; power.MaskBits = 768);
-   EMIT(VD_CONTROL_STATE, cs, cs.PipelineInitialization = true);
-   EMIT(MFX_WAIT, wait, wait.MFXSyncControlFlag = 1);
-   EMIT(HCP_PIPE_MODE_SELECT, mode, mode.CodecSelect = Decode; mode.CodecStandardSelect = HEVC);
-   EMIT(MFX_WAIT, wait, wait.MFXSyncControlFlag = 1);
-   for (unsigned ref = 0; ref < 2; ref++) {
-      EMIT(HCP_SURFACE_STATE, ss,
-           ss.SurfacePitch = s->pitch - 1;
-           ss.SurfaceID = ref ? HCP_ReferencePicture : HCP_CurrentDecodedPicture;
-           ss.SurfaceFormat = P010;
-           ss.YOffsetforUCb = s->uv;
-           ss.DefaultAlphaValue = 0xffff);
-   }
-#define ROW_STORE(field, index) \
-   buf.field##Address = scratch + HCP_SCRATCH * (index); buf.field##AddressAttributes = sys
-   EMIT(HCP_PIPE_BUF_ADDR_STATE, buf,
-        // Even unused address records require a valid cache policy.
-        buf.OriginalUncompressedPictureSourceAddressAttributes = sys;
-        buf.StreamOutDataDestinationAddressAttributes = sys;
-        buf.DecodedPictureStatusBufferAddressAttributes = sys;
-        buf.LCUILDBStreamOutBufferAddressAttributes = sys;
-        buf.VP9ProbabilityBufferAddressAttributes = sys;
-        buf.VP9SegmentIDBufferAddressAttributes = sys;
-        buf.VP9HVDLineRowStoreBufferAddressAttributes = sys;
-        buf.VP9HVDTileRowStoreBufferAddressAttributes = sys;
-        buf.SAOStreamOutDataDestinationBufferAddressAttributes = sys;
-        buf.FrameStatisticsStreamOutDataDestinationBufferAddressAttributes = sys;
-        buf.SSESourcePixelRowStoreBufferAddressAttributes = sys;
-        buf.HCPScalabilitySliceStateBufferAddressAttributes = sys;
-        buf.HCPScalabilityCABACDecodedSyntaxElementsBufferAddressAttributes = sys;
-        buf.MVUpperRightColumnStoreBufferAddressAttributes = sys;
-        buf.IntraPredictionUpperRightColumnStoreBufferAddressAttributes = sys;
-        buf.IntraPredictionLeftReconColumnStoreBufferAddressAttributes = sys;
-        buf.DecodedPictureAddress = surf_addr(s, s->target);
-        buf.DecodedPictureAddressAttributes = tile;
-        ROW_STORE(DeblockingFilterLineBuffer, 0);
-        ROW_STORE(DeblockingFilterTileLineBuffer, 1);
-        ROW_STORE(DeblockingFilterTileColumnBuffer, 2);
-        ROW_STORE(MetadataLineBuffer, 3);
-        ROW_STORE(MetadataTileLineBuffer, 4);
-        ROW_STORE(MetadataTileColumnBuffer, 5);
-        ROW_STORE(SAOLineBuffer, 6);
-        ROW_STORE(SAOTileLineBuffer, 7);
-        ROW_STORE(SAOTileColumnBuffer, 8);
-        buf.CurrentMVTemporalBufferAddress = mv_addr(s, s->target);
-        buf.CurrentMVTemporalBufferAddressAttributes = sys;
-        buf.ReferencePictureAddressAttributes = tile;
-        buf.CollocatedMVTemporalBufferAddressAttributes = sys;
-        for (unsigned i = 0; i < 8; i++) {
-           unsigned id = i < refs ? ids[i] : (refs ? ids[0] : s->target);
-           buf.ReferencePictureAddress[i] = surf_addr(s, id);
-           buf.CollocatedMVTemporalBufferAddress[i] = mv_addr(s, id);
-        });
-#undef ROW_STORE
-   EMIT(HCP_IND_OBJ_BASE_ADDR_STATE, ind,
-        // Even unused address records require a valid cache policy.
-        ind.HCPIndirectCUObjectAddressAttributes = sys;
-        ind.HCPPAKBSEObjectAddressAttributes = sys;
-        ind.HCPVP9PAKCompressedHeaderSyntaxStreamInAddressAttributes = sys;
-        ind.HCPVP9PAKProbabilityCounterStreamOutAddressAttributes = sys;
-        ind.HCPVP9PAKProbabilityDeltasStreamInAddressAttributes = sys;
-        ind.HCPVP9PAKTileRecordStreamOutAddressAttributes = sys;
-        ind.HCPVP9PAKCULevelStatisticStreamOutAddressAttributes = sys;
-        ind.HCPIndirectBitstreamObjectBaseAddress = base + INPUT;
-        ind.HCPIndirectBitstreamObjectAddressAttributes = sys;
-        ind.HCPIndirectBitstreamObjectAccessUpperBound = base + POOL);
+   uint32_t *storage = (void *)s->gpu.mem;
+   struct bounds bounds = {base, s->gpu.span, s->frames, 0};
+   uint32_t *dw = storage + hcp_setup(s, ids, refs, base + s->gpu.span - HCP_AUX, 0, 0, 0);
    for (unsigned size = 0; size < 4; size++)
       for (unsigned pred = 0; pred < 2; pred++)
          for (unsigned color = 0; color < (size == 3 ? 1u : 3u); color++) {

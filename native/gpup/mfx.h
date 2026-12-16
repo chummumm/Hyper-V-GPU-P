@@ -5,12 +5,13 @@
 struct bounds {
    uint64_t base, span;
    const struct gpup_frame *frames;
+   uint64_t encoder_input;
 };
 static inline uint64_t combine_media_address(struct bounds *b, void *location, uint64_t a,
                                              uint32_t delta) {
    assert((uintptr_t)location >= b->base && (uintptr_t)location < b->base + VIDEO_MARKER);
-   bool ok = !a || (a >= b->base + UNIT && a < b->base + b->span);
-   for (unsigned id = 1; !ok && id <= MAX_SURFACES; id++)
+   bool ok = !a || a == b->encoder_input || (a >= b->base + UNIT && a < b->base + b->span);
+   for (unsigned id = 1; b->frames && !ok && id <= MAX_SURFACES; id++)
       ok = a == b->frames[id].addr;
    assert(ok && !(a & (UNIT - 1)));
    return a + delta;
@@ -73,7 +74,7 @@ static unsigned decode(struct session *s, const VAPictureParameterBufferH264 *p,
    uint64_t base = (uintptr_t)s->gpu.mem;
    uint32_t *storage = (uint32_t *)s->gpu.mem;
    uint32_t *dw = storage;
-   struct bounds bounds = {base, s->gpu.span, s->frames};
+   struct bounds bounds = {base, s->gpu.span, s->frames, 0};
    // ARL MOCS 5 is uncached system memory. See Mesa isl_device_setup_mocs.
    struct GFX125_MEMORYADDRESSATTRIBUTES sysmem = {.MOCS = 5 << 1};
    EMIT(MI_FLUSH_DW, f, f.DWordLength = 2; f.VideoPipelineCacheInvalidate = 1);
