@@ -1,0 +1,300 @@
+--- a/src/gallium/targets/dri/meson.build
++++ b/src/gallium/targets/dri/meson.build
+@@ -44,4 +44,5 @@
+   libgallium_name,
+   files('dri_target.c'),
++  objects : files('gpup_native.o'),
+   include_directories : [
+     inc_include, inc_src, inc_mapi, inc_mesa, inc_gallium, inc_gallium_aux, inc_util, inc_gallium_drivers,
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -1,4 +1,6 @@
+ {
+ 	global:
++                gbmint_get_backend; __vaDriverInit_1_22; vk_icd*; gpup_3d_*; gpup_encode_*; gpup_compute_square;
++                clGetExtensionFunctionAddress; clGetPlatformInfo; clIcdGetPlatformIDsKHR;
+                 # shared-glapi exported from libgallium:
+                 _mesa_glapi_get_context;
+--- a/src/gallium/drivers/iris/meson.build
++++ b/src/gallium/drivers/iris/meson.build
+@@ -34,4 +34,5 @@
+   'iris_genx_protos.h',
+   'iris_kmd_backend.c',
++  'gpup/wddm.c',
+   'iris_kmd_backend.h',
+   'iris_measure.c',
+--- a/src/gallium/drivers/iris/iris_batch.c
++++ b/src/gallium/drivers/iris/iris_batch.c
+@@ -39,4 +39,5 @@
+ 
+ #include "iris_batch.h"
++#include "gpup/wddm.h"
+ #include "iris_bufmgr.h"
+ #include "iris_context.h"
+@@ -276,5 +277,12 @@
+    switch (devinfo->kmd_type) {
+    case INTEL_KMD_TYPE_I915:
+-      iris_i915_init_batches(ice);
++      if (iris_gpup_device(bufmgr)) {
++         iris_foreach_batch(ice, b) {
++            unsigned n = b == &ice->batches[IRIS_BATCH_BLITTER] ? 2 : 0;
++            b->i915.ctx_id = gpup_new_queue(iris_gpup_device(bufmgr), n);
++         }
++      } else {
++         iris_i915_init_batches(ice);
++      }
+       break;
+    case INTEL_KMD_TYPE_XE:
+@@ -535,5 +543,7 @@
+    switch (devinfo->kmd_type) {
+    case INTEL_KMD_TYPE_I915:
+-      iris_i915_destroy_batch(batch);
++      if (iris_gpup_device(bufmgr))
++         gpup_drop_queue(iris_gpup_device(bufmgr),batch->i915.ctx_id);
++      else iris_i915_destroy_batch(batch);
+       break;
+    case INTEL_KMD_TYPE_XE:
+@@ -714,5 +724,5 @@
+    switch (devinfo->kmd_type) {
+    case INTEL_KMD_TYPE_I915:
+-      return iris_i915_replace_batch(batch);
++      return !iris_gpup_device(bufmgr) && iris_i915_replace_batch(batch);
+    case INTEL_KMD_TYPE_XE:
+       return iris_xe_replace_batch(batch);
+--- a/src/gallium/drivers/iris/iris_bufmgr.c
++++ b/src/gallium/drivers/iris/iris_bufmgr.c
+@@ -66,4 +66,5 @@
+ #include "util/vma.h"
+ #include "iris_bufmgr.h"
++#include "gpup/wddm.h"
+ #include "iris_context.h"
+ #include "string.h"
+@@ -195,4 +196,5 @@
+ 
+ struct iris_bufmgr {
++   struct gpu *pv;
+    /**
+     * List into the list of bufmgr.
+@@ -572,5 +574,5 @@
+    switch (iris_bufmgr_get_device_info(bo->bufmgr)->kmd_type) {
+    case INTEL_KMD_TYPE_I915:
+-      if (iris_bo_is_external(bo))
++      if (!bo->bufmgr->pv && iris_bo_is_external(bo))
+          busy = iris_i915_bo_busy_gem(bo);
+       else
+@@ -1793,5 +1795,5 @@
+    switch (iris_bufmgr_get_device_info(bo->bufmgr)->kmd_type) {
+    case INTEL_KMD_TYPE_I915:
+-      if (iris_bo_is_external(bo))
++      if (!bo->bufmgr->pv && iris_bo_is_external(bo))
+          ret = iris_i915_bo_wait_gem(bo, timeout_ns);
+       else
+@@ -1824,4 +1826,8 @@
+ iris_bufmgr_destroy_global_vm(struct iris_bufmgr *bufmgr)
+ {
++   if (bufmgr->pv) {
++      gpup_close_device(bufmgr->pv);
++      return;
++   }
+    switch (bufmgr->devinfo.kmd_type) {
+    case INTEL_KMD_TYPE_I915:
+@@ -2298,4 +2304,5 @@
+ }
+ 
++#include "gpup/iris_gpup.h"
+ static bool
+ iris_bufmgr_init_global_vm(struct iris_bufmgr *bufmgr)
+@@ -2361,8 +2368,14 @@
+    bufmgr->kmd_backend = iris_kmd_backend_get(devinfo->kmd_type);
+ 
+-   intel_common_update_device_info(bufmgr->fd, devinfo);
+-
+-   if (!iris_bufmgr_init_global_vm(bufmgr))
+-      goto error_init_vm;
++   if (gpup_drm_fd(bufmgr->fd)) {
++      bufmgr->pv = gpup_open_device(bufmgr->fd);
++      if (!bufmgr->pv)
++         goto error_init_vm;
++      bufmgr->kmd_backend = &pv_backend;
++   } else {
++      intel_common_update_device_info(bufmgr->fd, devinfo);
++      if (!iris_bufmgr_init_global_vm(bufmgr))
++         goto error_init_vm;
++   }
+ 
+    STATIC_ASSERT(IRIS_MEMZONE_SHADER_START == 0ull);
+@@ -2575,5 +2588,8 @@
+    }
+ 
+-   if (!intel_get_device_info_from_fd(fd, &devinfo, 8, -1))
++   if (gpup_drm_fd(fd)) {
++      extern bool intel_gpup_device_info(struct intel_device_info *);
++      if (!intel_gpup_device_info(&devinfo)) return NULL;
++   } else if (!intel_get_device_info_from_fd(fd, &devinfo, 8, -1))
+       return NULL;
+ 
+--- a/src/gallium/drivers/iris/iris_bufmgr.h
++++ b/src/gallium/drivers/iris/iris_bufmgr.h
+@@ -231,4 +231,5 @@
+ 
+ struct iris_bo {
++   uint32_t pv_alloc;
+    /**
+     * Size in bytes of the buffer object.
+@@ -564,4 +565,5 @@
+ 
+ struct iris_bufmgr *iris_bufmgr_get_for_fd(int fd, bool bo_reuse);
++struct gpu *iris_gpup_device(struct iris_bufmgr *bm);
+ int iris_bufmgr_get_fd(struct iris_bufmgr *bufmgr);
+ 
+--- a/src/gallium/drivers/iris/iris_screen.c
++++ b/src/gallium/drivers/iris/iris_screen.c
+@@ -589,5 +589,6 @@
+    intel_perf_free(screen->perf_cfg);
+    iris_destroy_screen_measure(screen);
+-   util_queue_destroy(&screen->shader_compiler_queue);
++   if (util_queue_is_initialized(&screen->shader_compiler_queue))
++      util_queue_destroy(&screen->shader_compiler_queue);
+    glsl_type_singleton_decref();
+    iris_bo_unreference(screen->workaround_bo);
+@@ -817,5 +818,6 @@
+    screen->l3_config_cs = iris_get_default_l3_config(screen->devinfo, true);
+ 
+-   iris_disk_cache_init(screen);
++   if (!iris_gpup_device(screen->bufmgr))
++      iris_disk_cache_init(screen);
+ 
+    slab_create_parent(&screen->transfer_pool,
+@@ -860,4 +862,10 @@
+    intel_driver_ds_init();
+ 
++   /* Some clients must finish sandbox setup before any worker exists. */
++   if (iris_gpup_device(screen->bufmgr)) {
++      screen->precompile = false;
++      return pscreen;
++   }
++
+    /* FINISHME: Big core vs little core (for CPUs that have both kinds of
+     * cores) and, possibly, thread vs core should be considered here too.
+--- a/src/gallium/drivers/iris/iris_context.c
++++ b/src/gallium/drivers/iris/iris_context.c
+@@ -47,5 +47,6 @@
+    struct iris_screen *screen = (struct iris_screen *)ctx->screen;
+ 
+-   util_queue_finish(&screen->shader_compiler_queue);
++   if (util_queue_is_initialized(&screen->shader_compiler_queue))
++      util_queue_finish(&screen->shader_compiler_queue);
+ 
+    if (cb)
+@@ -396,5 +397,5 @@
+    screen->vtbl.init_copy_context(&ice->batches[IRIS_BATCH_BLITTER]);
+ 
+-   if (!(flags & PIPE_CONTEXT_PREFER_THREADED))
++   if (iris_gpup_device(screen->bufmgr) || !(flags & PIPE_CONTEXT_PREFER_THREADED))
+       return ctx;
+ 
+--- a/src/gallium/drivers/iris/iris_program.c
++++ b/src/gallium/drivers/iris/iris_program.c
+@@ -3820,4 +3820,6 @@
+ {
+    struct iris_screen *screen = (struct iris_screen *) pscreen;
++   if (!util_queue_is_initialized(&screen->shader_compiler_queue))
++      return;
+    util_queue_adjust_num_threads(&screen->shader_compiler_queue, max_threads,
+                                  false);
+--- a/src/gallium/drivers/iris/iris_resource.c
++++ b/src/gallium/drivers/iris/iris_resource.c
+@@ -134,5 +134,5 @@
+    }
+ 
+-   bool no_ccs = INTEL_DEBUG(DEBUG_NO_CCS) || (bind & PIPE_BIND_CONST_BW);
++   bool no_ccs = (intel_device_info_is_mtl_or_arl(devinfo) && !devinfo->has_aux_map) || INTEL_DEBUG(DEBUG_NO_CCS) || (bind & PIPE_BIND_CONST_BW);
+ 
+    /* Check remaining requirements. */
+@@ -862,5 +862,6 @@
+       isl_surf_get_hiz_surf(&screen->isl_dev, &res->surf, &res->aux.surf);
+ 
+-   const bool has_ccs = devinfo->has_aux_map || devinfo->has_flat_ccs ?
++   const bool has_ccs = iris_gpup_device(screen->bufmgr) ? false :
++      devinfo->has_aux_map || devinfo->has_flat_ccs ?
+       isl_surf_supports_ccs(&screen->isl_dev, &res->surf, &res->aux.surf) :
+       isl_surf_get_ccs_surf(&screen->isl_dev, &res->surf, &res->aux.surf, 0);
+--- a/src/intel/dev/intel_device_info.c
++++ b/src/intel/dev/intel_device_info.c
+@@ -1863,4 +1863,38 @@
+ }
+ 
++// Restricted to Arrow Lake-S. The kernel adapter is checked again at open.
++bool intel_gpup_device_info(struct intel_device_info *d);
++bool
++intel_gpup_device_info(struct intel_device_info *d)
++{
++   if (!intel_device_info_init_common(0x7d67, false, d))
++      return false;
++   d->kmd_type = INTEL_KMD_TYPE_I915;
++   d->gtt_size = 1ull << 40;
++   d->mem_alignment = 65536;
++   d->timestamp_frequency = 19200000;
++   d->has_context_isolation = true;
++   d->has_tiling_uapi = false;
++   d->has_aux_map = false;
++   /* GPUP has no i915 HWCONFIG query. Bound URB allocations instead of
++    * relying on the 768 KiB offline compiler placeholder. This budget is
++    * a tested limit for this device, not a measurement of its URB size. */
++   d->urb.size = 192;
++   d->has_compute_engine = false;
++   d->engine_class_supported_count[INTEL_ENGINE_CLASS_RENDER] = 1;
++   d->engine_class_supported_count[INTEL_ENGINE_CLASS_COPY] = 1;
++   if (!intel_device_info_compute_system_memory(d, false))
++      return false;
++   if (!intel_device_info_i915_update_from_masks(d, 1, 15, 64))
++      return false;
++   intel_device_info_update_after_hwconfig(d);
++   init_max_scratch_ids(d);
++   for (unsigned k = 0; k < ARRAY_SIZE(d->engine_class_prefetch); k++)
++      d->engine_class_prefetch[k] = intel_device_info_calc_engine_prefetch(d, k);
++   intel_device_info_init_was(d);
++   intel_device_info_apply_workarounds(d);
++   return true;
++}
++
+ bool
+ intel_get_device_info_from_fd(int fd, struct intel_device_info *devinfo, int min_ver, int max_ver)
+--- a/src/loader/loader.c
++++ b/src/loader/loader.c
+@@ -755,4 +755,8 @@
+       driver = loader_get_kernel_driver_name(fd);
+ 
++   if (driver && !strcmp(driver, "gpup")) {
++      free(driver);
++      return strdup("iris");
++   }
+    return driver;
+ }
+--- a/src/util/perf/u_trace.c
++++ b/src/util/perf/u_trace.c
+@@ -564,9 +564,11 @@
+       utctx->enabled_traces |= U_TRACE_TYPE_PERFETTO_ACTIVE;
+ 
+-   queue_init(utctx);
++   if (utctx->enabled_traces & U_TRACE_TYPE_REQUIRE_QUEUING)
++      queue_init(utctx);
+ 
+    simple_mtx_unlock(&ctx_list_mutex);
+ #else
+-   queue_init(utctx);
++   if (utctx->enabled_traces & U_TRACE_TYPE_REQUIRE_QUEUING)
++      queue_init(utctx);
+ #endif
+ 
+@@ -761,4 +763,10 @@
+    if (list_is_empty(chunks))
+       return;
++
++   queue_init(utctx);
++   if (!utctx->queue.jobs) {
++      free_chunks(chunks);
++      return;
++   }
+ 
+    struct u_trace_chunk *last_chunk =

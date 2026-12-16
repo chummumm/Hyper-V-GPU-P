@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+# Optional Debian chromium.d snippet. Only select compatibility WebGPU
+# when the active native VA and Gallium library are the same driver.
+if [ -d /sys/module/gpup ] && [ ! -e /dev/dxg ] &&
+   [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${LIBVA_DRIVERS_PATH:-}" ] &&
+   [ -f "$LIBVA_DRIVERS_PATH/gpup_drv_video.so" ] &&
+   [ "$LIBVA_DRIVERS_PATH/gpup_drv_video.so" -ef "$LIBVA_DRIVERS_PATH/libgallium-25.0.7-2+deb13u1.so" ]; then
+  case " ${CHROMIUM_FLAGS:-} $* " in
+    *" --headless"*|*" --ozone-platform=x11"*|*" --disable-gpu "*|*" --disable-webgpu"*|*" --use-angle"*|*" --use-gl"*|*" --use-vulkan"*|*" --use-webgpu-adapter"*|*" --force-webgpu-compat"*) ;;
+    *) CHROMIUM_FLAGS="${CHROMIUM_FLAGS:-} --use-webgpu-adapter=opengles --force-webgpu-compat" ;;
+  esac
+fi

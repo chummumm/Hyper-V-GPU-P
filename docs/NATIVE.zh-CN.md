@@ -74,6 +74,10 @@ VA 导出一个 Tile4 的 NV12 或 P010 对象。支持单层双平面与分层�
 
 ### Chromium 显示验证
 
+新增的 [Iris 路径与测试步骤](IRIS.zh-CN.md)使用 Debian 的 25.0.7 源码，合并视频与图形驱动入口。搭配识别原生渲染节点的 libdrm，Chromium 在沙箱开启的 Wayland 会话中默认启用核显合成、WebGL 2 和四种视频硬解。WebGPU 兼容模式仍需显式选择。
+
+#### 早期 llvmpipe 对照
+
 测试环境为 Chromium 156、Weston 无头 Wayland 合成器和 Debian Mesa。使用系统 libva 与配套的 GBM 后端。浏览器通过本机 HTTP 加载四个 720p 视频，分别核对媒体事件中的解码器、驱动完成帧数、EGL 导入结果和画布像素。验证时让浏览器进程使用同一套 Mesa 的 libEGL、libgbm、DRI 和 Gallium 库。
 
 - Mesa 25.0.7 在导入线性 DMA-BUF 时出现 EGL_BAD_ALLOC。媒体事件显示硬解，画布读数仍为全黑。改用 Debian trixie-backports 的 26.1.6 后，四个样片均能显示。
@@ -418,4 +422,4 @@ ffmpeg -nostdin -xerror -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_
 
 ## 后续工作
 
-下一步验证更多 AV1 片源、长时间码率收敛、运行中移除设备、HDR 字幕、多路持续负载及音视频同步。图形仍需通用绘制和窗口呈现，OpenGL 入口与通用 OpenCL 程序仍需验证。在 Chromium、Plex 和桌面分别验收前，请保留原来的驱动环境。
+下一步验证更多 AV1 片源、长时间码率收敛、运行中移除设备、HDR 字幕、多路持续负载及音视频同步。Iris 已通过初步的 OpenGL ES 绘制与 Wayland 窗口验证，长时间运行、通用 Vulkan、完整 WebGPU 与通用 OpenCL 程序仍需验证。在 Chromium、Plex 和桌面分别验收前，请保留原来的驱动环境。

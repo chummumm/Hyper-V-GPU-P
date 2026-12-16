@@ -1,0 +1,81 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<meta charset="utf-8">
+<title>GPU-P Iris rendering checks</title>
+<style>
+  body { margin: 3rem auto; width: min(90%, 50rem); font: 16px system-ui; }
+  pre { padding: 1rem; background: #eaf0f6; color: #183148; white-space: pre-wrap; }
+</style>
+<h1>GPU-P Iris rendering checks</h1>
+<p>Open on localhost. The stencil test expects 32 correct draws. WebGPU checks both a compute buffer and a rendered texture. Inspect the adapter vendor and fallback status alongside the results.</p>
+<pre id="status">Running…</pre>
+<script>
+(async()=>{
+ const canvas=document.createElement("canvas"),gl=canvas.getContext("webgl2",{antialias:true,stencil:true});
+ const r={gl2:!!gl, glSamples:gl?.getParameter(gl.SAMPLES), stencil:gl?.getParameter(gl.STENCIL_BITS),webgpu:false,videos:[]};
+ window.conclusion=r;
+ if(gl){
+  gl.clearColor(.2,.4,.8,1);gl.clear(gl.COLOR_BUFFER_BIT);
+  const px=new Uint8Array(4);gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);
+  r.webglPixel=[...px];
+ }
+ if(gl){
+   const pr=gl.createProgram();
+   for(const [type,source] of [
+    [gl.VERTEX_SHADER,"#version 300 es\nvoid main(){gl_Position=vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}"],
+    [gl.FRAGMENT_SHADER,"#version 300 es\nprecision highp float;out vec4 c;void main(){c=vec4(0.,1.,0.,1.);}"]]){
+    const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error('WebGL compile');
+    gl.attachShader(pr,s);gl.deleteShader(s);
+   }
+   gl.linkProgram(pr);gl.useProgram(pr);gl.enable(gl.STENCIL_TEST);
+   const q=new Uint8Array(4);
+   r.stencilDraws=0;
+   for(let j=0;j<32;j++){
+    const on=j%2;
+    gl.clearStencil(on);gl.clearColor(1,0,0,1);gl.clear(gl.STENCIL_BUFFER_BIT|gl.COLOR_BUFFER_BIT);
+    gl.stencilFunc(gl.EQUAL,1,255);gl.drawArrays(gl.TRIANGLES,0,3);
+    gl.readPixels(8,8,1,1,gl.RGBA,gl.UNSIGNED_BYTE,q);
+    if(q[0]!==255*(1-on)||q[1]!==255*on||q[2]!==0||q[3]!==255||gl.getError())break;
+    r.stencilDraws++;
+   }
+   gl.deleteProgram(pr);
+ }
+ try{
+  let a=await navigator.gpu?.requestAdapter();
+  r.standard=!!a; if(!a) a=await navigator.gpu?.requestAdapter({featureLevel:"compatibility"});
+  if(a){
+    r.gpu=[a.info.vendor,a.info.architecture,a.info.isFallbackAdapter];
+    const d=await a.requestDevice(),h=GPUBufferUsage;
+    const x=d.createBuffer({size:256,usage:h.STORAGE|h.COPY_SRC});
+    const y=d.createBuffer({size:256,usage:h.COPY_DST|h.MAP_READ});
+    const p=await d.createComputePipelineAsync({layout:'auto',compute:{module:d.createShaderModule({code:'@group(0) @binding(0) var<storage, read_write> data: array<u32>; @compute @workgroup_size(8) fn main(@builtin(global_invocation_id) i: vec3u) { data[i.x] = 7u*i.x + 19u; }'}),entryPoint:'main'}});
+    const c=d.createCommandEncoder(),pass=c.beginComputePass();
+    pass.setPipeline(p);pass.setBindGroup(0,d.createBindGroup({layout:p.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:x}}]}));
+    pass.dispatchWorkgroups(8);pass.end();c.copyBufferToBuffer(x,0,y,0,256);d.queue.submit([c.finish()]);
+    await y.mapAsync(GPUMapMode.READ);
+    r.webgpu=new Uint32Array(y.getMappedRange()).every((n,i)=>n===7*i+19);
+    // Exercise the WebGPU render pipeline and verify a texture copy.
+    const vtx="struct V { @builtin(position) p: vec4f }; @vertex fn vs(@builtin(vertex_index) k:u32) -> V { var r:V; r.p=vec4f(select(-1.,3.,k==1u),select(-1.,3.,k==2u),0.,1.);return r; } @fragment fn fs() -> @location(0) vec4f { return vec4f(0.,1.,0.,1.); }";
+    const module=d.createShaderModule({code:vtx});
+    const rp=await d.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:'fs',targets:[{format:'rgba8unorm'}]}});
+    const tex=d.createTexture({size:[64,32],format:'rgba8unorm',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC});
+    const read=d.createBuffer({size:64*32*4,usage:h.MAP_READ|h.COPY_DST});
+    for(let j=0;j<10;j++){
+      const enc=d.createCommandEncoder(), draw=enc.beginRenderPass({colorAttachments:[{view:tex.createView(),loadOp:'clear',clearValue:[1,0,0,1],storeOp:'store'}]});
+      draw.setPipeline(rp);draw.draw(3);draw.end();
+      enc.copyTextureToBuffer({texture:tex},{buffer:read,bytesPerRow:256},[64,32]);
+      d.queue.submit([enc.finish()]);
+    }
+    await read.mapAsync(GPUMapMode.READ);
+    r.webgpuDraw=new Uint8Array(read.getMappedRange()).every((x,j)=>x===(j%2?255:0));
+    read.unmap();tex.destroy();
+    y.unmap();d.destroy();
+  }
+ }catch(e){r.gpuError=e.name;}
+ r.done=true;
+ document.getElementById("status").textContent=JSON.stringify(r,null,2);
+})().catch(e=>{document.getElementById("status").textContent=e.message;});
+</script>
+</html>

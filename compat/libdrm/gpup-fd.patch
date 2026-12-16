@@ -1,0 +1,38 @@
+--- a/xf86drm.c
++++ b/xf86drm.c
+@@ -3334,18 +3334,35 @@
+ #else
+     return maj == DRM_MAJOR;
+ #endif
+ }
+
++#include "gpup_drm.h"
+ drm_public int drmGetNodeTypeFromFd(int fd)
+ {
+     struct stat sbuf;
+     int maj, min, type;
+
+     if (fstat(fd, &sbuf))
+         return -1;
+
++    /* A render-only GPU-P fd identifies its class without a sysfs walk.
++     * Primary node opens cannot answer GPUP_INFO. Other drivers keep the
++     * standard lookup, including the checks for older device layouts. */
++    if (S_ISCHR(sbuf.st_mode) && major(sbuf.st_rdev) == 226) {
++        drmVersionPtr v = drmGetVersion(fd);
++        const bool gpup = v && v->name && !strcmp(v->name, "gpup");
++        if (v)
++            drmFreeVersion(v);
++        if (gpup) {
++            struct gpup_info info = {0};
++            if (drmIoctl(fd, DRM_IOCTL_GPUP_INFO, &info) == 0 &&
++                info.abi == GPUP_ABI && (info.flags & GPUP_CAP_GEM_BIND))
++                return DRM_NODE_RENDER;
++        }
++    }
++
+     maj = major(sbuf.st_rdev);
+     min = minor(sbuf.st_rdev);
+
+     if (!drmNodeIsDRM(maj, min) || !S_ISCHR(sbuf.st_mode)) {
+         errno = EINVAL;
