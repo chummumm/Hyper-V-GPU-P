@@ -4,6 +4,8 @@
 
 [English overview](docs/README.en.md) · [中文构建与使用说明](docs/BUILD.zh-CN.md) · [验证范围](docs/VALIDATION.zh-CN.md) · [许可证与上游来源](NOTICE.md)
 
+**原生实验驱动**　[单模块、视频与 3D 的实测范围及构建说明](docs/NATIVE.zh-CN.md)。该构建目标独立于下图的默认 Mesa 路径，尚未接入桌面图形 API。
+
 ```mermaid
 flowchart LR
     A["Linux 应用"] -->|"Vulkan / OpenGL / VA-API"| B["一个 Mesa 系统驱动<br/>Dozen / Gallium D3D12"]

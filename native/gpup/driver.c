@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: MIT
+// Experimental single-session, progressive, up to 16 slices per frame, H.264 VA-API decoder.
+#include <va/va_backend.h>
+#include <va/va_drmcommon.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include "device.h"
+#include "shared.h"
+#include <drm_fourcc.h>
+#include "stubs.h"
+typedef VADriverContextP V;
+typedef VAStatus Status;
+#define REQ(ok)                                                                                         \
+   do {                                                                                                 \
+      if (!(ok)) {                                                                                      \
+         fprintf(stderr, "native-video invalid %s %d\n", __func__, __LINE__);                           \
+         return VA_STATUS_ERROR_INVALID_PARAMETER;                                                      \
+      }                                                                                                 \
+   } while (0)
+struct buffer {
+   uint8_t *data;
+   unsigned bytes;
+   VABufferType type;
+};
+enum { SLOTS = 64, DOWNLOADS = 16, MAX_SLICES = 16 };
+struct session {
+   struct gpu gpu;
+   struct gpup_frame frames[MAX_SURFACES + 1];
+   unsigned width, height, pitch, uv, surface, stride, target;
+   bool used[MAX_SURFACES + 1], valid[MAX_SURFACES + 1];
+   struct buffer b[SLOTS];
+   pthread_mutex_t lock;
+   unsigned par, iq, ns, nd, sl[MAX_SLICES], input[MAX_SLICES], slices;
+   bool ready;
+   atomic_uint images;
+   unsigned submitted[3];
+   struct {
+      VAImage img;
+      uint8_t *data;
+   } dl[DOWNLOADS];
+};
+#include "mfx.h"
+#define SESSION struct session *s = c->pDriverData
+static VAProfile supported[] = {VAProfileH264ConstrainedBaseline, VAProfileH264Main, VAProfileH264High};
+static VAImageFormat nv = {.fourcc = VA_FOURCC_NV12, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 12};
+static Status profiles(V c, VAProfile *p, int *n) {
+   memcpy(p, supported, sizeof supported);
+   *n = 3;
+   return 0;
+}
+static Status entry(V c, VAProfile p, VAEntrypoint *e, int *n) {
+   for (unsigned k = 0; k < 3; k++)
+      if (p == supported[k]) {
+         *e = VAEntrypointVLD;
+         *n = 1;
+         return 0;
+      }
+   *n = 0;
+   return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+}
+static Status attrs(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n) {
+   for (int i = 0; i < n; i++)
+      a[i].value = a[i].type == VAConfigAttribRTFormat ? VA_RT_FORMAT_YUV420 : VA_ATTRIB_NOT_SUPPORTED;
+   return 0;
+}
+static Status config(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n, VAConfigID *id) {
+   VAEntrypoint expect;
+   int count;
+   REQ(!entry(c, p, &expect, &count) && e == expect);
+   *id = 1;
+   return 0;
+}
+static Status no_op(V c, unsigned id) { return 0; }
+static Status attributes(V c, VAConfigID id, VASurfaceAttrib *a, unsigned *n) {
+   if (a) {
+      REQ(*n >= 1);
+      *a = (VASurfaceAttrib){.type = VASurfaceAttribPixelFormat,
+                             .flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+                             .value = {.type = VAGenericValueTypeInteger, .value.i = VA_FOURCC_NV12}};
+   }
+   *n = 1;
+   return 0;
+}
+static unsigned align_to(unsigned a, unsigned b) { return (a + b - 1) & ~(b - 1); }
+static Status surfaces(V c, unsigned format, unsigned w, unsigned h, VASurfaceID *ids, unsigned n,
+                       VASurfaceAttrib *a, unsigned ac) {
+   SESSION;
+   REQ(format == VA_RT_FORMAT_YUV420 && w && h && w <= 3840 && h <= 2160 && n <= MAX_SURFACES);
+   for (unsigned i = 0; i < ac; i++)
+      REQ((a[i].type != VASurfaceAttribPixelFormat || a[i].value.value.i == VA_FOURCC_NV12) &&
+          (a[i].type != VASurfaceAttribMemoryType ||
+           a[i].value.value.i == VA_SURFACE_ATTRIB_MEM_TYPE_VA));
+   unsigned width = align_to(w, 16), height = align_to(h, 16);
+   REQ(!s->width || (s->width == width && s->height == height));
+   s->width = width;
+   s->height = height;
+   for (unsigned i = 1; i <= MAX_SURFACES && n; i++)
+      if (!s->used[i]) {
+         *ids++ = i;
+         s->used[i] = true;
+         n--;
+      }
+   REQ(!n);
+   return 0;
+}
+static Status surface_old(V c, int w, int h, int f, int n, VASurfaceID *ids) {
+   return surfaces(c, f, w, h, ids, n, NULL, 0);
+}
+static Status drop_surfaces(V c, VASurfaceID *ids, int n) {
+   SESSION;
+   for (int i = 0; i < n; i++) {
+      REQ(ids[i] && ids[i] <= MAX_SURFACES);
+      s->used[ids[i]] = s->valid[ids[i]] = false;
+   }
+   return 0;
+}
+static Status create(V c, VAConfigID id, int w, int h, int flags, VASurfaceID *targets, int n,
+                     VAContextID *ctx) {
+   SESSION;
+   REQ(s->gpu.fd < 0 && w > 0 && h > 0 && align_to(w, 16) == s->width && align_to(h, 16) == s->height);
+   s->pitch = align_to(w, 128);
+   s->uv = align_to(h, 32);
+   s->surface = align_to(s->pitch * (s->uv + align_to(s->height / 2, 32)), UNIT);
+   // Only the pictures leave the process. Motion vectors stay private.
+   s->stride = align_to(s->width / 16 * (s->height / 16) * 128, UNIT);
+   const struct drm_state *drm = c->drm_state;
+   REQ(drm && drm->fd >= 0 && !init_hw(&s->gpu, drm->fd, POOL + MAX_SURFACES * s->stride, 1));
+   *ctx = 1;
+   return 0;
+}
+static Status destroy(V c, VAContextID id) {
+   SESSION;
+   fprintf(stderr, "native-video completed=%lu I=%u P=%u B=%u slices=%u downloads=%u\n", s->gpu.done,
+           s->submitted[2], s->submitted[0], s->submitted[1], s->slices, s->images);
+   int rc = 0;
+   for (unsigned i = 1; i <= MAX_SURFACES; i++)
+      rc |= release_frame(&s->gpu, &s->frames[i]);
+   rc |= shutdown_hw(&s->gpu);
+   REQ(!rc);
+   memset(s->valid, 0, sizeof s->valid);
+   return 0;
+}
+static Status buffer(V c, VAContextID ctx, VABufferType t, unsigned size, unsigned n, void *data,
+                     VABufferID *id) {
+   SESSION;
+   REQ(n == 1 && size && size <= 4 * 1024 * 1024);
+   uint8_t *payload = calloc(1, size);
+   if (!payload)
+      return VA_STATUS_ERROR_ALLOCATION_FAILED;
+   if (data)
+      memcpy(payload, data, size);
+   pthread_mutex_lock(&s->lock);
+   for (unsigned i = 1; i < SLOTS; i++)
+      if (!s->b[i].data) {
+         s->b[i] = (struct buffer){payload, size, t};
+         *id = i;
+         pthread_mutex_unlock(&s->lock);
+         return 0;
+      }
+   pthread_mutex_unlock(&s->lock);
+   free(payload);
+   return VA_STATUS_ERROR_ALLOCATION_FAILED;
+}
+static Status drop_buffer(V c, VABufferID id) {
+   SESSION;
+   REQ(id && id < SLOTS);
+   pthread_mutex_lock(&s->lock);
+   uint8_t *payload = s->b[id].data;
+   s->b[id] = (struct buffer){0};
+   pthread_mutex_unlock(&s->lock);
+   free(payload);
+   return 0;
+}
+static Status map(V c, VABufferID id, void **ptr) {
+   SESSION;
+   REQ(id && id < SLOTS + DOWNLOADS);
+   *ptr = id < SLOTS ? s->b[id].data : s->dl[id - SLOTS].data;
+   REQ(*ptr);
+   return 0;
+}
+static Status map2(V c, VABufferID id, void **ptr, uint32_t flags) { return map(c, id, ptr); }
+static Status begin(V c, VAContextID ctx, VASurfaceID id) {
+   SESSION;
+   REQ(id && id <= MAX_SURFACES && s->used[id] && s->gpu.mem && !s->gpu.failed);
+   if (!s->frames[id].size && acquire_frame(&s->gpu, &s->frames[id], s->surface, -1))
+      return VA_STATUS_ERROR_ALLOCATION_FAILED;
+   s->target = id;
+   s->ready = false;
+   s->valid[id] = false;
+   s->par = s->iq = s->ns = s->nd = 0;
+   return 0;
+}
+static Status render(V c, VAContextID id, VABufferID *ids, int n) {
+   SESSION;
+   s->ready = false;
+   REQ(s->target && n > 0);
+   for (int i = 0; i < n; i++) {
+      unsigned k = ids[i];
+      REQ(k && k < SLOTS && s->b[k].data);
+      unsigned len = s->b[k].bytes;
+      switch (s->b[k].type) {
+      case VAPictureParameterBufferType:
+         REQ(!s->par && len == sizeof(VAPictureParameterBufferH264));
+         s->par = k;
+         break;
+      case VAIQMatrixBufferType:
+         REQ(!s->iq && len == sizeof(VAIQMatrixBufferH264));
+         s->iq = k;
+         break;
+      case VASliceParameterBufferType:
+         REQ(s->ns < MAX_SLICES && len == sizeof(VASliceParameterBufferH264));
+         s->sl[s->ns++] = k;
+         break;
+      case VASliceDataBufferType:
+         REQ(s->nd < MAX_SLICES);
+         s->input[s->nd++] = k;
+         break;
+      default:
+         return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
+      }
+   }
+   s->ready = true;
+   return 0;
+}
+static Status end(V c, VAContextID id) {
+   SESSION;
+   REQ(s->ready && s->par && s->iq && s->ns && s->ns == s->nd && s->target && !s->gpu.failed);
+   s->ready = false;
+   REQ(s->b[s->par].data && s->b[s->iq].data && s->b[s->sl[0]].data);
+   VASliceParameterBufferH264 *sl = (void *)s->b[s->sl[0]].data;
+   unsigned words = decode(s, (void *)s->b[s->par].data, (void *)s->b[s->iq].data, sl);
+   REQ(words && !run_hw(&s->gpu, words));
+   s->submitted[sl->slice_type]++;
+   s->slices += s->ns;
+   s->valid[s->target] = true;
+   s->target = 0;
+   return 0;
+}
+static Status sync_surface(V c, VASurfaceID id) {
+   SESSION;
+   REQ(id && id <= MAX_SURFACES && s->valid[id]);
+   return 0;
+}
+static Status sync2(V c, VASurfaceID id, uint64_t timeout) { return sync_surface(c, id); }
+static Status formats(V c, VAImageFormat *f, int *n) {
+   *n = 1;
+   *f = nv;
+   return 0;
+}
+static Status image(V c, VAImageFormat *f, int w, int h, VAImage *img) {
+   SESSION;
+   REQ(f->fourcc == VA_FOURCC_NV12 && w > 0 && h > 0 && !(w % 2) && !(h % 2) &&
+       (unsigned)w <= s->width && (unsigned)h <= s->height);
+   *img = (VAImage){.format = nv,
+                    .width = w,
+                    .height = h,
+                    .num_planes = 2,
+                    .pitches = {w, w},
+                    .offsets = {0, w * h},
+                    .data_size = w * h * 3 / 2};
+   // The download thread and decoder own disjoint buffer IDs.
+   uint8_t *payload = malloc(img->data_size);
+   if (!payload)
+      return VA_STATUS_ERROR_ALLOCATION_FAILED;
+   pthread_mutex_lock(&s->lock);
+   for (unsigned i = 0; i < DOWNLOADS; i++)
+      if (!s->dl[i].data) {
+         img->image_id = img->buf = SLOTS + i;
+         s->dl[i].img = *img;
+         s->dl[i].data = payload;
+         pthread_mutex_unlock(&s->lock);
+         return 0;
+      }
+   pthread_mutex_unlock(&s->lock);
+   free(payload);
+   return VA_STATUS_ERROR_ALLOCATION_FAILED;
+}
+static Status drop_image(V c, VAImageID id) {
+   SESSION;
+   REQ(id >= SLOTS && id < SLOTS + DOWNLOADS);
+   pthread_mutex_lock(&s->lock);
+   uint8_t *ptr = s->dl[id - SLOTS].data;
+   s->dl[id - SLOTS].data = NULL;
+   pthread_mutex_unlock(&s->lock);
+   free(ptr);
+   return 0;
+}
+static Status download(V c, VASurfaceID id, int x, int y, unsigned w, unsigned h, VAImageID image) {
+   SESSION;
+   REQ(!sync_surface(c, id) && !x && !y && image >= SLOTS && image < SLOTS + DOWNLOADS &&
+       w == s->dl[image - SLOTS].img.width && h == s->dl[image - SLOTS].img.height &&
+       s->dl[image - SLOTS].data);
+   // Tile4 to linear NV12 for the explicitly requested CPU download only.
+   int fd = s->frames[id].prime;
+   uint8_t *dst = s->dl[image - SLOTS].data;
+   uint8_t *src = mmap(NULL, s->surface, PROT_READ, MAP_SHARED, fd, 0);
+   if (src == MAP_FAILED)
+      return VA_STATUS_ERROR_OPERATION_FAILED;
+   struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+   if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) {
+      munmap(src, s->surface);
+      return VA_STATUS_ERROR_OPERATION_FAILED;
+   }
+   for (unsigned j = 0; j < h + h / 2; j++) {
+      unsigned row = j < h ? j : j - h + s->uv;
+      unsigned start =
+          (row / 32) * s->pitch * 32 + (row % 32 / 8) * 1024 + (row % 8 / 4) * 256 + (row % 4) * 16;
+      for (unsigned i = 0; i < w; i += 16) {
+         unsigned off = start + i / 128 * 4096 + i % 128 / 64 * 512 + (i % 64 / 16) * 64;
+         memcpy(dst + j * w + i, src + off, w - i < 16 ? w - i : 16);
+      }
+   }
+   sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+   int rc = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+   munmap(src, s->surface);
+   if (rc)
+      return VA_STATUS_ERROR_OPERATION_FAILED;
+   s->images++;
+   return 0;
+}
+// Synchronous producer. The caller must keep the VA frame alive and
+// finish reading before returning it to the decoder for reuse.
+static Status export_frame(V c, VASurfaceID id, uint32_t type, uint32_t flags, void *desc) {
+   SESSION;
+   if (type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
+      return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+   REQ(desc && !sync_surface(c, id) && (flags & VA_EXPORT_SURFACE_READ_ONLY) &&
+       !(flags & ~(VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS |
+                   VA_EXPORT_SURFACE_SEPARATE_LAYERS)) &&
+       !((flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) && (flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS)));
+   int fd = fcntl(s->frames[id].prime, F_DUPFD_CLOEXEC, 0);
+   if (fd < 0)
+      return VA_STATUS_ERROR_OPERATION_FAILED;
+   VADRMPRIMESurfaceDescriptor *d = desc;
+   *d = (VADRMPRIMESurfaceDescriptor){
+       .fourcc = VA_FOURCC_NV12, .width = s->width, .height = s->height,
+       .num_objects = 1, .objects = {{.fd = fd, .size = s->surface,
+                                      .drm_format_modifier = I915_FORMAT_MOD_4_TILED}},
+       .num_layers = 1, .layers = {{.drm_format = DRM_FORMAT_NV12, .num_planes = 2,
+                                   .offset = {0, s->uv * s->pitch}, .pitch = {s->pitch, s->pitch}}}};
+   if (flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) {
+      d->num_layers = 2;
+      d->layers[0].drm_format = DRM_FORMAT_R8;
+      d->layers[0].num_planes = d->layers[1].num_planes = 1;
+      d->layers[1].drm_format = DRM_FORMAT_GR88;
+      d->layers[1].pitch[0] = s->pitch;
+      d->layers[1].offset[0] = s->uv * s->pitch;
+      d->layers[0].offset[1] = d->layers[0].pitch[1] = 0;
+   }
+   return 0;
+}
+static Status terminate(V c) {
+   SESSION;
+   if (s->gpu.fd >= 0)
+      destroy(c, 1);
+   for (unsigned i = 0; i < SLOTS; i++)
+      free(s->b[i].data);
+   for (unsigned i = 0; i < DOWNLOADS; i++)
+      free(s->dl[i].data);
+   pthread_mutex_destroy(&s->lock);
+   free(s);
+   c->pDriverData = NULL;
+   return 0;
+}
+VAStatus __vaDriverInit_1_22(V c) {
+   if (!c->drm_state || (c->display_type != VA_DISPLAY_DRM && c->display_type != VA_DISPLAY_DRM_RENDERNODES))
+      return VA_STATUS_ERROR_OPERATION_FAILED;
+   struct session *s = calloc(1, sizeof *s);
+   if (!s)
+      return VA_STATUS_ERROR_ALLOCATION_FAILED;
+   if (pthread_mutex_init(&s->lock, NULL)) {
+      free(s);
+      return VA_STATUS_ERROR_ALLOCATION_FAILED;
+   }
+   atomic_init(&s->images, 0);
+   s->gpu.fd = -1;
+   c->pDriverData = s;
+   c->version_major = 1;
+   c->version_minor = 22;
+   c->max_profiles = 3;
+   c->max_entrypoints = 1;
+   c->max_attributes = 1;
+   c->max_image_formats = 1;
+   c->max_subpic_formats = c->max_display_attributes = 1;
+   c->str_vendor = "Intel 7D67 H.264 via GPU-P DRM (experimental)";
+   struct VADriverVTable *t = c->vtable;
+   set_stubs(t);
+   t->vaTerminate = terminate;
+   t->vaQueryConfigProfiles = profiles;
+   t->vaQueryConfigEntrypoints = entry;
+   t->vaGetConfigAttributes = attrs;
+   t->vaCreateConfig = config;
+   t->vaDestroyConfig = no_op;
+   t->vaCreateSurfaces = surface_old;
+   t->vaCreateSurfaces2 = surfaces;
+   t->vaDestroySurfaces = drop_surfaces;
+   t->vaQuerySurfaceAttributes = attributes;
+   t->vaCreateContext = create;
+   t->vaDestroyContext = destroy;
+   t->vaCreateBuffer = buffer;
+   t->vaMapBuffer = map;
+   t->vaMapBuffer2 = map2;
+   t->vaUnmapBuffer = no_op;
+   t->vaDestroyBuffer = drop_buffer;
+   t->vaBeginPicture = begin;
+   t->vaRenderPicture = render;
+   t->vaEndPicture = end;
+   t->vaSyncSurface = sync_surface;
+   t->vaSyncSurface2 = sync2;
+   t->vaQueryImageFormats = formats;
+   t->vaCreateImage = image;
+   t->vaDestroyImage = drop_image;
+   t->vaGetImage = download;
+   t->vaExportSurfaceHandle = export_frame;
+   return 0;
+}

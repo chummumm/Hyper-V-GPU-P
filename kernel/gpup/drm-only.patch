@@ -1,0 +1,437 @@
+--- a/dxgmodule.c
++++ b/dxgmodule.c
+@@ -368,7 +368,7 @@
+  * Returns dxgprocess for the current executing process.
+  * Creates dxgprocess if it doesn't exist.
+  */
+-static struct dxgprocess *dxgglobal_get_current_process(void)
++struct dxgprocess *dxgglobal_get_current_process(void)
+ {
+ 	/*
+ 	 * Find the DXG process for the current process.
+@@ -401,55 +401,6 @@
+ }
+ 
+ /*
+- * File operations for the /dev/dxg device
+- */
+-
+-static int dxgk_open(struct inode *n, struct file *f)
+-{
+-	int ret = 0;
+-	struct dxgprocess *process;
+-
+-	DXG_TRACE("%p %d %d", f, current->pid, current->tgid);
+-
+-	/* Find/create a dxgprocess structure for this process */
+-	process = dxgglobal_get_current_process();
+-
+-	if (process) {
+-		f->private_data = process;
+-	} else {
+-		DXG_TRACE("cannot create dxgprocess");
+-		ret = -EBADF;
+-	}
+-
+-	return ret;
+-}
+-
+-static int dxgk_release(struct inode *n, struct file *f)
+-{
+-	struct dxgprocess *process;
+-
+-	process = (struct dxgprocess *)f->private_data;
+-	DXG_TRACE("%p, %p", f, process);
+-
+-	if (process == NULL)
+-		return -EINVAL;
+-
+-	kref_put(&process->process_kref, dxgprocess_release);
+-	kref_put(&process->process_mem_kref, dxgprocess_mem_release);
+-
+-	f->private_data = NULL;
+-	return 0;
+-}
+-
+-const struct file_operations dxgk_fops = {
+-	.owner = THIS_MODULE,
+-	.open = dxgk_open,
+-	.release = dxgk_release,
+-	.compat_ioctl = dxgk_compat_ioctl,
+-	.unlocked_ioctl = dxgk_unlocked_ioctl,
+-};
+-
+-/*
+  * Interface with the PCI driver
+  */
+ 
+@@ -533,6 +484,8 @@
+ 	return 0;
+ }
+ 
++static void dxg_pci_remove_device(struct pci_dev *dev);
++
+ static int dxg_pci_probe_device(struct pci_dev *dev,
+ 				const struct pci_device_id *id)
+ {
+@@ -545,6 +498,13 @@
+ 	struct dxgk_vmbus_hostcaps host_caps = {};
+ 
+ 	mutex_lock(&dxgglobal->device_mutex);
++
++	if (dev->device != PCI_DEVICE_ID_VIRTUAL_RENDER ||
++	    dev->class != (PCI_CLASS_DISPLAY_3D << 8) ||
++	    dxgglobal->num_adapters) {
++		ret = -ENODEV;
++		goto cleanup;
++	}
+ 
+ 	if (dxgglobal->vmbus_ver == 0)  {
+ 		/* Report capabilities to the host */
+@@ -614,6 +574,12 @@
+ 
+ 	mutex_unlock(&dxgglobal->device_mutex);
+ 
++	if (!ret) {
++		ret = gpup_register(dev);
++		if (ret)
++			dxg_pci_remove_device(dev);
++	}
++
+ 	if (ret)
+ 		DXG_TRACE("err: %d",  ret);
+ 	return ret;
+@@ -624,6 +590,7 @@
+ 	struct dxgadapter *adapter;
+ 	struct dxgglobal *dxgglobal = dxggbl();
+ 
++	gpup_unregister(dev);
+ 	mutex_lock(&dxgglobal->device_mutex);
+ 
+ 	adapter = find_pci_adapter(dev);
+@@ -919,11 +886,6 @@
+ 		if (dxgglobal->pci_registered)
+ 			pci_unregister_driver(&dxgdrv.pci_drv);
+ 
+-		if (dxgglobal->misc_registered)
+-			misc_deregister(&dxgglobal->dxgdevice);
+-
+-		dxgglobal->drvdata->dxgdev = NULL;
+-
+ 		kfree(dxgglobal);
+ 		dxgglobal = NULL;
+ 	}
+@@ -942,17 +904,6 @@
+ 	}
+ 	dxgglobal->drvdata = &dxgdrv;
+ 
+-	dxgglobal->dxgdevice.minor = MISC_DYNAMIC_MINOR;
+-	dxgglobal->dxgdevice.name = "dxg";
+-	dxgglobal->dxgdevice.fops = &dxgk_fops;
+-	dxgglobal->dxgdevice.mode = 0666;
+-	ret = misc_register(&dxgglobal->dxgdevice);
+-	if (ret) {
+-		pr_err("misc_register failed: %d", ret);
+-		goto error;
+-	}
+-	dxgglobal->misc_registered = true;
+-	dxgdrv.dxgdev = dxgglobal->dxgdevice.this_device;
+ 	dxgdrv.dxgglobal = dxgglobal;
+ 
+ 	ret = vmbus_driver_register(&dxgdrv.vmbus_drv);
+@@ -989,4 +940,4 @@
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("Microsoft Dxgkrnl virtual compute device Driver");
+-MODULE_VERSION("2.0.3-gpup1");
++MODULE_VERSION("0.1.0");
+--- a/dxgkrnl.h
++++ b/dxgkrnl.h
+@@ -23,7 +23,6 @@
+ #include <linux/atomic.h>
+ #include <linux/spinlock.h>
+ #include <linux/gfp.h>
+-#include <linux/miscdevice.h>
+ #include <linux/pci.h>
+ #include <linux/hyperv.h>
+ #include <uapi/misc/d3dkmthk.h>
+@@ -37,6 +36,7 @@
+ struct dxgdevice;
+ struct dxgcontext;
+ struct dxgallocation;
++struct drm_gem_object;
+ struct dxgresource;
+ struct dxgsharedresource;
+ struct dxgsyncobject;
+@@ -45,17 +45,22 @@
+ 
+ /*
+  * Driver private data.
+- * A single /dev/dxg device is created per virtual machine.
+  */
+ struct dxgdriver {
+ 	struct dxgglobal	*dxgglobal;
+-	struct device		*dxgdev;
+ 	struct pci_driver	pci_drv;
+ 	struct hv_driver	vmbus_drv;
+ };
+ extern struct dxgdriver dxgdrv;
+-
+-#define DXGDEV dxgdrv.dxgdev
++int gpup_register(struct pci_dev *dev);
++void gpup_unregister(struct pci_dev *dev);
++struct dxgprocess *dxgglobal_get_current_process(void);
++int gpup_create_allocation(struct dxgprocess *p, void __user *args,
++                           struct drm_gem_object *gem);
++int gpup_pin_gem(struct dxgallocation *a, struct drm_gem_object *obj);
++void gpup_unpin_gem(struct dxgallocation *a);
++int gpup_dispatch(struct dxgprocess *p, unsigned int cmd, void __user *arg);
++
+ 
+ struct dxgk_device_types {
+ 	u32 post_device:1;
+@@ -306,7 +311,6 @@
+ 	struct resource		*mem;
+ 	u64			mmiospace_base;
+ 	u64			mmiospace_size;
+-	struct miscdevice	dxgdevice;
+ 	struct mutex		device_mutex;
+ 
+ 	/*  list of created  processes */
+@@ -336,7 +340,6 @@
+ 
+ 	bool			global_channel_initialized;
+ 	bool			async_msg_enabled;
+-	bool			misc_registered;
+ 	bool			pci_registered;
+ 	bool			vmbus_registered;
+ 	bool			map_guest_pages_enabled;
+@@ -393,7 +396,7 @@
+ void dxgprocess_adapter_destroy(struct dxgprocess_adapter *adapter_info);
+ 
+ /*
+- * The structure represents a process, which opened the /dev/dxg device.
++ * The structure represents a process, which opened a render node.
+  * A corresponding object is created on the host.
+  */
+ struct dxgprocess {
+@@ -775,6 +778,9 @@
+ 	void				*cpu_address;
+ 	/* Describes pages for the existing sysmem allocation */
+ 	struct page			**pages;
++	/* When present, pages belong to a pinned DRM shmem object. */
++	struct drm_gem_object		*gem;
++	size_t				gem_bytes;
+ };
+ 
+ struct dxgallocation *dxgallocation_create(struct dxgprocess *process);
+@@ -782,8 +788,6 @@
+ void dxgallocation_destroy(struct dxgallocation *a);
+ void dxgallocation_free_handle(struct dxgallocation *a);
+ 
+-long dxgk_compat_ioctl(struct file *f, unsigned int p1, unsigned long p2);
+-long dxgk_unlocked_ioctl(struct file *f, unsigned int p1, unsigned long p2);
+ 
+ int dxg_unmap_iospace(void *va, u32 size);
+ /*
+@@ -1048,11 +1052,11 @@
+ 
+ #define DXG_TRACE(fmt, ...)  do {			\
+ 	trace_printk(dev_fmt(fmt) "\n", ##__VA_ARGS__);	\
+-	dev_dbg(DXGDEV, "%s: " fmt, __func__, ##__VA_ARGS__);	\
++	pr_debug("%s: " fmt, __func__, ##__VA_ARGS__);	\
+ }  while (0)
+ 
+ #define DXG_ERR(fmt, ...) do {					\
+-	dev_err(DXGDEV, "%s: " fmt, __func__, ##__VA_ARGS__);	\
++	pr_err("%s: " fmt, __func__, ##__VA_ARGS__);	\
+ 	trace_printk("*** dxgkerror *** " dev_fmt(fmt) "\n", ##__VA_ARGS__); \
+ } while (0)
+ 
+@@ -1060,7 +1064,7 @@
+ 
+ #define DXG_TRACE(...) do { } while (0)
+ #define DXG_ERR(fmt, ...) do {					\
+-	dev_err(DXGDEV, "%s: " fmt, __func__, ##__VA_ARGS__);	\
++	pr_err("%s: " fmt, __func__, ##__VA_ARGS__);	\
+ } while (0)
+ 
+ #endif /* DEBUG */
+--- a/ioctl.c
++++ b/ioctl.c
+@@ -671,7 +671,7 @@
+ 		kref_put(&adapter->adapter_kref, dxgadapter_release);
+ 
+ 	if (probe_miss)
+-		dev_dbg(DXGDEV, "Optional adapter query %u returned %d\n",
++		pr_debug("Optional adapter query %u returned %d\n",
+ 			args.type, ret);
+ 	else
+ 		DXG_TRACE_IOCTL_END(ret);
+@@ -1378,8 +1378,9 @@
+ 	return ret;
+ }
+ 
+-static int
+-dxgkio_create_allocation(struct dxgprocess *process, void *__user inargs)
++#include <drm/drm_gem.h>
++int gpup_create_allocation(struct dxgprocess *process, void __user *inargs,
++			   struct drm_gem_object *gem)
+ {
+ 	struct d3dkmt_createallocation args;
+ 	int ret;
+@@ -1405,6 +1406,16 @@
+ 		goto cleanup;
+ 	}
+ 
++	if (gem) {
++		const struct d3dkmt_createallocationflags required = {
++			.standard_allocation = 1, .existing_sysmem = 1,
++		};
++
++		if (args.flags.value != required.value || args.resource.v ||
++		    args.alloc_count != 1)
++			return -EINVAL;
++	}
++
+ 	if (args.alloc_count > D3DKMT_CREATEALLOCATION_MAX ||
+ 	    args.alloc_count == 0) {
+ 		DXG_ERR("invalid number of allocations to create");
+@@ -1463,6 +1474,12 @@
+ 		if (ret) {
+ 			DXG_ERR("failed to copy std alloc data");
+ 			ret = -EFAULT;
++			goto cleanup;
++		}
++		if (gem && (standard_alloc.type !=
++			    _D3DKMT_STANDARDALLOCATIONTYPE_EXISTINGHEAP ||
++			    standard_alloc.existing_heap_data.size != gem->size)) {
++			ret = -EINVAL;
+ 			goto cleanup;
+ 		}
+ 		if (standard_alloc.type ==
+@@ -1704,6 +1721,11 @@
+ 			goto cleanup;
+ 		}
+ 		alloc = dxgalloc[i];
++		if (gem) {
++			ret = gpup_pin_gem(alloc, gem);
++			if (ret)
++				goto cleanup;
++		}
+ 
+ 		if (resource) {
+ 			ret = dxgresource_add_alloc(resource, alloc);
+@@ -1787,6 +1809,11 @@
+ 
+ 	DXG_TRACE_IOCTL_END(ret);
+ 	return ret;
++}
++
++static int dxgkio_create_allocation(struct dxgprocess *p, void __user *args)
++{
++	return gpup_create_allocation(p, args, NULL);
+ }
+ 
+ static int validate_alloc(struct dxgallocation *alloc0,
+@@ -6088,46 +6115,16 @@
+  *   Positive values are success codes.
+  * - Linux negative error codes
+  */
+-static int dxgk_ioctl(struct file *f, unsigned int p1, unsigned long p2)
+-{
+-	int code = _IOC_NR(p1);
+-	int status;
+-	struct dxgprocess *process;
+-
+-	if (code < 1 || code >= ARRAY_SIZE(ioctls)) {
+-		DXG_ERR("bad ioctl %x %x %x %x",
+-			code, _IOC_TYPE(p1), _IOC_SIZE(p1), _IOC_DIR(p1));
++int gpup_dispatch(struct dxgprocess *p, unsigned int cmd, void __user *arg)
++{
++	unsigned int code = _IOC_NR(cmd);
++
++	if (code < 1 || code >= ARRAY_SIZE(ioctls) ||
++	    !ioctls[code].ioctl_callback || ioctls[code].ioctl != cmd)
+ 		return -ENOTTY;
+-	}
+-	if (ioctls[code].ioctl_callback == NULL) {
+-		DXG_ERR("ioctl callback is NULL %x", code);
+-		return -ENOTTY;
+-	}
+-	if (ioctls[code].ioctl != p1) {
+-		DXG_ERR("ioctl mismatch. Code: %x User: %x Kernel: %x",
+-			code, p1, ioctls[code].ioctl);
+-		return -ENOTTY;
+-	}
+-	process = (struct dxgprocess *)f->private_data;
+-	if (process->tgid != current->tgid) {
+-		DXG_ERR("Call from a wrong process: %d %d",
+-			process->tgid, current->tgid);
+-		return -ENOTTY;
+-	}
+-	status = ioctls[code].ioctl_callback(process, (void *__user)p2);
+-	return status;
+-}
+-
+-long dxgk_compat_ioctl(struct file *f, unsigned int p1, unsigned long p2)
+-{
+-	DXG_TRACE("compat ioctl %x", p1);
+-	return dxgk_ioctl(f, p1, p2);
+-}
+-
+-long dxgk_unlocked_ioctl(struct file *f, unsigned int p1, unsigned long p2)
+-{
+-	DXG_TRACE("unlocked ioctl %x Code:%d", p1, _IOC_NR(p1));
+-	return dxgk_ioctl(f, p1, p2);
++	if (p->tgid != current->tgid)
++		return -EACCES;
++	return ioctls[code].ioctl_callback(p, arg);
+ }
+ 
+ #ifdef DEBUG
+--- a/dxgvmbus.c
++++ b/dxgvmbus.c
+@@ -1692,6 +1692,14 @@
+ 
+ 	dxgalloc->cpu_address = (void *)sysmem;
+ 
++	/* DRM mappings can use VM_PFNMAP. Use the GEM owner's page
++	 * array, never GUP or a userspace-provided list of PFNs.
++	 */
++	if (dxgalloc->gem) {
++		if (alloc_size != dxgalloc->gem_bytes)
++			return -EINVAL;
++		goto publish_pages;
++	}
+ 	dxgalloc->pages = vzalloc(npages * sizeof(void *));
+ 	if (dxgalloc->pages == NULL) {
+ 		DXG_ERR("failed to allocate pages");
+@@ -1712,6 +1720,7 @@
+ 		ret = -ENOMEM;
+ 		goto cleanup;
+ 	}
++publish_pages:
+ 	if (!dxgglobal->map_guest_pages_enabled) {
+ 		ret = init_message(&msg, device->adapter, device->process,
+ 				sizeof(*set_store_command));
+--- a/dxgadapter.c
++++ b/dxgadapter.c
+@@ -882,7 +882,7 @@
+ 
+ void dxgallocation_stop(struct dxgallocation *alloc)
+ {
+-	if (alloc->pages) {
++	if (alloc->pages && !alloc->gem) {
+ 		unpin_user_pages(alloc->pages, alloc->num_pages);
+ 		vfree(alloc->pages);
+ 		alloc->pages = NULL;
+@@ -937,6 +937,8 @@
+ 		vfree(alloc->priv_drv_data);
+ 	if (alloc->cpu_address_mapped)
+ 		DXG_ERR("Alloc IO space is mapped: %p", alloc);
++	if (alloc->gem)
++		gpup_unpin_gem(alloc);
+ 	kfree(alloc);
+ }
+ 

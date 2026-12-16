@@ -5,3 +5,10 @@
 - The `dxgdrm` kernel module is GPL-2.0-only. The userspace ABI header includes the Linux syscall exception. See [GPL version 2](LICENSES/GPL-2.0-only.txt) and the [Linux syscall note](LICENSES/Linux-syscall-note.txt).
 - The VA loader patch targets [libva 2.22.0](https://github.com/intel/libva/tree/2.22.0) under the applicable upstream file license. The DRM adapter identification example targets [libdrm 2.4.124](https://gitlab.freedesktop.org/mesa/drm/-/tags/libdrm-2.4.124).
 - The `kernel/dxgkrnl` patches and kernel additions are GPL-2.0-only. The build script verifies the source files of the Microsoft guest kernel transport against [WSL2 Linux Kernel commit 3982a2100b5f763d875296f55a21df102a9c7dca](https://github.com/microsoft/WSL2-Linux-Kernel/commit/3982a2100b5f763d875296f55a21df102a9c7dca). DirectX-Headers is acquired separately through Mesa's pinned `v1.620.2` wrap or a compatible system package.
+
+## Experimental native driver
+
+- The `kernel/gpup` changes use the pinned Microsoft kernel source listed above. The kernel code is GPL-2.0-only. The UAPI header includes the Linux syscall exception.
+- The native decoder uses Mesa's GFX125 command definitions and is based in part on the H.264 implementation in `src/intel/vulkan/genX_cmd_video.c`. See [Mesa notices](native/gpup/MESA-NOTICES.txt).
+- The 3D bring-up code uses [IGT GPU Tools 2.0](https://gitlab.freedesktop.org/drm/igt-gpu-tools/-/tree/v2.0) render state and shader code at build time. See [IGT notices](native/gpup/IGT-NOTICES.txt). The Xe2 header is copyright © 2024 Intel Corporation, MIT.
+- The build uses headers from [compute-runtime](https://github.com/intel/compute-runtime/tree/26.44.40734.8) and [gmmlib](https://github.com/intel/gmmlib/tree/intel-gmmlib-22.10.2). The runtime requires the guest vendor's separate `libwsl_compute_helper.so`. No Windows driver or vendor runtime binaries are included.

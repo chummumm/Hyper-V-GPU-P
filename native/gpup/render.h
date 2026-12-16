@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+// Internal bring-up API, not a Vulkan ICD or a GL driver. Use a fresh
+// render-node file per context. Output is valid up to the next operation.
+struct gpu;
+struct gpu *gpup_3d_open(int fd, uint32_t output_bytes);
+int gpup_3d_close(struct gpu *g);
+int gpup_3d_queue(struct gpu *g);
+const uint32_t *gpup_3d_shape(struct gpu *g, const uint32_t *texture, uint32_t bg, bool triangle);
+const uint8_t *gpup_3d_sample(struct gpu *g, int prime, unsigned size, unsigned pitch,
+                               unsigned uv, unsigned width, unsigned height, bool p010);

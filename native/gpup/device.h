@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT
+#include <stdint.h>
+#include <stdio.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <linux/types.h>
+#include <unistd.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include <assert.h>
+#ifndef __packed
+#define __packed __attribute__((packed))
+#define GPUP_UNDEF_PACKED
+#endif
+#include "d3dkmthk.h"
+#ifdef GPUP_UNDEF_PACKED
+#undef __packed
+#undef GPUP_UNDEF_PACKED
+#endif
+#include "transport.h"
+struct Converter;
+extern struct Converter *create_converter(unsigned node);
+extern void release_converter(struct Converter *);
+extern int make_context(struct Converter *, void *, size_t, uint32_t *);
+extern int make_header(struct Converter *, void *, size_t, uint64_t, uint64_t);
+// One resident allocation: batch and completion marker, four row stores,
+// a bounded slice buffer and direct-MV storage. Pictures use separate GEM objects.
+enum { UNIT = 65536, INPUT = 5 * UNIT, POOL = INPUT + 32 * UNIT, MAX_SURFACES = 32 };
+struct gpu {
+   struct Converter *converter;
+   bool failed;
+   unsigned node;
+   int fd;
+   struct d3dkmthandle adapter, dev, context, queue, alloc;
+   struct d3dkmt_createsynchronizationobject2 fence;
+   uint8_t *mem;
+   uint32_t span;
+   uint64_t done;
+   volatile __u64 *ready;
+};
+static bool wait_for(volatile __u64 *p, uint64_t value) {
+   if (!p)
+      return false;
+   for (int i = 0; i < 2000 && *p < value; i++)
+      usleep(500);
+   return *p >= value && *p != UINT64_MAX;
+}
+static int shutdown_hw(struct gpu *g) {
+   int rc = 0;
+   if (g->alloc.v) {
+      struct d3dkmt_destroyallocation2 del = {.device = g->dev,
+                                              .allocations = (uintptr_t)&g->alloc,
+                                              .alloc_count = 1,
+                                              .flags.synchronous_destroy = 1};
+      if (GPUP_CALL(g->fd, DESTROYALLOCATION2, &del) < 0) {
+         perror("destroy heap");
+         rc = -1;
+      }
+   }
+   if (!rc)
+      free(g->mem);
+   if (g->queue.v) {
+      struct d3dddi_destroypagingqueue dp = {g->queue};
+      if (GPUP_CALL(g->fd, DESTROYPAGINGQUEUE, &dp) < 0)
+         rc = -1;
+   }
+   if (g->fence.sync_object.v) {
+      struct d3dkmt_destroysynchronizationobject df = {g->fence.sync_object};
+      if (GPUP_CALL(g->fd, DESTROYSYNCHRONIZATIONOBJECT, &df) < 0)
+         rc = -1;
+   }
+   if (g->context.v) {
+      struct d3dkmt_destroycontext dc = {g->context};
+      if (GPUP_CALL(g->fd, DESTROYCONTEXT, &dc) < 0)
+         rc = -1;
+   }
+   if (g->dev.v) {
+      struct d3dkmt_destroydevice dd = {g->dev};
+      if (GPUP_CALL(g->fd, DESTROYDEVICE, &dd) < 0)
+         rc = -1;
+   }
+   if (g->adapter.v) {
+      struct d3dkmt_closeadapter ca = {g->adapter};
+      if (GPUP_CALL(g->fd, CLOSEADAPTER, &ca) < 0)
+         rc = -1;
+   }
+   if (g->fd >= 0)
+      close(g->fd);
+   release_converter(g->converter);
+   *g = (struct gpu){.fd = -1};
+   return rc;
+}
+#define DX(op, arg)                                                                                     \
+   do {                                                                                                 \
+      if (GPUP_CALL(fd, op, &arg) < 0) {                                                             \
+         perror(#op);                                                                                   \
+         goto fail;                                                                                     \
+      }                                                                                                 \
+   } while (0)
+static int init_hw(struct gpu *g, int render_fd, uint32_t span, unsigned node) {
+   if (node > 1 || !span || span % UNIT)
+      return -1;
+   g->node = node;
+   struct gpup_info info = {0};
+   if (ioctl(render_fd, DRM_IOCTL_GPUP_INFO, &info) != 0 || info.abi != GPUP_ABI)
+      return -1;
+   int fd = g->fd = fcntl(render_fd, F_DUPFD_CLOEXEC, 0);
+   if (fd < 0)
+      return -1;
+   struct d3dkmt_adapterinfo a[16] = {0};
+   struct d3dkmt_enumadapters3 list = {.adapter_count = 16, .adapters = (uintptr_t)a};
+   DX(ENUMADAPTERS3, list);
+   if (list.adapter_count != 1)
+      goto fail;
+   g->adapter = a[0].adapter_handle;
+   uint32_t ids[7] = {};
+   struct d3dkmt_queryadapterinfo q = {.adapter = g->adapter,
+                                       .type = 31,
+                                       .private_data = (uintptr_t)ids,
+                                       .private_data_size = sizeof ids};
+   DX(QUERYADAPTERINFO, q);
+   if (ids[1] != 0x8086 || ids[2] != 0x7d67)
+      goto fail;
+   struct d3dkmt_createdevice dev = {.adapter = g->adapter};
+   DX(CREATEDEVICE, dev);
+   g->dev = dev.device;
+   uint64_t data[128] = {0};
+   uint32_t hwid = 0;
+   g->converter = create_converter(node);
+   if (!g->converter)
+      goto fail;
+   int len = make_context(g->converter, data, sizeof data, &hwid);
+   if (len <= 0)
+      goto fail;
+   struct d3dkmt_createcontextvirtual c = {
+       .device = g->dev, .node_ordinal = node, .priv_drv_data = (uintptr_t)data, .priv_drv_data_size = len};
+   DX(CREATECONTEXTVIRTUAL, c);
+   g->context = c.context;
+   g->fence.device = g->dev;
+   g->fence.info.type = _D3DDDI_MONITORED_FENCE;
+   DX(CREATESYNCHRONIZATIONOBJECT, g->fence);
+   if (!g->fence.info.monitored_fence.fence_cpu_virtual_address ||
+       *g->fence.info.monitored_fence.fence_cpu_virtual_address)
+      goto fail;
+   struct d3dkmt_createpagingqueue pq = {.device = g->dev};
+   DX(CREATEPAGINGQUEUE, pq);
+   g->queue = pq.paging_queue;
+   volatile __u64 *ready = (void *)(uintptr_t)pq.fence_cpu_virtual_address;
+   g->ready = ready;
+   g->span = span;
+   g->mem = aligned_alloc(UNIT, span);
+   if (!g->mem || (uintptr_t)g->mem > ((1ull << 47) - span))
+      goto fail;
+   memset(g->mem, 0, span);
+   struct d3dkmt_createstandardallocation heap = {.type = _D3DKMT_STANDARDALLOCATIONTYPE_EXISTINGHEAP,
+                                                  .existing_heap_data.size = span};
+   struct d3dddi_allocationinfo2 ai = {.sysmem = (uintptr_t)g->mem};
+   struct d3dkmt_createallocation ca = {.device = g->dev,
+                                        .standard_allocation = (uintptr_t)&heap,
+                                        .alloc_count = 1,
+                                        .allocation_info = (uintptr_t)&ai,
+                                        .flags = {.standard_allocation = 1, .existing_sysmem = 1}};
+   DX(CREATEALLOCATION, ca);
+   g->alloc = ai.allocation;
+   struct d3dddi_mapgpuvirtualaddress map = {.paging_queue = g->queue,
+                                             .base_address = (uintptr_t)g->mem,
+                                             .allocation = g->alloc,
+                                             .size_in_pages = span / 4096,
+                                             .protection.write = 1};
+   DX(MAPGPUVIRTUALADDRESS, map);
+   if (map.virtual_address != (uintptr_t)g->mem || !wait_for(ready, map.paging_fence_value))
+      goto fail;
+   struct d3dddi_makeresident mr = {
+       .paging_queue = g->queue, .alloc_count = 1, .allocation_list = (uintptr_t)&g->alloc};
+   DX(MAKERESIDENT, mr);
+   if (!wait_for(ready, mr.paging_fence_value))
+      goto fail;
+   fprintf(stderr, "native-video device=8086:7d67 node=%u heap=%u\n", node, span);
+   return 0;
+fail:
+   shutdown_hw(g);
+   return -1;
+}
+static int run_hw(struct gpu *g, unsigned words) {
+   uint64_t base = (uintptr_t)g->mem, target = base + 4096, value = g->done + 1;
+   uint64_t header[128] = {};
+   int cb = make_header(g->converter, header, sizeof header,
+                        g->fence.info.monitored_fence.fence_gpu_virtual_address, value);
+   if (cb < 1 || words > 1000)
+      return -1;
+   const uint32_t flush[8] = {0x13004003u,
+                              (uint32_t)target,
+                              (uint32_t)(target >> 32),
+                              (uint32_t)value,
+                              0x13579bdfu,
+                              0x05000000u,
+                              0,
+                              0};
+   // On the render node emit PIPE_CONTROL with CS stall, render target
+   // flush and a PPGTT post-sync write. Video uses MI_FLUSH_DW instead.
+   const uint32_t render_flush[8] = {
+       0x7a000004u, (1u << 20) | (1u << 14) | (1u << 12),
+       (uint32_t)target, (uint32_t)(target >> 32),
+       (uint32_t)value, 0x13579bdfu, 0x05000000u, 0};
+   memcpy(g->mem + 4 * words, g->node == 0 ? render_flush : flush, sizeof flush);
+   __sync_synchronize();
+   struct d3dkmt_submitcommand submit = {.command_buffer = base,
+                                         .command_length = ((words + 9u) & ~1u) * 4,
+                                         .broadcast_context_count = 1,
+                                         .broadcast_context = {g->context},
+                                         .priv_drv_data = (uintptr_t)header,
+                                         .priv_drv_data_size = cb};
+   if (GPUP_CALL(g->fd, SUBMITCOMMAND, &submit) < 0) {
+      perror("submit");
+      return -1;
+   }
+   if (!wait_for(g->fence.info.monitored_fence.fence_cpu_virtual_address, value)) {
+      fputs("native-video fence failed\n", stderr);
+      g->failed = true;
+      return -1;
+   }
+   __sync_synchronize();
+   volatile uint32_t *r = (void *)(g->mem + 4096);
+   if (r[-1] || r[0] != flush[3] || r[1] != flush[4] || r[2])
+      return -1;
+   g->done = value;
+   return 0;
+}
