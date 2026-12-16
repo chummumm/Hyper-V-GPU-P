@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Use the upstream IGT 2.0 fixed-function state emitter for an offline test batch.
+"""Use the upstream IGT 2.0 fixed-function state emitter for render batches.
 
-The enabled paths use uncompressed BGRA, R8 and RG8 buffers. Do
+The enabled paths use uncompressed BGRA, R8, RG8, R16 and RG16 buffers. Do
 not generate aux, PXP or fast-clear commands, nor call i915 submission.
 """
 from pathlib import Path
@@ -39,4 +39,34 @@ for axis, dim in [('x', 'width'), ('y', 'height')]:
     token = 'src_' + axis + ' + ' + dim
     assert out.count(token) == (1 if axis == 'x' else 2)
     out = out.replace(token, f'(ibb->scale ? intel_buf_{dim}(src) : {token})')
+# The VPP passes sample P010 as normalized words. The fixed shader passes
+# R or RG through to an R8 or RG8 target. Keep byte-preserving copies separate.
+def replace_exact(token, replacement, count=1):
+    global out
+    assert out.count(token) == count
+    out = out.replace(token, replacement)
+
+replace_exact('gen4_surface_format(buf->bpp, buf->depth)',
+              '(buf->format ? buf->format : gen4_surface_format(buf->bpp, buf->depth))')
+replace_exact('igt_assert(src->bpp == dst->bpp);',
+              'igt_assert(src->bpp == dst->bpp || (src->format && src->bpp == 2 * dst->bpp));')
+replace_exact('= GEN4_MAPFILTER_NEAREST;',
+              '= ibb->linear ? GEN4_MAPFILTER_LINEAR : GEN4_MAPFILTER_NEAREST;', 2)
+replace_exact('binding_table[1] = gen9_bind_buf(ibb, src, 0, false);',
+              '''binding_table[1] = gen9_bind_buf(ibb, src, 0, false);
+        if (ibb->uv)
+                binding_table[2] = gen9_bind_buf(ibb, ibb->uv, 0, false);''')
+replace_exact('2 << GEN6_3DSTATE_WM_BINDING_TABLE_ENTRY_COUNT_SHIFT',
+              '(ibb->uv ? 3u : 2u) << GEN6_3DSTATE_WM_BINDING_TABLE_ENTRY_COUNT_SHIFT')
+# Larger PQ programs get a dedicated 4 KiB instruction page, separate from
+# the 2 KiB of dynamic state and the batch. Y and UV each have their own base.
+replace_exact('return intel_bb_copy_data(ibb, kernel, size, 64);',
+              '''if (ibb->uv) {
+                assert(size <= 4096);
+                memcpy(ibb->mem + PQ_PROGRAM, kernel, size);
+                return PQ_PROGRAM;
+        }
+        return intel_bb_copy_data(ibb, kernel, size, 64);''')
+replace_exact('/* intruction buffer size */\n\tintel_bb_out(ibb, 1 << 12 | 1);',
+              '/* instruction buffer size */\n\tintel_bb_out(ibb, (ibb->uv ? PQ_PROGRAM : 0) + 4096 + 1);')
 Path('igt-state.inc').write_text(out)

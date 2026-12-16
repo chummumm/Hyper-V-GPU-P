@@ -10,7 +10,8 @@ enum { ENC_COUNT = UNIT, ENC_STATUS = 16 * UNIT, ENC_SOURCE = ENC_STATUS + 3 * 6
 struct gpup_encoder {
    struct gpu gpu;
    unsigned w, h, pitch, uv, surface, ds_w, ds_h, ds_pitch, ds_size, mv_size;
-   unsigned qp, gop, frame, idr;
+   unsigned qp, gop, frame, idr, crop_right;
+   bool bt709;
    struct import_cache cache;
 };
 struct rbsp { unsigned bits; uint8_t data[128]; };
@@ -47,11 +48,20 @@ static unsigned headers(const struct gpup_encoder *e, uint8_t *out) {
    ue(&s,4); ue(&s,0); ue(&s,4); ue(&s,1); bits(&s,1,0);
    ue(&s,(e->w-1)/16); ue(&s,(e->h-1)/16);
    bits(&s,2,3);
-   bits(&s,1,!!(e->h%16));
-   if (e->h%16) {
-      ue(&s,0); ue(&s,0); ue(&s,0); ue(&s,(16-e->h%16)/2);
+   // Progressive 4:2:0 crop units are two luma samples on each axis.
+   unsigned crop_bottom = (align_to(e->h, 16) - e->h) / 2;
+   bits(&s,1,!!(e->crop_right || crop_bottom));
+   if (e->crop_right || crop_bottom) {
+      ue(&s,0); ue(&s,e->crop_right); ue(&s,0); ue(&s,crop_bottom);
    }
-   bits(&s,1,0);
+   bits(&s,1,e->bt709);  // vui_parameters_present_flag
+   if (e->bt709) {
+      bits(&s,2,0);                 // no aspect ratio or overscan
+      bits(&s,1,1); bits(&s,3,5);  // video signal type, unspecified format
+      bits(&s,1,0); bits(&s,1,1);  // limited range, colour description
+      bits(&s,8,1); bits(&s,8,1); bits(&s,8,1);  // BT.709
+      bits(&s,6,0);                 // no further optional fields
+   }
    unsigned n = nal(out,0x67,&s);
    ue(&p,0); ue(&p,0); bits(&p,2,2);
    ue(&p,0); ue(&p,0); ue(&p,0); bits(&p,3,0);

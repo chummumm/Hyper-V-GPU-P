@@ -20,16 +20,11 @@
 #undef GPUP_UNDEF_PACKED
 #endif
 #include "transport.h"
-struct Converter;
-extern struct Converter *create_converter(unsigned node);
-extern void release_converter(struct Converter *);
-extern int make_context(struct Converter *, void *, size_t, uint32_t *);
-extern int make_header(struct Converter *, void *, size_t, uint64_t, uint64_t);
+#include "arl_abi.h"
 // One resident allocation: batch and completion marker, four row stores,
 // a bounded slice buffer and direct-MV storage. Pictures use separate GEM objects.
 enum { VIDEO_MARKER = 16384, VIDEO_WORDS = VIDEO_MARKER / 4 - 16, UNIT = 65536, INPUT = 5 * UNIT, POOL = INPUT + 32 * UNIT, MAX_SURFACES = 32 };
 struct gpu {
-   struct Converter *converter;
    bool failed, pending;
    unsigned node;
    int fd;
@@ -88,7 +83,6 @@ static int shutdown_hw(struct gpu *g) {
    }
    if (g->fd >= 0)
       close(g->fd);
-   release_converter(g->converter);
    *g = (struct gpu){.fd = -1};
    return rc;
 }
@@ -130,16 +124,11 @@ static int init_hw(struct gpu *g, int render_fd, uint32_t span, unsigned node) {
    struct d3dkmt_createdevice dev = {.adapter = g->adapter};
    DX(CREATEDEVICE, dev);
    g->dev = dev.device;
-   uint64_t data[128] = {0};
+   struct arl_context data;
    uint32_t hwid = 0;
-   g->converter = create_converter(node);
-   if (!g->converter)
-      goto fail;
-   int len = make_context(g->converter, data, sizeof data, &hwid);
-   if (len <= 0)
-      goto fail;
+   arl_pack_context(&data, node, getpid(), &hwid);
    struct d3dkmt_createcontextvirtual c = {
-       .device = g->dev, .node_ordinal = node, .priv_drv_data = (uintptr_t)data, .priv_drv_data_size = len};
+       .device = g->dev, .node_ordinal = node, .priv_drv_data = (uintptr_t)&data, .priv_drv_data_size = sizeof data};
    DX(CREATECONTEXTVIRTUAL, c);
    g->context = c.context;
    g->fence.device = g->dev;
@@ -191,10 +180,9 @@ static int submit_hw(struct gpu *g, unsigned words) {
    if (g->failed || g->pending)
       return -1;
    uint64_t base = (uintptr_t)g->mem, target = base + (g->node ? VIDEO_MARKER : 4096), value = g->done + 1;
-   uint64_t header[128] = {};
-   int cb = make_header(g->converter, header, sizeof header,
-                        g->fence.info.monitored_fence.fence_gpu_virtual_address, value);
-   if (cb < 1 || words > (g->node ? VIDEO_WORDS : 1000))
+   struct arl_header header;
+   arl_pack_header(&header, g->node, g->fence.info.monitored_fence.fence_gpu_virtual_address, value);
+   if (words > (g->node ? VIDEO_WORDS : 1000))
       return -1;
    const uint32_t flush[8] = {0x13004003u,
                               (uint32_t)target,
@@ -216,8 +204,8 @@ static int submit_hw(struct gpu *g, unsigned words) {
                                          .command_length = ((words + 9u) & ~1u) * 4,
                                          .broadcast_context_count = 1,
                                          .broadcast_context = {g->context},
-                                         .priv_drv_data = (uintptr_t)header,
-                                         .priv_drv_data_size = cb};
+                                         .priv_drv_data = (uintptr_t)&header,
+                                         .priv_drv_data_size = sizeof header};
    if (GPUP_CALL(g->fd, SUBMITCOMMAND, &submit) < 0) {
       perror("submit");
       return -1;

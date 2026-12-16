@@ -10,3 +10,5 @@ cd "$1"
  -I"${VA:-/usr/include}" "$root/tests/gpup/decode.c" -o decode.so
 "${CC:-cc}" -O2 -Wall -Werror -isystem "$MESA/include" "$root/tests/gpup/vk-copy.c" \
  -l:libvulkan.so.1 -o vk-copy
+"${CC:-cc}" -O2 -Wall -Werror "$root/tests/gpup/check-scale.c" -lm -o check-scale
+"${CC:-cc}" -O2 -Wall -Werror "$root/tests/gpup/check-pq.c" -lm -o check-pq

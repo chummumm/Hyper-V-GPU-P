@@ -22,14 +22,15 @@ static Status encode_params(struct session *s, const VABufferID *ids, int n) {
       switch (b->type) {
       case VAEncSequenceParameterBufferType: {
          const VAEncSequenceParameterBufferH264 *seq = (void *)b->data;
-         REQ(b->bytes == sizeof *seq && seq->picture_width_in_mbs * 16u == s->width &&
-             seq->picture_height_in_mbs * 16u == s->height && !seq->bit_depth_luma_minus8 &&
+         REQ(b->bytes == sizeof *seq && seq->picture_width_in_mbs * 16u == s->enc.width &&
+             seq->picture_height_in_mbs * 16u == align_to(s->enc.height, 16) && !seq->bit_depth_luma_minus8 &&
              !seq->bit_depth_chroma_minus8 && seq->seq_fields.bits.frame_mbs_only_flag &&
              seq->seq_fields.bits.chroma_format_idc == 1 && seq->ip_period <= 1);
          if (seq->frame_cropping_flag) {
             REQ(!seq->frame_crop_top_offset && !seq->frame_crop_left_offset &&
-                !seq->frame_crop_right_offset && seq->frame_crop_bottom_offset < 8);
-            s->enc.height = s->height - seq->frame_crop_bottom_offset * 2;
+                seq->frame_crop_right_offset < 8 && seq->frame_crop_bottom_offset < 8);
+            s->enc.crop_right = seq->frame_crop_right_offset;
+            s->enc.height = align_to(s->enc.height, 16) - seq->frame_crop_bottom_offset * 2;
          }
          break;
       }
@@ -61,10 +62,10 @@ static Status encode_end(V c, struct session *s) {
    bool key = p->pic_fields.bits.idr_pic_flag;
    unsigned qp = (int)p->pic_init_qp + sl->slice_qp_delta;
    REQ(qp >= 10 && qp <= 51 && !sl->macroblock_address &&
-       sl->num_macroblocks == s->width / 16 * (s->height / 16) && sl->slice_type == (key ? 2 : 0));
+       sl->num_macroblocks == s->enc.width / 16 * (align_to(s->enc.height, 16) / 16) && sl->slice_type == (key ? 2 : 0));
    REQ(p->pic_fields.bits.entropy_coding_mode_flag && !p->pic_fields.bits.weighted_pred_flag &&
        !p->pic_fields.bits.pic_scaling_matrix_present_flag && !sl->disable_deblocking_filter_idc);
-   REQ(p->CurrPic.picture_id && p->CurrPic.picture_id <= MAX_SURFACES && s->used[p->CurrPic.picture_id]);
+   REQ(p->CurrPic.picture_id && p->CurrPic.picture_id <= VA_SLOTS && s->used[p->CurrPic.picture_id]);
    REQ(key || (s->enc.hw && s->enc.hw->frame < 120 && !sl->num_ref_idx_l0_active_minus1 &&
                sl->RefPicList0[0].picture_id == s->enc.previous));
    REQ(p->coded_buf && p->coded_buf < SLOTS);
@@ -83,10 +84,15 @@ static Status encode_end(V c, struct session *s) {
       // The driver writes the headers. Alternate even for a run of IDR frames.
       e->idr = s->enc.keys & 1;
    }
+   REQ(s->enc.width - 2*s->enc.crop_right >= 128 && s->enc.height >= 64);
+   REQ(key || (e->bt709 == s->sdr[s->enc.input] && e->crop_right == s->enc.crop_right));
+   e->crop_right = s->enc.crop_right;
+   e->bt709 = s->sdr[s->enc.input];
    e->qp = qp;
    const uint8_t *bytes;
    const struct gpup_frame *input = &s->frames[s->enc.input];
-   int length = gpup_encode_prime(e, input->prime, input->size, s->pitch, s->uv * s->pitch, &bytes);
+   const struct video_layout *layout = &s->views[s->enc.input].layout;
+   int length = gpup_encode_prime(e, input->prime, input->size, layout->pitch, layout->uv, &bytes);
    s->enc.input = 0;
    REQ(length > 0);
    VACodedBufferSegment *segment = (void *)out->data;

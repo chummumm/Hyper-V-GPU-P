@@ -4,13 +4,14 @@
 #include "device.h"
 #include "shared.h"
 #include "transfer.h"
+#include "video_scale.h"
 #include <i915_drm.h>
 #include "gen9_render.h"
 #include "xe2_render.h"
 
 enum { WIDTH=128, HEIGHT=96, ROW=WIDTH*4, SOURCE=UNIT, DEST=2*UNIT };
 struct intel_buf {
-   unsigned width,height,bpp,depth,handle,tiling,compression,mocs_index;
+   unsigned width,height,bpp,depth,handle,tiling,compression,mocs_index,format;
    struct { uint64_t offset; } addr;
    struct { unsigned stride,offset; } surface[1], ccs[1];
    struct { unsigned offset; bool disable; } cc;
@@ -20,7 +21,8 @@ struct intel_bb {
    uint64_t batch_offset, source, dest;
    uint8_t *mem;
    bool triangle;
-   bool scale;
+   bool scale, linear;
+   const struct intel_buf *uv;
 };
 
 #define igt_assert assert
@@ -68,7 +70,8 @@ static uint64_t intel_bb_offset_reloc_with_delta(struct intel_bb *b,unsigned han
           unsigned r,unsigned w,unsigned delta,unsigned pos,uint64_t addr) {
    assert(delta==0 && pos>=2048 && pos+8<=4096);
    assert((handle==2 && addr==b->source) ||
-          (handle==3 && addr==b->dest));
+          (handle==3 && addr==b->dest) ||
+          (handle==4 && b->uv && addr==b->uv->addr.offset));
    return addr;
 }
 static void intel_bb_emit_reloc(struct intel_bb *b,unsigned h,unsigned r,unsigned w,
@@ -78,6 +81,8 @@ static void intel_bb_emit_reloc(struct intel_bb *b,unsigned h,unsigned r,unsigne
    intel_bb_out(b,va);
    intel_bb_out(b,va>>32);
 }
+enum { PQ_PROGRAM = 16384 };
+#include "pq-state.inc"
 #include "igt-state.inc"
 
 
@@ -109,6 +114,15 @@ struct gpu *gpup_3d_open(int fd, uint32_t output_bytes) {
    }
    return g;
 }
+// A decoder's reference pool may exceed the small external-import cache.
+// Reuse the bindings for its active slots without preallocating any surfaces.
+struct gpu *gpup_scale_open(int fd) {
+   struct gpu *g = gpup_3d_open(fd, 0);
+   if (g)
+      ((struct render_context *)g)->cache.limit = MAX_SURFACES;
+   return g;
+}
+
 int gpup_3d_close(struct gpu *g) {
    struct render_context *ctx = (struct render_context *)g;
    int rc = g->pending ? complete_hw(g) : 0;
@@ -151,6 +165,74 @@ const uint32_t *gpup_3d_shape(struct gpu *g, const uint32_t *texture, uint32_t b
    return run_hw(g, bytes / 4) ? NULL : dst;
 }
 
+static int submit_planes(struct gpu *g, unsigned y, unsigned c) {
+   const uint8_t *luma = g->mem + FIRST_STATE, *chroma = g->mem + SECOND_STATE;
+   const uint32_t stall[] = {0x7a000004u, (1u << 20) | (1u << 12), 0, 0, 0, 0};
+   unsigned len = y + sizeof stall + c;
+   if (len > 4000 || len % 4)
+      return -1;
+   memset(g->mem, 0, 4096);
+   memcpy(g->mem, luma, y);
+   memcpy(g->mem + y, stall, sizeof stall);
+   memcpy(g->mem + y + sizeof stall, chroma, c);
+   if (submit_hw(g, len / 4))
+      return -1;
+   ((struct render_context *)g)->submitted++;
+   return 0;
+}
+
+static bool valid_view(const struct video_view *v) {
+   const struct video_layout *l = &v->layout;
+   return v->width && v->height && !((v->width | v->height) & 1) &&
+          v->width <= l->width && v->height <= l->height && l->width <= 3840 && l->height <= 2160 &&
+          l->pitch == ((l->width * (l->tenbit ? 2 : 1) + 127) & ~127u) &&
+          l->uv == l->pitch * ((l->height + 31) & ~31u) &&
+          l->size >= l->uv + l->pitch * ((l->height / 2 + 31) & ~31u);
+}
+
+static struct intel_buf plane(const struct video_view *v, uintptr_t base, unsigned index, unsigned handle) {
+   unsigned bits = (v->layout.tenbit ? 16 : 8) << index;
+   unsigned format = v->layout.tenbit ? (index ? SURFACEFORMAT_R16G16_UNORM : SURFACEFORMAT_R16_UNORM) : 0;
+   return (struct intel_buf){.width=v->width >> index, .height=v->height >> index,
+                             .handle=handle, .bpp=bits, .depth=bits, .format=format,
+                             .tiling=I915_TILING_Y, .mocs_index=5,
+                             .addr.offset=base + (index ? v->layout.uv : 0),
+                             .surface[0].stride=v->layout.pitch};
+}
+
+// Input is a completed decoder PRIME object. The output is a separate
+// Tile4 allocation on this render context, ready for a subsequent VA consumer.
+int gpup_scale_planes(struct gpu *g, int prime, const struct video_view *src, uintptr_t target,
+                      const struct video_view *dst, bool linear, bool pq) {
+   if (g->failed || g->pending || g->span < SECOND_STATE + PQ_PROGRAM + 4096 ||
+       (pq && (!src->layout.tenbit || dst->layout.tenbit || !linear)) ||
+       !target || !valid_view(src) || !valid_view(dst) ||
+       (dst->layout.tenbit && (!src->layout.tenbit || linear)))
+      return -1;
+   struct render_context *ctx = (struct render_context *)g;
+   struct gpup_frame *frame = get_image(g, &ctx->cache, prime, src->layout.size);
+   if (!frame || frame->addr == target)
+      return -1;
+   unsigned len[2];
+   for (unsigned i = 0; i < 2; i++) {
+      struct intel_buf in = plane(src, frame->addr, pq ? 0 : i, 2), out = plane(dst, target, i, 3);
+      struct intel_buf uv = plane(src, frame->addr, 1, 4);
+      uint8_t *state = g->mem + (i ? SECOND_STATE : FIRST_STATE);
+      memset(state, 0, 4096);
+      struct intel_bb b = {.handle=1, .devid=0x7d67, .batch_offset=(uintptr_t)state,
+                           .source=in.addr.offset, .dest=out.addr.offset, .mem=state,
+                           .scale=true, .linear=linear, .uv=pq ? &uv : NULL};
+      _gen9_render_op(&b, &in, 0, 0, out.width, out.height, &out, 0, 0,
+                      NULL, NULL, pq ? (i ? pq_uv : pq_y) : gen12p71_render_copy,
+                      pq ? (i ? sizeof pq_uv : sizeof pq_y) : sizeof gen12p71_render_copy);
+      len[i] = b.pos;
+   }
+   if (submit_planes(g, len[0], len[1]) || complete_hw(g))
+      return -1;
+   ctx->completions++;
+   return 0;
+}
+
 // Sample the same Tile4 GEM object from both planes. Only the separate
 // 3D render target is read by the CPU for verification, never the input.
 int gpup_3d_begin(struct gpu *g, int prime, unsigned size, unsigned pitch,
@@ -175,18 +257,7 @@ int gpup_3d_begin(struct gpu *g, int prime, unsigned size, unsigned pitch,
    unsigned y = emit_blit(luma, frame->addr, dst, pitch, 8 * bytes, width, height, TILE_INPUT, false);
    unsigned c = emit_blit(chroma, frame->addr + uv, dst + uv, pitch, 16 * bytes,
                           width / 2, height / 2, TILE_INPUT, false);
-   const uint32_t stall[] = {0x7a000004u, (1u << 20) | (1u << 12), 0, 0, 0, 0};
-   unsigned len = y + sizeof stall + c;
-   if (len > 4000 || len % 4)
-      return -1;
-   memset(g->mem, 0, 4096);
-   memcpy(g->mem, luma, y);
-   memcpy(g->mem + y, stall, sizeof stall);
-   memcpy(g->mem + y + sizeof stall, chroma, c);
-   if (submit_hw(g, len / 4))
-      return -1;
-   ctx->submitted++;
-   return 0;
+   return submit_planes(g, y, c);
 }
 
 const uint8_t *gpup_3d_finish(struct gpu *g) {

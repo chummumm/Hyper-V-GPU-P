@@ -2,7 +2,7 @@
 
 GPU-P support for Linux guests on Hyper-V, tested primarily with Debian 13 x86-64 and the Intel Arrow Lake iGPU (PCI ID `8086:7D67`).
 
-The separate [experimental native driver](NATIVE.zh-CN.md) uses one kernel module and a shared userspace library. It has run H.264, HEVC Main 10, VP9 and AV1 decode, low-power H.264 encode from NV12 decoder surfaces, explicit cross-process fences and offscreen Vulkan blits on the test device. This target has no general Vulkan pipelines, window presentation or desktop integration.
+The separate [experimental native driver](NATIVE.zh-CN.md) uses one kernel module and a shared userspace library. It has run H.264, HEVC Main 10, VP9 and AV1 decode, scaling, limited-range BT.2020 PQ to BT.709 conversion, low-power H.264 encode, explicit cross-process fences and offscreen Vulkan blits on the test device. It packs two driver-specific WDDM records locally and uses neither the Intel WSL compute helper nor D3D12 at runtime. Validate the records again before changing host drivers. This target has no general Vulkan pipelines, window presentation or desktop integration.
 
 The default build combines Mesa's Dozen (Vulkan) and Gallium D3D12 (OpenGL/VA-API) with a small GPL-licensed DRM module. The `dxgdrm` module exposes a render node and PRIME buffer allocation. GPU submission goes through the D3D12 userspace runtime and Microsoft `dxgkrnl` over GPU-P.
 

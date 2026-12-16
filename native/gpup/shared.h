@@ -14,11 +14,16 @@ struct gpup_frame {
    int prime;
 };
 
-static int release_frame(struct gpu *g, struct gpup_frame *f) {
+// The producer may close its VA context while a consumer still owns an
+// AVFrame. Only unbind the producer's GPU address here. The surface owns
+// the PRIME fd and size until vaDestroySurfaces.
+static int unbind_frame(struct gpu *g, struct gpup_frame *f) {
    if (!f->size)
       return 0;
    int rc = 0;
-   if (f->alloc.v) {
+   if (f->alloc.v && !g)
+      rc = -1;
+   else if (f->alloc.v) {
       struct d3dkmt_destroyallocation2 del = {.device = g->dev,
                                               .allocations = (uintptr_t)&f->alloc,
                                               .alloc_count = 1,
@@ -30,6 +35,16 @@ static int release_frame(struct gpu *g, struct gpup_frame *f) {
    }
    if (f->reservation != MAP_FAILED)
       munmap(f->reservation, f->size + UNIT);
+   f->alloc.v = 0;
+   f->reservation = MAP_FAILED;
+   f->addr = 0;
+   return rc;
+}
+
+static int release_frame(struct gpu *g, struct gpup_frame *f) {
+   if (!f->size)
+      return 0;
+   int rc = unbind_frame(g, f);
    if (f->prime >= 0)
       close(f->prime);
    *f = (struct gpup_frame){0};
