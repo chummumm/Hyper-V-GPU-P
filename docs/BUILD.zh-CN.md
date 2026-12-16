@@ -91,6 +91,17 @@ python3 -B tests/x11-loading.py
 
 第三条命令依次创建无窗口、显式启用 XCB/Xlib 扩展、再回到无窗口的 Vulkan 实例。在干净的测试进程中只选择这个 ICD。脚本在本进程设置 `NODEVICE_SELECT=1`，排除 Mesa 设备选择层自身的 XCB 依赖。要验证缺少 X11 依赖时的错误处理，可额外在自己的测试目录中创建空的 `libxcb-keysyms.so.1`，仅对这次测试将该目录放在 `LD_LIBRARY_PATH` 最前面，运行 `python3 -B tests/x11-loading.py --missing "$backend"`。测试会核对 ICD 返回 `VK_ERROR_EXTENSION_NOT_PRESENT` 和后续无窗口实例创建成功。此项不验证实际窗口显示。
 
+### 检查 NV12 和 P010 平面上传
+
+在已配置 VA-API 的环境中运行 [va-planes.c](../tests/va-planes.c)。构建需要 libva 和 libva-drm 的开发头文件。
+
+```bash
+cc -std=c11 -O2 -Wall -Wextra tests/va-planes.c -o build/va-planes $(pkg-config --cflags --libs libva-drm)
+build/va-planes "$render_node"
+```
+
+程序在同一表面上交替使用 `vaPutImage` 和 `vaDeriveImage` 写入四个不同的图案。每帧同步完成后，程序用 `vaGetImage` 读回亮度和色度，按行距逐样本比较可见区域。两种格式各测八种尺寸，全部正确时输出 `16/16 cases passed`。已安装第 4 节共享组件的环境可再用 `LOCAL_DXG_NV12=1` 运行该测试，确认共享表面的上传结果。测试中的 CPU 回读只用于校验内容。
+
 ## 4. 离屏 Chromium
 
 1. 构建 `./scripts/build-wayland-helpers.sh mesa-source mesa-source/subprojects/DirectX-Headers-1.0 build/wayland`，需要 libdrm、libva 开发头文件。

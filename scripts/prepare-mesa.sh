@@ -14,7 +14,7 @@ cd -- "$1"
 test -f meson.build && test -d src/microsoft/vulkan
 
 applied=()
-for patch in 10-intel-gpup 20-intel-video 30-unified 40-late-load; do
+for patch in 10-intel-gpup 20-intel-video 30-unified 40-late-load 50-planar-uploads; do
     file=$patch_dir/$patch.patch
     if ! git apply --whitespace=nowarn "$file"; then
         for ((i=${#applied[@]}-1; i>=0; --i)); do

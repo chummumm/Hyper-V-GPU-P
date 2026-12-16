@@ -10,6 +10,8 @@ The optional [dxgkrnl patch set](DXG.zh-CN.md) targets a pinned WSL2 kernel sour
 
 The Arrow Lake video changes include hardware codec fixes, P010 downscaling using the actual source and destination dimensions, and GPU subtitle blending for supported NV12 surfaces. The Wayland helpers let Chromium import supported VA-API decode surfaces into Mesa GL. This avoids a CPU readback and re-upload on the tested display path. Hardware video playback was verified in offscreen Weston via `gpup-wayland`. Plain Chromium `--headless` used software decoders or failed to play the HEVC sample.
 
+The [plane upload test](../tests/va-planes.c) alternates VA image uploads with contiguous mappings on the same NV12 or P010 surface. It checks both planes after each write, including at widths that require row padding. See the [build and run instructions](BUILD.zh-CN.md#检查-nv12-和-p010-平面上传).
+
 The [WebCodecs check](../tests/webcodecs.html) decodes hardware-requested H.264 and AV1 output and checks the colors of a moving pattern. Canvas input uses a staging upload. The GBM backend rejects linear NV12 scanout because the EGL path cannot write the two planes.
 
 Start with the [build and setup guide](BUILD.zh-CN.md) and the [test coverage and limitations](VALIDATION.zh-CN.md). [NOTICE.md](../NOTICE.md) lists the upstream commit and the component licenses. This is a source release. The Microsoft and Intel runtime files are supplied by the hardware and virtualization environment. Application-specific OpenCL programs can be generated locally using the included tools and appropriate source code.
