@@ -1,6 +1,6 @@
 # Intel GPU-P 原生实验驱动
 
-这套代码用一份 `gpup.ko` 管理 GPU-P 设备，用一份 `gpup.so` 实现四种 VA-API 硬解、GPU 缩放、PGS 字幕合成、HDR10 保留与转 SDR、H.264、HEVC 和 AV1 硬编码、离屏 3D 绘制、一条实验性 Vulkan 队列和一个 OpenCL 内置计算程序。默认的 [Mesa 路径](../README.md) 保持独立。当前只适合受控测试，无法替换运行桌面、Chromium 或 Plex 的完整驱动。
+这套代码用一份 `gpup.ko` 管理 GPU-P 设备，用一份 `gpup.so` 实现四种 VA-API 硬解、GPU 缩放、PGS 字幕合成、HDR10 保留与转 SDR、H.264、HEVC 和 AV1 硬编码、离屏 3D 绘制、一条实验性 Vulkan 队列、GBM 视频缓冲区和有限的 OpenCL 计算及图像共享。默认的 [Mesa 路径](../README.md) 保持独立。当前只适合受控测试，无法替换运行桌面、Chromium 或 Plex 的完整驱动。
 
 ## 从应用到核显
 
@@ -62,6 +62,16 @@ VA 导出一个 Tile4 的 NV12 或 P010 对象。支持单层双平面与分层�
 
 在 3D 共享测试中，GPU 直接采样解码表面，CPU 读取另一个线性渲染目标计算摘要。无需转色或缩放时，编码器直接读取解码器写入的 Tile4 数据。需要处理时，3D 引擎读取解码表面，写入独立的输出表面，编码器直接读取该结果。处理器上下文销毁时只解除自身的 GPU 地址映射，表面持有 PRIME 文件描述符直至释放。两种情况下均无 `vaGetImage` 下载和原图重新上传。编码后的压缩数据仍交给 CPU。没有测量宿主内部页面迁移、桌面呈现或播放器全链路复制。
 
+## GBM 与应用预分配图像
+
+标准加载器按 DRM 名称查找 `gpup_gbm.so` 和 `gpup_drv_video.so`。构建脚本使这两个入口指向同一个 `gpup.so`。GBM 后端只处理 NV12 和 P010 视频图像，支持线性与 Intel Tile4。没有 KMS 扫描输出、GBM 窗口或 EGL 实现。请求指定修饰符时，调用方可用 `gbm_bo_create_with_modifiers2`，将不需要的扫描输出标志清零。
+
+- 先由 VA 分配时，GBM 校验图像尺寸、每行字节数、色度起点和两个文件描述符指向的对象。重复导入同一对象只在最后一次释放时关闭共用的 GEM 句柄。Tile4 图像拒绝普通 CPU 线性映射。
+- 先由应用分配时，解码器可在无目标列表的情况下建立上下文。通过 `DRM_PRIME_2` 传入带显式 Tile4 修饰符的同一对象，解码器可以直接写到该对象。线性目标通过 VEBOX 从内部 Tile4 参考帧转换一次。旧式 `DRM_PRIME` 仅接受线性布局。每次导入一张，两平面须属同一个原生对象，符合驱动计算的行距、色度偏移与分配大小。此入口仅用于解码输出。应用必须等解码结束再取用，保留参考帧直至解码器释放。
+- 应用预分配的 Tile4、线性和 VA 导出给 GBM 的三路测试各覆盖 9 组共 160 帧，从 320×192 到 3840×2160。核对应用原缓冲区的像素，Tile4 另查 DMA-BUF 身份。仅线性路线多一次 GPU 转换。测试末端读回像素用于对照。
+- VA 配置句柄分别记录请求的格式、配置和入口。测试覆盖 13 组能力查询、同时存在的两份配置、释放后查询、属性数组太小和未创建表面时创建解码器。AV1 编码的 2160 行内容需允许分配对齐后的 2176 行表面。
+- Chromium 早期丢弃缺少最大尺寸或配置查询的编解码能力。修正后两种报错消失。测试中原生无头和 Wayland 仍未得到可用的硬件图形上下文，强制图形路径曾导致共享图像创建失败和 GPU 进程重启。不能据此将网页加速或显示零拷贝列为通过。
+
 ## OpenCL 与视频帧共享
 
 测试程序让系统 `libOpenCL.so.1` 只在当前进程查找临时 ICD 清单。清单指向 VA 和 3D 正在使用的同一个驱动文件。加载器通过 `clCreateProgramWithBuiltInKernels` 选用 [gpup_plane_xor](../native/gpup/plane.cl)。这是一个用于验证两平面读写的固定程序。它按 32 位字读取输入，在 UV 起点前后分别应用掩码，写到另一张同布局的输出图，保留解码参考帧。NV12 使用每字节 8 位，P010 只修改每个 16 位分量的高 10 位。
@@ -73,7 +83,9 @@ VA 导出一个 Tile4 的 NV12 或 P010 对象。支持单层双平面与分层�
 
 普通缓冲区可用 `clCreateBuffer`、`CL_MEM_COPY_HOST_PTR`、`clGetMemObjectInfo` 和阻塞读写。6 组长度覆盖 7 到 262,199 字节，跨越 4 KiB 和 64 KiB 边界。读写限制以逻辑长度为准。外部视频帧仍须显式获取，不能通过普通线性缓冲区读写接口访问。
 
-该 ICD 只实现上述测试调用子集，不提供在线编译、任意程序、图像对象或事件队列。未实现的调度表项可能为空，未做 OpenCL 一致性认证，请勿注册到系统默认 ICD 目录。
+[Intel VA 共享接口](https://registry.khronos.org/OpenCL/extensions/intel/cl_intel_va_api_media_sharing.txt)的只读实验支持同一驱动实例中的设备选择、平面导入、获取、释放和图像属性查询。Y 与 UV 视图复用同一个 DMA-BUF 绑定。导入期间必须保持 VA 显示连接和对应表面有效。显式请求 `clEnqueueCopyImageToBuffer` 时，由 GPU [读取 Tile4](../native/gpup/tile.cl) 并写入线性缓冲区。仅限四字节对齐的区域。9 组共 160 帧的两平面均匹配软件参考。此处显式复制用于检查像素，不能称为整条计算链零拷贝。
+
+该 ICD 只实现上述测试调用子集，不提供在线编译、任意程序、通用可写图像或事件队列。没有公布完整的 Intel 共享扩展。未实现的调度表项可能为空，未做 OpenCL 一致性认证，请勿注册到系统默认 ICD 目录。
 
 ## 验证范围
 
@@ -125,7 +137,9 @@ VA 导出一个 Tile4 的 NV12 或 P010 对象。支持单层双平面与分层�
 
 Plex 与系统 FFmpeg 测试加载了同一份 `gpup.so`。Plex 自带的 libva 从 DRM 设备识别名字 `gpup`，再找 `gpup_drv_video.so`。驱动没有程序名、安装目录或电影路径判断，也无需另起转码代理。
 
-直接调用转码器时可以指定标准 libva 搜索路径。通过服务器点播时，服务器会为子进程重设搜索路径。本次在临时服务的私有挂载命名空间中，将驱动所在目录只读映射到服务器选定的搜索目录。该映射仅在这项服务运行时可见，同一目录里的其他驱动在该命名空间内会暂时被遮住。实测去掉服务的 `LIBVA_DRIVER_NAME`、`LIBVA_DRIVERS_PATH`、`LD_PRELOAD` 和 `LD_LIBRARY_PATH` 设置后仍能加载。没有改写 Plex 的二进制或自带库。映射依赖应用的查找位置，尚未完成免配置安装。
+直接调用转码器时可以指定标准 libva 搜索路径。服务器点播时，Plex 会为转码子进程重设搜索路径，单独设置父进程的路径无法让它找到驱动。已在临时服务中验证无挂载方式。在服务器实际使用的 VA 驱动缓存目录，为已安装的驱动创建一个名为 `gpup_drv_video.so` 的硬链接。两个文件名指向同一 inode，无额外常驻进程或库预加载，不遮盖缓存中的其他文件。测试结束仅移除新加的名字，未改 Plex 安装文件或内置库。使用专用缓存目录这一要求仍然存在。
+
+硬链接要求同一文件系统，源驱动必须由管理员控制且服务只能读取。安装时须检查目标，避免覆盖其他驱动。更新若原子替换文件或缓存被重建，应重新核对两个名称的设备号和 inode。正式服务没有切换。
 
 - 直接调用 Plex 转码器，四部 4K HDR10 实片分别关闭与开启 PGS，输出 H.264 SDR 共 1,920 帧。独立解码通过。另测 `tonemap_vaapi`，能调用固定的 PQ BT.2020 到有限范围 BT.709 映射。未处理动态元数据。
 - 通过服务器请求 DASH 分段，SDR 样片报告全硬件流程。四段 HDR 转 SDR 使用硬解和硬编，中间仍自动选择软件色调映射。第二轮分别请求 9、9、8、8 秒视频，耗时 11.82、10.42、12.36、9.60 秒。分段独立解码共 816 帧。转码仍可能跟不上播放，不能据此认定手机、平板、浏览器已通过。
@@ -187,7 +201,7 @@ AV1 调试前构建的实验版本使用 720p、24 fps、3 Mbps，HEVC 持续 3,
 
 ## 位图字幕与 HDR
 
-支持同一个 VA 连接的两个视频处理上下文。第一个负责缩放和转色，第二个把一个 BGRA 字幕画布混合到有限范围 BT.709 NV12 表面上。画布从左上角铺满目标，暂不支持任意位置的矩形、文字排版或直接在 PQ 表面叠字幕。字幕和视频的显示宽高比不同时，应先按片源准备合适的画布，避免字形变形。
+同一个 VA 连接允许三个视频处理上下文，支持把转色、缩放和字幕叠加分开执行。额外图像槽只在使用时分配像素存储。直接指定 `tonemap_vaapi`、`scale_vaapi` 和可选的 `overlay_vaapi`，四部 HDR10 片源分别开关 PGS 字幕共 768 帧通过独立解码。服务器自动点播仍可能使用 CPU 转色。字幕阶段把一个 BGRA 画布混合到有限范围 BT.709 NV12 表面上。画布从左上角铺满目标，暂不支持任意位置的矩形、文字排版或直接在 PQ 表面叠字幕。字幕和视频的显示宽高比不同时，应先按片源准备合适的画布，避免字形变形。
 
 PGS 由 FFmpeg 在 CPU 解压并生成位图。FFmpeg 7.1.6 的 `overlay_vaapi` 对带透明度的输入设置预乘标志，所以先对未预乘的 PGS 调色板颜色应用 `premultiply`。经 `vaPutImage` 上传字幕，未变化的画布可以复用。GPU 按像素透明度和全局透明度混合亮度与色度。每个处理阶段都写独立的 GPU 表面。视频帧无需下载到 CPU，字幕上传与压缩码流仍需 CPU 传输。
 
@@ -248,7 +262,7 @@ LD_LIBRARY_PATH=/path/to/intel-reference-library "$BUILD/check-abi"
 
 ## 复验
 
-使用 FFmpeg 7.1、libavformat 61、libavcodec 61、libavutil 59、对应开发包，系统 Vulkan 加载器 libvulkan.so.1、OpenCL 加载器 libOpenCL.so.1，以及带 libx264、libx265、libvpx、libaom 和软件 AV1 解码器的样片生成工具。Vulkan 头文件取自固定版本的 Mesa。测试工具 `render` 调用驱动的 3D 接口。`decode.so` 仅供 Python 从 FFmpeg 硬件帧取出 VA 表面编号，驱动不依赖它。
+使用 FFmpeg 7.1、libavformat 61、libavcodec 61、libavutil 59、对应开发包，系统 Vulkan 加载器 libvulkan.so.1、OpenCL 加载器 libOpenCL.so.1，系统 libgbm.so.1 和 libva.so.2，以及带 libx264、libx265、libvpx、libaom 和软件 AV1 解码器的样片生成工具。Vulkan 头文件取自固定版本的 Mesa。测试工具 `render` 调用驱动的 3D 接口。`decode.so` 仅供 Python 从 FFmpeg 硬件帧取出 VA 表面编号，驱动不依赖它。
 
 ```bash
 tests/gpup/build-tests.sh "$BUILD/user"
@@ -282,6 +296,15 @@ verify="$repo/tests/gpup/verify-encode.sh"
 ./engines
 python3 -B "$repo/tests/gpup/compute.py"
 export LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=gpup
+export GBM_BACKENDS_PATH="$PWD"
+# prime-pool.so 仅为 FFmpeg 分配外部测试缓冲区，不属于交付驱动。
+for clip in "$BUILD/samples/b1.264" "$BUILD/hevc/p10.hevc"; do
+    python3 -B "$repo/tests/gpup/gbm-media.py" "$clip" "${clip%.*}.ref"
+    python3 -B "$repo/tests/gpup/cl-media.py" "$clip" "${clip%.*}.ref"
+    for layout in tile4 linear; do
+        python3 -B "$repo/tests/gpup/prime-pool.py" "$clip" "${clip%.*}.ref" "$layout"
+    done
+done
 python3 -B "$repo/tests/gpup/cl-plane.py" "$BUILD/samples/b1.264" "$BUILD/samples/b1.ref"
 python3 -B "$repo/tests/gpup/cl-plane.py" "$BUILD/hevc/p10.hevc" "$BUILD/hevc/p10.ref" early
 "$repo/tests/gpup/verify-cl-encode.sh" "$BUILD/samples/long.264" "$BUILD/samples/long.ref" 1280 720 240

@@ -3,12 +3,28 @@
 // One built-in kernel. In-order, blocking completion, no events, no JIT.
 #define CL_TARGET_OPENCL_VERSION 300
 #include <CL/cl_icd.h>
+#include <CL/cl_va_api_media_sharing_intel.h>
+#include <va/va_backend.h>
+#include <va/va_drmcommon.h>
+#include <drm_fourcc.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <limits.h>
 #include "device.h"
 #include "shared.h"
 #include "compute.h"
+#include "media_layout.h"
+
+extern VADriverContextP gpup_va_context(VADisplay display);
+struct media_image {
+   VASurfaceID *origin;
+   VASurfaceID id;
+   unsigned plane, width, height, pitch, start, pixel;
+   struct media_allocation {
+      struct gpup_frame frame;
+      unsigned views;
+   } *allocation;
+};
 
 #define BUILTIN "gpup_plane_xor"
 #define EXTERNAL "cl_khr_external_memory cl_khr_external_memory_dma_buf"
@@ -24,6 +40,7 @@ struct _cl_context {
    pthread_mutex_t lock;
    struct gpu gpu;
    cl_mem buffers;
+   VADisplay display;
 };
 struct _cl_command_queue { OBJECT; cl_context ctx; };
 struct _cl_mem {
@@ -36,6 +53,7 @@ struct _cl_mem {
    cl_mem_flags flags;
    size_t bytes;
    bool external, acquired;
+   struct media_image image;
 };
 struct _cl_program { OBJECT; cl_context ctx; };
 struct _cl_kernel {
@@ -136,13 +154,24 @@ RETAIN(cl_kernel, kernel, CL_INVALID_KERNEL)
 static cl_context new_context(const cl_context_properties *props, cl_uint n, const cl_device_id *d,
                               void (*notify)(const char *, const void *, size_t, void *),
                               void *data, cl_int *err) {
-   if (props && *props && (*props != CL_CONTEXT_PLATFORM ||
-                           props[1] != (intptr_t)&platform || props[2]))
-      return result(NULL, err, CL_INVALID_PROPERTY);
+   VADisplay display = NULL;
+   bool platform_seen = false, sync_seen = false;
+   for (; props && *props; props += 2) {
+      if (*props == CL_CONTEXT_PLATFORM && !platform_seen) {
+         if (props[1] != (intptr_t)&platform) return result(NULL, err, CL_INVALID_PLATFORM);
+         platform_seen = true;
+      } else if (*props == CL_CONTEXT_VA_API_DISPLAY_INTEL && !display) {
+         display = (VADisplay)props[1];
+         if (!gpup_va_context(display)) return result(NULL, err, CL_INVALID_VA_API_MEDIA_ADAPTER_INTEL);
+      } else if (*props == CL_CONTEXT_INTEROP_USER_SYNC && !sync_seen &&
+                 (props[1] == CL_TRUE || props[1] == CL_FALSE)) sync_seen = true;
+      else return result(NULL, err, CL_INVALID_PROPERTY);
+   }
    if (n != 1 || !d || *d != &device) return result(NULL, err, CL_INVALID_DEVICE);
    if (!notify && data) return result(NULL, err, CL_INVALID_VALUE);
    cl_context ctx = calloc(1, sizeof *ctx);
    if (!ctx) return result(NULL, err, CL_OUT_OF_HOST_MEMORY);
+   ctx->display = display;
    ctx->table = &dispatch;
    atomic_init(&ctx->refs, 1);
    int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
@@ -253,7 +282,10 @@ static cl_mem new_buffer(cl_context ctx, cl_mem_flags flags, size_t bytes, void 
 static cl_int memory_info(cl_mem m, cl_mem_info id, size_t cap, void *out, size_t *len) {
    if (!m) return CL_INVALID_MEM_OBJECT;
    switch (id) {
-   case CL_MEM_TYPE: VALUE(cl_mem_object_type,CL_MEM_OBJECT_BUFFER);
+   case CL_MEM_TYPE: VALUE(cl_mem_object_type,m->image.allocation ? CL_MEM_OBJECT_IMAGE2D : CL_MEM_OBJECT_BUFFER);
+   case CL_MEM_VA_API_MEDIA_SURFACE_INTEL:
+      if (!m->image.allocation) return CL_INVALID_VA_API_MEDIA_SURFACE_INTEL;
+      VALUE(VASurfaceID *,m->image.origin);
    case CL_MEM_FLAGS: VALUE(cl_mem_flags,m->flags);
    case CL_MEM_SIZE: VALUE(size_t,m->bytes);
    case CL_MEM_CONTEXT: VALUE(cl_context,m->ctx);
@@ -323,7 +355,13 @@ static cl_int release_memory(cl_mem m) {
    cl_mem *link = &ctx->buffers;
    while (*link != m) link = &(*link)->next;
    *link = m->next;
-   int rc = release_frame(&ctx->gpu, &m->frame);
+   int rc = 0;
+   if (m->image.allocation) {
+      if (!--m->image.allocation->views) {
+         rc = release_frame(&ctx->gpu, &m->image.allocation->frame);
+         free(m->image.allocation);
+      }
+   } else rc = release_frame(&ctx->gpu, &m->frame);
    pthread_mutex_unlock(&ctx->lock);
    free(m);
    return (release_context(ctx) || rc) ? CL_OUT_OF_RESOURCES : CL_SUCCESS;
@@ -364,7 +402,7 @@ static cl_int ownership(cl_command_queue q, cl_uint n, const cl_mem *objects, bo
    pthread_mutex_lock(&ctx->lock);
    for (cl_uint i = 0; i < n && !rc; i++) {
       if (!member(ctx, objects[i])) rc = CL_INVALID_MEM_OBJECT;
-      else if (!objects[i]->external || objects[i]->acquired == acquire) rc = CL_INVALID_OPERATION;
+      else if (objects[i]->image.allocation || !objects[i]->external || objects[i]->acquired == acquire) rc = CL_INVALID_OPERATION;
       for (cl_uint j = 0; j < i; j++)
          if (objects[i] == objects[j]) rc = CL_INVALID_VALUE;
    }
@@ -449,7 +487,7 @@ static cl_int enqueue(cl_command_queue q, cl_kernel k, cl_uint dims, const size_
    pthread_mutex_lock(&ctx->lock);
    cl_int rc = CL_SUCCESS;
    if (!member(ctx, src) || !member(ctx, dst)) rc = CL_INVALID_MEM_OBJECT;
-   else if (src == dst || !src->acquired || !dst->acquired ||
+   else if (src->image.allocation || dst->image.allocation || src == dst || !src->acquired || !dst->acquired ||
             (src->flags & CL_MEM_WRITE_ONLY) || (dst->flags & CL_MEM_READ_ONLY))
       rc = CL_INVALID_OPERATION;
    else if (!k->args[0] || k->args[0] > src->bytes/4 ||
@@ -461,8 +499,15 @@ static cl_int enqueue(cl_command_queue q, cl_kernel k, cl_uint dims, const size_
    return rc;
 }
 
+#include "cl_media.h"
 static void *lookup(const char *name) {
    if (!name) return NULL;
+#define MEDIA_API(api,fn) if (!strcmp(name,#api)) { api##_fn typed = fn; return (void *)typed; }
+   MEDIA_API(clGetDeviceIDsFromVA_APIMediaAdapterINTEL, media_devices)
+   MEDIA_API(clCreateFromVA_APIMediaSurfaceINTEL, media_create)
+   MEDIA_API(clEnqueueAcquireVA_APIMediaSurfacesINTEL, media_acquire)
+   MEDIA_API(clEnqueueReleaseVA_APIMediaSurfacesINTEL, media_release)
+#undef MEDIA_API
    if (!strcmp(name, "clIcdGetPlatformIDsKHR")) return platforms;
    if (!strcmp(name, "clEnqueueAcquireExternalMemObjectsKHR")) return acquire_external;
    if (!strcmp(name, "clEnqueueReleaseExternalMemObjectsKHR")) return release_external;
@@ -486,6 +531,7 @@ static const cl_icd_dispatch dispatch = {
    .clCreateContext = new_context, .clRetainContext = retain_context, .clReleaseContext = release_context,
    .clCreateCommandQueue = new_queue, .clCreateCommandQueueWithProperties = queue_props,
    .clRetainCommandQueue = retain_queue, .clReleaseCommandQueue = release_queue,
+   .clGetImageInfo = media_info, .clEnqueueCopyImageToBuffer = media_copy,
    .clCreateBuffer = new_buffer, .clGetMemObjectInfo = memory_info,
    .clEnqueueReadBuffer = read_buffer, .clEnqueueWriteBuffer = write_buffer,
    .clCreateBufferWithProperties = import_buffer, .clRetainMemObject = retain_memory,

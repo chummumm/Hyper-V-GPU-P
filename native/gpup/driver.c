@@ -27,7 +27,11 @@ struct buffer {
    unsigned bytes;
    VABufferType type;
 };
-enum { SCALE_CTX = 3, VPP_COUNT = 2, VA_SLOTS = MAX_SURFACES * 4, SLOTS = 64, DOWNLOADS = 16, MAX_SLICES = 16 };
+// One decode pool, up to three simultaneous video processing outputs
+// (tone map, resize, blend), encoder reconstructions and a BGRA input.
+// These are handles only. Image storage is allocated on first use.
+enum { SCALE_CTX = 3, VPP_COUNT = 3, YUV_SLOTS = MAX_SURFACES * (VPP_COUNT + 2),
+       VA_SLOTS = YUV_SLOTS + MAX_SURFACES, SLOTS = 64, DOWNLOADS = 16, MAX_SLICES = 16 };
 struct hevc_request {
    VAEncSequenceParameterBufferHEVC seq;
    VAEncPictureParameterBufferHEVC pic;
@@ -46,7 +50,16 @@ struct av1_enc_request {
    uint8_t prefix[4096], header[512];
 };
 #include "frame_rate.h"
+enum { CONFIG_SLOTS = 64, CONFIG_ATTRIBUTES = 12 };
+struct active_config {
+   VAConfigID kind;
+   VAProfile profile;
+   VAEntrypoint entry;
+   VAConfigAttrib attrs[CONFIG_ATTRIBUTES];
+   int count;
+};
 struct session {
+   struct active_config configs[CONFIG_SLOTS];
    struct gpu gpu;
    struct gpup_frame frames[VA_SLOTS + 1];
    struct video_view views[VA_SLOTS + 1];
@@ -86,7 +99,8 @@ struct session {
    } enc;
    atomic_uint images;
    unsigned uploads, gpu_uploads;
-   struct readback rd;
+   struct readback rd, linear_out;
+   struct va_target { int fd; bool tiled; } destinations[MAX_SURFACES+1];
    unsigned submitted[3];
    struct {
       VAImage img;
@@ -223,7 +237,7 @@ static Status attrs(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n) 
                        VA_ATTRIB_NOT_SUPPORTED;
    return 0;
 }
-static Status config(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n, VAConfigID *id) {
+static Status config_kind(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n, VAConfigID *id) {
    VAEntrypoint expect[2];
    int count;
    REQ(!entry(c, p, expect, &count));
@@ -255,32 +269,112 @@ static Status config(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n,
    *id = p == VAProfileNone ? SCALE_CONFIG : config_id(p);
    return 0;
 }
+// The codec engine kind is shared by multiple profiles. Keep a separate
+// handle for each client configuration so later queries return the actual
+// profile, entry point and selected attributes, even with concurrent users.
+static Status config(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n, VAConfigID *out) {
+   SESSION;
+   if (!out || n<0 || (n && !a)) return VA_STATUS_ERROR_INVALID_PARAMETER;
+   struct active_config cfg={.profile=p,.entry=e};
+   Status rc=config_kind(c,p,e,a,n,&cfg.kind);
+   if (rc) return rc;
+   static const VAConfigAttribType query[]={
+      VAConfigAttribRTFormat, VAConfigAttribRateControl, VAConfigAttribEncMaxRefFrames,
+      VAConfigAttribEncMaxSlices, VAConfigAttribEncInterlaced, VAConfigAttribEncPackedHeaders,
+      VAConfigAttribPredictionDirection, VAConfigAttribEncHEVCBlockSizes, VAConfigAttribEncHEVCFeatures,
+      VAConfigAttribEncAV1, VAConfigAttribEncAV1Ext1, VAConfigAttribEncAV1Ext2
+   };
+   _Static_assert(sizeof query/sizeof *query<=CONFIG_ATTRIBUTES, "VA config capacity");
+   for (unsigned i=0;i<sizeof query/sizeof *query;i++) {
+      VAConfigAttrib attr={.type=query[i]};
+      rc=attrs(c,p,e,&attr,1);
+      if (rc) return rc;
+      if (attr.value==VA_ATTRIB_NOT_SUPPORTED) continue;
+      if (attr.type==VAConfigAttribRateControl) attr.value=VA_RC_CQP;
+      for (int j=0;j<n;j++) if (a[j].type==attr.type) {
+         if (attr.type==VAConfigAttribRTFormat && (!a[j].value || (a[j].value & ~attr.value)))
+            return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+         attr.value=a[j].value;
+      }
+      cfg.attrs[cfg.count++]=attr;
+   }
+   pthread_mutex_lock(&s->lock);
+   rc=VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+   for (unsigned i=1;i<CONFIG_SLOTS;i++) if (!s->configs[i].kind) {
+      s->configs[i]=cfg;
+      *out=i;
+      rc=VA_STATUS_SUCCESS;
+      break;
+   }
+   pthread_mutex_unlock(&s->lock);
+   return rc;
+}
+static Status get_config(V c, VAConfigID id, struct active_config *out) {
+   SESSION;
+   if (!id || id>=CONFIG_SLOTS) return VA_STATUS_ERROR_INVALID_CONFIG;
+   pthread_mutex_lock(&s->lock);
+   *out=s->configs[id];
+   pthread_mutex_unlock(&s->lock);
+   return out->kind ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_CONFIG;
+}
+static Status query_config(V c, VAConfigID id, VAProfile *p, VAEntrypoint *e, VAConfigAttrib *a, int *n) {
+   if (!p || !e || !a || !n) return VA_STATUS_ERROR_INVALID_PARAMETER;
+   struct active_config cfg;
+   Status rc=get_config(c,id,&cfg);
+   if (rc) return rc;
+   *p=cfg.profile;
+   *e=cfg.entry;
+   *n=cfg.count;
+   memcpy(a,cfg.attrs,*n*sizeof *a);
+   return VA_STATUS_SUCCESS;
+}
+static Status drop_config(V c, VAConfigID id) {
+   SESSION;
+   if (!id || id>=CONFIG_SLOTS) return VA_STATUS_ERROR_INVALID_CONFIG;
+   pthread_mutex_lock(&s->lock);
+   bool valid=s->configs[id].kind!=0;
+   s->configs[id]=(struct active_config){0};
+   pthread_mutex_unlock(&s->lock);
+   return valid ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_CONFIG;
+}
 static Status no_op(V c, unsigned id) { return 0; }
 static Status attributes(V c, VAConfigID id, VASurfaceAttrib *a, unsigned *n) {
-   unsigned count = hevc_encoder(id) ? 5 : id == SCALE_CONFIG ? 3 : (id == AV1_CONFIG || av1_encoder(id)) ? 2 : 1;
-   if (a) {
-      REQ(*n >= count);
-      *a = (VASurfaceAttrib){.type = VASurfaceAttribPixelFormat,
-                             .flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
-                             .value = {.type = VAGenericValueTypeInteger, .value.i = ten_bit_config(id) ? VA_FOURCC_P010 : VA_FOURCC_NV12}};
-      if (hevc_encoder(id)) {
-         const VASurfaceAttribType limits[] = {VASurfaceAttribMinWidth, VASurfaceAttribMinHeight,
-                                               VASurfaceAttribMaxWidth, VASurfaceAttribMaxHeight};
-         const int value[] = {HEVC_MIN_W, HEVC_MIN_H, 3840, 2160};
-         for (unsigned i = 0; i < 4; i++)
-            a[i+1] = (VASurfaceAttrib){.type = limits[i], .flags = VA_SURFACE_ATTRIB_GETTABLE,
-               .value = {.type = VAGenericValueTypeInteger, .value.i = value[i]}};
-      } else if (count >= 2) {
-         a[1] = a[0];
-         a[1].value.value.i = VA_FOURCC_P010;
-         if (count == 3) {
-            a[2] = a[0];
-            a[2].value.value.i = VA_FOURCC_BGRA;
-         }
-      }
-   }
-   *n = count;
-   return 0;
+   if (!n) return VA_STATUS_ERROR_INVALID_PARAMETER;
+   struct active_config cfg;
+   Status rc=get_config(c,id,&cfg);
+   if (rc) return rc;
+   id=cfg.kind;
+   const unsigned formats = id == SCALE_CONFIG ? 3 : (id == AV1_CONFIG || av1_encoder(id)) ? 2 : 1;
+   unsigned capacity = a ? *n : 0;
+   *n = formats + 5;
+   if (!a) return VA_STATUS_SUCCESS;
+   if (capacity < *n) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+   const unsigned fourcc[] = {ten_bit_config(id) ? VA_FOURCC_P010 : VA_FOURCC_NV12,
+                              VA_FOURCC_P010, VA_FOURCC_BGRA};
+   for (unsigned i = 0; i < formats; i++)
+      a[i] = (VASurfaceAttrib){.type = VASurfaceAttribPixelFormat,
+         .flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+         .value = {.type = VAGenericValueTypeInteger, .value.i = fourcc[i]}};
+
+   unsigned types=VA_SURFACE_ATTRIB_MEM_TYPE_VA;
+   if (cfg.entry==VAEntrypointVLD)
+      types|=VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME | VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
+   a[formats+4]=(VASurfaceAttrib){.type=VASurfaceAttribMemoryType,
+      .flags=VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE,
+      .value={.type=VAGenericValueTypeInteger,.value.i=types}};
+   // Clients use this list to admit profiles before creating a decoder.
+   // The AV1 encoder requests 64-row alignment: 2160 visible rows
+   // require a 2176-row surface. Match the bounds in create().
+   const VASurfaceAttribType limits[] = {VASurfaceAttribMinWidth, VASurfaceAttribMinHeight,
+                                         VASurfaceAttribMaxWidth, VASurfaceAttribMaxHeight};
+   const bool enc = hevc_encoder(id) || av1_encoder(id) || id == ENCODE_CONFIG || id == AVC_AVBR_CONFIG;
+   const int minimum = id == SCALE_CONFIG ? 2 : 16;
+   const int value[] = {enc ? 128 : minimum, enc ? (av1_encoder(id) ? 128 : 64) : minimum,
+                        3840, av1_encoder(id) ? 2176 : 2160};
+   for (unsigned i = 0; i < 4; i++)
+      a[formats+i] = (VASurfaceAttrib){.type = limits[i], .flags = VA_SURFACE_ATTRIB_GETTABLE,
+         .value = {.type = VAGenericValueTypeInteger, .value.i = value[i]}};
+   return VA_STATUS_SUCCESS;
 }
 #include "vdenc.h"
 #include "va_encode.h"
@@ -315,6 +409,7 @@ static Status finish_encode(V c, struct session *s) {
    return rc;
 }
 #include "va_scale.h"
+#include "va_prime.h"
 static Status surfaces_locked(V c, unsigned format, unsigned w, unsigned h, VASurfaceID *ids, unsigned n,
                        VASurfaceAttrib *a, unsigned ac) {
    SESSION;
@@ -322,32 +417,54 @@ static Status surfaces_locked(V c, unsigned format, unsigned w, unsigned h, VASu
    bool rgb = format == VA_RT_FORMAT_RGB32;
    unsigned fourcc = rgb ? VA_FOURCC_BGRA : tenbit ? VA_FOURCC_P010 : VA_FOURCC_NV12;
    REQ((rgb || tenbit || format == VA_RT_FORMAT_YUV420) && w && h && w <= 3840 && h <= (rgb ? 2160 : 2176) && n <= MAX_SURFACES);
-   for (unsigned i = 0; i < ac; i++)
-      REQ((a[i].type != VASurfaceAttribPixelFormat || a[i].value.value.i == (int)fourcc) &&
-          (a[i].type != VASurfaceAttribMemoryType ||
-           a[i].value.value.i == VA_SURFACE_ATTRIB_MEM_TYPE_VA));
+   REQ(ids && n && (!ac || a));
+   unsigned type=VA_SURFACE_ATTRIB_MEM_TYPE_VA;
+   const void *external=NULL;
+   for (unsigned i=0;i<ac;i++) {
+      if (a[i].type==VASurfaceAttribPixelFormat) REQ(a[i].value.value.i==(int)fourcc);
+      if (a[i].type==VASurfaceAttribMemoryType) {
+         REQ(a[i].value.type==VAGenericValueTypeInteger);
+         type=a[i].value.value.i;
+      }
+      if (a[i].type==VASurfaceAttribExternalBufferDescriptor) {
+         REQ(a[i].value.type==VAGenericValueTypePointer && !external);
+         external=a[i].value.value.p;
+      }
+   }
+   if (!!external != (type!=VA_SURFACE_ATTRIB_MEM_TYPE_VA)) return VA_STATUS_ERROR_INVALID_PARAMETER;
    unsigned width = align_to(w, 16), height = align_to(h, 16);
    // Keep hardware reference indices in [1, MAX_SURFACES]. A second
    // pool can have a different format, size, pitch and chroma-plane offset.
-   if (!rgb && !s->width) {
+   if (!rgb && !s->width && !external) {
       s->tenbit = tenbit;
       s->width = width;
       s->height = height;
    }
    bool primary = width == s->width && height == s->height && tenbit == s->tenbit;
-   unsigned first = rgb ? 3 * MAX_SURFACES + 1 : primary ? 1 : MAX_SURFACES + 1;
-   unsigned last = rgb ? VA_SLOTS : 3 * MAX_SURFACES;
+   unsigned first = rgb ? YUV_SLOTS + 1 : primary ? 1 : MAX_SURFACES + 1;
+   unsigned last = rgb ? VA_SLOTS : external ? MAX_SURFACES : YUV_SLOTS;
+   if (external && (rgb || n!=1 || (s->width && !primary) || h>2160))
+      return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+   if (external) first=1;
    unsigned available = 0;
    for (unsigned i = first; i <= last; i++)
       available += !s->used[i];
-   REQ(available >= n);
+   if (available < n) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
    unsigned pitch = align_to(width * (tenbit ? 2 : 1), 128);
    unsigned uv = pitch * align_to(height, 32);
    unsigned size = align_to(uv + pitch * align_to(height / 2, 32), UNIT);
    for (unsigned i = first; i <= last && n; i++)
       if (!s->used[i]) {
+         const struct video_layout layout={width,height,pitch,uv,size,tenbit};
+         if (external) {
+            Status rc=prime_target(s,external,type,w,h,&layout,&s->destinations[i]);
+            if (rc) return rc;
+            s->width=width;
+            s->height=height;
+            s->tenbit=tenbit;
+         }
          *ids++ = i;
-         s->views[i] = (struct video_view){{width, height, pitch, uv, size, tenbit}, w, h};
+         s->views[i] = (struct video_view){layout,w,h};
          if (rgb)
             s->captions[i] = (struct caption){.width=w, .height=h};
          s->used[i] = true;
@@ -375,6 +492,10 @@ static Status drop_locked(struct session *s, VASurfaceID *ids, int n) {
          REQ(owner || !s->frames[ids[i]].alloc.v);
          REQ(!release_frame(owner, &s->frames[ids[i]]));
       }
+      if (ids[i]<=MAX_SURFACES && s->destinations[ids[i]].fd>=0) {
+         close(s->destinations[ids[i]].fd);
+         s->destinations[ids[i]]=(struct va_target){.fd=-1};
+      }
       free(s->captions[ids[i]].pixels);
       s->captions[ids[i]] = (struct caption){0};
       s->sdr[ids[i]] = false;
@@ -393,6 +514,10 @@ static Status drop_surfaces(V c, VASurfaceID *ids, int n) {
 static Status create(V c, VAConfigID id, int w, int h, int flags, VASurfaceID *targets, int n,
                      VAContextID *ctx) {
    SESSION;
+   struct active_config cfg;
+   Status config_rc=get_config(c,id,&cfg);
+   if (config_rc) return config_rc;
+   id=cfg.kind;
    if (id == SCALE_CONFIG) {
       const struct drm_state *drm = c->drm_state;
       REQ(drm && drm->fd >= 0);
@@ -422,7 +547,19 @@ static Status create(V c, VAConfigID id, int w, int h, int flags, VASurfaceID *t
       *ctx = ENCODE_CTX;
       return 0;
    }
-   REQ(s->gpu.fd < 0 && w > 0 && h > 0 && align_to(w, 16) == s->width && align_to(h, 16) == s->height);
+   // VA permits a decoder to be created before its first surface. Some
+   // clients supply an empty render target list and allocate on demand.
+   REQ(s->gpu.fd < 0 && w > 0 && w <= 3840 && h > 0 && h <= 2176 && n >= 0);
+   if (!n) {
+      bool busy=false;
+      for (unsigned i=1; i<=MAX_SURFACES; i++) busy |= s->used[i];
+      if (!busy) {
+         s->width=align_to(w,16);
+         s->height=align_to(h,16);
+         s->tenbit=ten_bit_config(id) || (id==AV1_CONFIG && cfg.attrs[0].value==VA_RT_FORMAT_YUV420_10);
+      }
+   }
+   REQ(align_to(w, 16) == s->width && align_to(h, 16) == s->height);
    REQ(id == AV1_CONFIG || (id >= AVC_CONFIG && id <= VP9_10_CONFIG && ten_bit_config(id) == s->tenbit));
    s->codec = id == HEVC8_CONFIG ? HEVC_CONFIG : id;
    s->frame_width = s->frame_height = 0;
@@ -490,7 +627,10 @@ static Status destroy_locked(V c, VAContextID id) {
    REQ(id == 1);
    fprintf(stderr, "native-video completed=%lu I=%u P=%u B=%u slices=%u downloads=%u\n", s->gpu.done,
            s->submitted[2], s->submitted[0], s->submitted[1], s->slices, s->images);
-   int rc = 0;
+   int rc = release_readback(&s->linear_out);
+   bool any=false;
+   for (unsigned i=1;i<=MAX_SURFACES;i++) any |= s->used[i];
+   if (!any) s->width=s->height=0;
    for (unsigned i = 1; i <= MAX_SURFACES; i++)
       if (!s->scaled[i]) {
          rc |= unbind_frame(&s->gpu, &s->frames[i]);
@@ -554,7 +694,8 @@ static Status begin(V c, VAContextID ctx, VASurfaceID id) {
    SESSION;
    if (ctx >= SCALE_CTX && ctx < SCALE_CTX + VPP_COUNT) {
       struct scale_ctx *v = &s->vpp[ctx - SCALE_CTX];
-      REQ(v->hw && id && id <= 3 * MAX_SURFACES && s->used[id] &&
+      REQ(v->hw && id && id <= YUV_SLOTS && s->used[id] &&
+          (id>MAX_SURFACES || s->destinations[id].fd<0) &&
           (!s->frames[id].size || s->scaled[id] == ctx));
       v->overlay = (struct caption){0};
       v->layer = 0;
@@ -584,9 +725,13 @@ static Status begin(V c, VAContextID ctx, VASurfaceID id) {
       return 0;
    }
    REQ(ctx == 1 && id && id <= MAX_SURFACES && s->used[id] && !s->scaled[id] && s->gpu.mem && !s->gpu.failed);
+   const struct video_layout *target=&s->views[id].layout;
+   REQ(target->pitch == s->pitch && target->width == s->width && target->height == s->height &&
+       target->tenbit == s->tenbit && target->size == s->surface && target->uv == s->uv*s->pitch);
    if (s->frames[id].size && !s->frames[id].alloc.v)
       REQ(!release_frame(&s->gpu, &s->frames[id]));
-   if (!s->frames[id].size && acquire_frame(&s->gpu, &s->frames[id], s->surface, -1))
+   int backing=s->destinations[id].tiled ? s->destinations[id].fd : -1;
+   if (!s->frames[id].size && acquire_frame(&s->gpu, &s->frames[id], s->surface, backing))
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
    s->target = id;
    s->ready = false;
@@ -685,6 +830,8 @@ static Status end(V c, VAContextID id) {
       s->frame_width = av->frame_width_minus1 + 1u;
       s->frame_height = av->frame_height_minus1 + 1u;
    }
+   Status delivered=finish_target(c,s->target);
+   if (delivered) return delivered;
    s->submitted[type]++;
    s->slices += s->ns;
    s->valid[s->target] = true;
@@ -806,6 +953,7 @@ static Status upload_video(V c, VASurfaceID id, unsigned index, unsigned w, unsi
    const VAImage *img=&s->dl[index].img;
    uint8_t *pixels=s->dl[index].data;
    const struct drm_state *drm=c->drm_state;
+   if (id<=MAX_SURFACES && s->destinations[id].fd>=0) return VA_STATUS_ERROR_UNIMPLEMENTED;
    REQ(drm && drm->fd>=0 && !s->scaled[id] && !f->alloc.v && pixels &&
        img->width==w && img->height==h && w<=layout->width && h<=layout->height &&
        align_to(w,16)==layout->width && align_to(h,16)==layout->height &&
@@ -914,6 +1062,14 @@ static Status export_frame(V c, VASurfaceID id, uint32_t type, uint32_t flags, v
    }
    return 0;
 }
+// Sharing is only valid when the VA and CL entry points resolve to this
+// same loaded driver. The application holds the VA display and surface.
+V gpup_va_context(VADisplay display) {
+   VADisplayContextP d = display;
+   if (!d || d->vadpy_magic != VA_DISPLAY_MAGIC) return NULL;
+   V c = d->pDriverContext;
+   return c && c->pDriverData && c->vtable && c->vtable->vaExportSurfaceHandle == export_frame ? c : NULL;
+}
 static Status terminate(V c) {
    SESSION;
    if (s->uploads) fprintf(stderr,"native-VA uploads=%u ve=%u\n",s->uploads,s->gpu_uploads);
@@ -933,6 +1089,9 @@ static Status terminate(V c) {
    for (unsigned i = 0; i < DOWNLOADS; i++)
       if (!s->dl[i].linear_gpu) free(s->dl[i].data);
    release_readback(&s->rd);
+   release_readback(&s->linear_out);
+   for (unsigned i=1;i<=MAX_SURFACES;i++)
+      if (s->destinations[i].fd>=0) close(s->destinations[i].fd);
    pthread_mutex_destroy(&s->lock);
    free(s);
    c->pDriverData = NULL;
@@ -948,6 +1107,7 @@ VAStatus __vaDriverInit_1_22(V c) {
       free(s);
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
    }
+   for (unsigned i=1;i<=MAX_SURFACES;i++) s->destinations[i].fd=-1;
    atomic_init(&s->images, 0);
    s->gpu.fd = -1;
    c->pDriverData = s;
@@ -955,7 +1115,7 @@ VAStatus __vaDriverInit_1_22(V c) {
    c->version_minor = 22;
    c->max_profiles = PROFILES;
    c->max_entrypoints = 2;
-   c->max_attributes = 10;
+   c->max_attributes = CONFIG_ATTRIBUTES;
    c->max_image_formats = 3;
    c->max_subpic_formats = c->max_display_attributes = 1;
    c->str_vendor = "Intel 7D67 H.264, HEVC Main/Main10, VP9 and AV1 via GPU-P DRM (experimental)";
@@ -972,7 +1132,8 @@ VAStatus __vaDriverInit_1_22(V c) {
    t->vaQueryConfigEntrypoints = entry;
    t->vaGetConfigAttributes = attrs;
    t->vaCreateConfig = config;
-   t->vaDestroyConfig = no_op;
+   t->vaQueryConfigAttributes = query_config;
+   t->vaDestroyConfig = drop_config;
    t->vaCreateSurfaces = surface_old;
    t->vaCreateSurfaces2 = surfaces;
    t->vaDestroySurfaces = drop_surfaces;

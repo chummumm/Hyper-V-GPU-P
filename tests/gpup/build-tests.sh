@@ -8,6 +8,10 @@ cd "$1"
 # The tested FFmpeg 7 libraries are loaded by share.py.
 "${CC:-cc}" -O2 -Wall -Werror -shared -fPIC -I"${AVINC:-/usr/include}" \
  -I"${VA:-/usr/include}" "$root/tests/gpup/decode.c" -o decode.so
+# External, client-allocated frame pool for the GBM -> VA tests.
+"${CC:-cc}" -O2 -Wall -Werror -shared -fPIC -isystem "$MESA/src" \
+ -isystem "${AVINC:-/usr/include}" -isystem "${VA:-/usr/include}" -isystem "${DRMINC:-/usr/include/libdrm}" \
+ "$root/tests/gpup/prime-pool.c" -l:libgbm.so.1 -l:libva.so.2 -o prime-pool.so
 "${CC:-cc}" -O2 -Wall -Werror -isystem "$MESA/include" "$root/tests/gpup/vk-copy.c" \
  -l:libvulkan.so.1 -o vk-copy
 "${CC:-cc}" -O2 -Wall -Werror "$root/tests/gpup/check-scale.c" -lm -o check-scale

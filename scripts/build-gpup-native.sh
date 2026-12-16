@@ -24,17 +24,20 @@ rule cc
 rule link
   command = ${CC:-cc} -shared -pthread -Wl,--version-script="$src/exports.map" -Wl,-z,defs \$in -lm -o \$out
 build va.o: cc $src/driver.c
+build gbm.o: cc $src/gbm.c
 build gfx.o: cc $src/render.c
   extra = -Wno-unused-variable -Wno-unused-but-set-variable
 build vk_probe.o: cc $src/vk_probe.c
 build cl.o: cc $src/opencl.c
   extra = -Wno-unused-function
-build gpup.so: link va.o gfx.o vk_probe.o cl.o | $src/exports.map
+build gpup.so: link va.o gbm.o gfx.o vk_probe.o cl.o | $src/exports.map
 NINJA
 ninja -f build.ninja
-if [[ -e gpup_drv_video.so || -L gpup_drv_video.so ]]; then
-  [[ -L gpup_drv_video.so && $(readlink gpup_drv_video.so) == gpup.so ]] ||
-    { echo "Refusing to replace unrelated VA driver" >&2; exit 1; }
-else
-  ln -s gpup.so gpup_drv_video.so
-fi
+for alias in gpup_drv_video.so gpup_gbm.so; do
+  if [[ -e "$alias" || -L "$alias" ]]; then
+    [[ -L "$alias" && $(readlink "$alias") == gpup.so ]] ||
+      { echo "Refusing to replace unrelated $alias" >&2; exit 1; }
+  else
+    ln -s gpup.so "$alias"
+  fi
+done
