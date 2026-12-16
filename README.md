@@ -18,7 +18,7 @@ flowchart LR
 - **图形**支持 Mesa Dozen 的 Vulkan 和 Gallium D3D12 的 OpenGL。包括 Arrow Lake 上的显式资源堆、MSAA 深度模板和其他兼容性修正。
 - **视频**通过 VA-API 硬解和硬编。P010 缩小按实际画幅计算每轴滤波参数，2 倍缩小保留专用快速路径。NV12 的部分字幕合成直接在 GPU 纹理上处理。
 - **浏览器**通过 `gpup-wayland` 启动离屏 Weston 会话。符合条件的 NV12/P010 解码表面可在 Mesa GL 中直接读取，省去视频帧搬回 CPU 再上传的步骤。
-- **Plex** 可在同一转码进程使用与其 libc ABI 匹配的 VA 和 Mesa 库。公开树包含驱动、接口适配和本地生成色调映射程序的工具。
+- **Plex** 可以在转码进程内加载与 Chromium、FFmpeg 相同的 Mesa 文件。转码进程仍使用与其 libc 匹配的 VA、DRM 等依赖。公开树包含驱动、接口适配和本地生成色调映射程序的工具。
 
 ## 驱动由哪些部分组成
 
@@ -31,10 +31,9 @@ flowchart LR
 | `dxgkrnl.ko` | 提供 `/dev/dxg` 和 Hyper-V 通道。本仓库提供微软上游源码的补丁及 Debian 6.12 构建步骤 |
 | `dxgdrm.ko` | 提供 DRM 渲染节点和 PRIME 缓冲区 |
 | `libgallium-*.so` | 同时提供 Vulkan ICD、OpenGL DRI 和 VA-API。ICD 清单及 VA 驱动链接指向同一文件 |
-| `libgallium_drv_video.so` | 从同一源码树生成的无窗口视频库，适用于无法加载系统图形库的媒体运行环境 |
 | Wayland 和 DXCore 辅助库 | 管理进程内的共享纹理、同步和提交时的映射生命周期 |
 
-`unified` 是普通 Linux 应用使用的构建目标。使用独立 libc 的应用可能需要 `video` 目标。两者使用同一份编解码、缩放、字幕及同步代码。应用自己的运行库、进程内的上下文以及不同设备间的同步仍需分别处理。
+默认构建 `unified` 即可。在验证过的 glibc 和 Plex 的 musl 环境中，VA 驱动链接可以指向同一份 `libgallium`。驱动支持运行时分配线程局部存储，按需加载 X11 符号。各进程仍有各自的设备、队列和同步状态。仅需无窗口视频功能时，可选 `video` 裁剪构建。
 
 详见 [DXG 查询修复与内核模块构建](docs/DXG.zh-CN.md)。全局功能查询通过全局通道发送，特定可选探测的预期失败保留返回码并改用调试日志。
 

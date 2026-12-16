@@ -53,6 +53,13 @@ static struct gbm_bo *wrap(struct gbm_device *g,unsigned w,unsigned h,unsigned p
 static int supported(struct gbm_device *g,uint32_t fmt,uint32_t usage){
    if(getenv("GBM_AUDIT"))fprintf(stderr,"GBM supp %08x use=%x\n",fmt,usage);
    if(fmt==GBM_FORMAT_ABGR8888 && dxg_window())return !(usage&(GBM_BO_USE_CURSOR|GBM_BO_USE_PROTECTED|GBM_BO_USE_WRITE|GBM_BO_USE_LINEAR));
+   /* Linear NV12 is CPU staging only. Skia cannot render into its planes
+    * through EGL. Reject linear scanout at allocation time so clients can
+    * choose a mappable upload before they submit an empty frame. Keep
+    * private-modifier decode imports and ordinary linear uploads working. */
+   if (fmt == GBM_FORMAT_NV12 && (usage & GBM_BO_USE_LINEAR) &&
+       (usage & GBM_BO_USE_SCANOUT))
+      return 0;
    return (fmt==GBM_FORMAT_NV12||fmt==DRM_FORMAT_P010)&&!(usage&(GBM_BO_USE_CURSOR|GBM_BO_USE_RENDERING|GBM_BO_USE_PROTECTED));
 }
 static int planes(struct gbm_device *g,uint32_t fmt,uint64_t m){if(fmt==GBM_FORMAT_ABGR8888&&dxg_window()&&m==DXG_RGBA_MOD)return 1;if(fmt==DRM_FORMAT_P010)return m==LOCAL_DXG_P010_MOD?2:0;return fmt==GBM_FORMAT_NV12&&(m==0||m==LOCAL_DXG_NV12_MOD)?2:0;}
