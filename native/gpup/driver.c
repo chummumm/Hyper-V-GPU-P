@@ -36,6 +36,7 @@ struct hevc_request {
    unsigned prefix_len, slice_bits;
    uint8_t prefix[4096], header[512];
 };
+#include "avc_rate.h"
 struct session {
    struct gpu gpu;
    struct gpup_frame frames[VA_SLOTS + 1];
@@ -69,6 +70,7 @@ struct session {
       unsigned width, height, count, keys, crop_right;
       bool active, have_picture, have_slice, hevc, tenbit;
       struct hevc_request req;
+      struct avc_rate rate;
       VAEncPictureParameterBufferH264 picture;
       VAEncSliceParameterBufferH264 slice;
    } enc;
@@ -93,7 +95,7 @@ static const VAImageFormat bgra = {
 };
 static VAImageFormat nv = {.fourcc = VA_FOURCC_NV12, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 12};
 static VAImageFormat ten = {.fourcc = VA_FOURCC_P010, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 24};
-enum { AVC_CONFIG = 1, HEVC8_CONFIG, HEVC_CONFIG, VP9_CONFIG, VP9_10_CONFIG, AV1_CONFIG, ENCODE_CONFIG, HEVC_ENC_CONFIG, HEVC10_ENC_CONFIG, SCALE_CONFIG, PROFILES = sizeof supported / sizeof supported[0] };
+enum { AVC_CONFIG = 1, HEVC8_CONFIG, HEVC_CONFIG, VP9_CONFIG, VP9_10_CONFIG, AV1_CONFIG, ENCODE_CONFIG, HEVC_ENC_CONFIG, HEVC10_ENC_CONFIG, SCALE_CONFIG, AVC_AVBR_CONFIG, PROFILES = sizeof supported / sizeof supported[0] };
 static unsigned config_id(VAProfile p) {
    switch (p) {
    case VAProfileAV1Profile0: return AV1_CONFIG;
@@ -160,7 +162,7 @@ static Status attrs(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n) 
       for (int i = 0; i < n; i++) {
          switch (a[i].type) {
          case VAConfigAttribRTFormat: a[i].value = VA_RT_FORMAT_YUV420; break;
-         case VAConfigAttribRateControl: a[i].value = VA_RC_CQP; break;
+         case VAConfigAttribRateControl: a[i].value = VA_RC_CQP | VA_RC_AVBR; break;
          case VAConfigAttribEncMaxRefFrames:
          case VAConfigAttribEncMaxSlices: a[i].value = 1; break;
          case VAConfigAttribEncPackedHeaders:
@@ -191,13 +193,21 @@ static Status config(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n,
    int count;
    REQ(!entry(c, p, expect, &count));
    if (e == VAEntrypointEncSliceLP && count == 2) {
+      unsigned mode = 0;
       for (int i = 0; i < n; i++) {
+         if (a[i].type == VAConfigAttribRateControl) {
+            REQ(!mode && (a[i].value == VA_RC_CQP ||
+                          (a[i].value == VA_RC_AVBR && p == VAProfileH264High)));
+            mode = a[i].value;
+            continue;
+         }
          VAConfigAttrib cap = {.type = a[i].type};
          REQ(!attrs(c, p, e, &cap, 1) && cap.value != VA_ATTRIB_NOT_SUPPORTED && (a[i].type == VAConfigAttribEncPackedHeaders ?
              (a[i].value & ~cap.value) == 0 : a[i].value == cap.value));
       }
       *id = p == VAProfileHEVCMain10 ? HEVC10_ENC_CONFIG :
-            p == VAProfileHEVCMain ? HEVC_ENC_CONFIG : ENCODE_CONFIG;
+            p == VAProfileHEVCMain ? HEVC_ENC_CONFIG :
+            mode == VA_RC_AVBR ? AVC_AVBR_CONFIG : ENCODE_CONFIG;
       return 0;
    }
    REQ(e == expect[0]);
@@ -353,7 +363,7 @@ static Status create(V c, VAConfigID id, int w, int h, int flags, VASurfaceID *t
       }
       return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
    }
-   if (id == ENCODE_CONFIG || hevc_encoder(id)) {
+   if (id == ENCODE_CONFIG || id == AVC_AVBR_CONFIG || hevc_encoder(id)) {
       if (hevc_encoder(id) && (w < HEVC_MIN_W || h < HEVC_MIN_H))
          return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
       REQ(!s->enc.active && w >= 128 && w <= 3840 && !(w % 2) &&
@@ -361,6 +371,7 @@ static Status create(V c, VAConfigID id, int w, int h, int flags, VASurfaceID *t
       s->enc.hevc = hevc_encoder(id);
       s->enc.tenbit = ten_bit_config(id);
       s->enc.active = true;
+      s->enc.rate.active = id == AVC_AVBR_CONFIG;
       s->enc.width = align_to(w, 16);
       s->enc.crop_right = (s->enc.width - w) / 2;
       s->enc.height = h;
@@ -424,6 +435,10 @@ static Status destroy_locked(V c, VAContextID id) {
       fprintf(stderr, "native-VA %s encoded=%u IDR=%u %s=%u\n",
               s->enc.hevc ? "HEVC" : "AVC", s->enc.count, s->enc.keys, s->enc.hevc ? "GPB" : "P",
               s->enc.count - s->enc.keys);
+      const struct avc_rate *r = &s->enc.rate;
+      if (r->active)
+         fprintf(stderr, "native-VA AVBR target=%u fps=%u/%u window=%u qp=%u..%u\n",
+                 r->bps, r->num, r->den, r->window, r->lowest, r->highest);
       memset(&s->enc, 0, sizeof s->enc);
       REQ(!rc);
       return 0;

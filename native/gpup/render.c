@@ -435,4 +435,3 @@ int gpup_draw_rect(struct gpu *g, const struct gpup_rect *r) {
                    NULL, NULL, gen12p71_render_copy, sizeof(gen12p71_render_copy));
    return run_hw(g, b.pos / 4);
 }
-#include "compute.h"

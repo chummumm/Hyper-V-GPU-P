@@ -8,6 +8,7 @@ mkdir -p "$1" && cd "$1"
 : "${MESA:?Mesa source}" "${DXG:?D3DKMT include directory}"
 : "${IGT:?IGT GPU Tools 2.0 source}"
 python3 -B "$src/prepare-igt.py" "$IGT"
+python3 -B "$src/prepare-compute.py"
 python3 -B "$src/prepare-pq.py" "$IGT"
 python3 -B "$src/prepare-hevc.py" "$MESA"
 VA=${VA:-/usr/include}
@@ -25,7 +26,9 @@ build va.o: cc $src/driver.c
 build gfx.o: cc $src/render.c
   extra = -Wno-unused-variable -Wno-unused-but-set-variable
 build vk_probe.o: cc $src/vk_probe.c
-build gpup.so: link va.o gfx.o vk_probe.o | $src/exports.map
+build cl.o: cc $src/opencl.c
+  extra = -Wno-unused-function
+build gpup.so: link va.o gfx.o vk_probe.o cl.o | $src/exports.map
 NINJA
 ninja -f build.ninja
 if [[ -e gpup_drv_video.so || -L gpup_drv_video.so ]]; then

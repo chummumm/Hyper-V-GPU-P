@@ -45,8 +45,7 @@ static Status encode_params(struct session *s, const VABufferID *ids, int n) {
          s->enc.have_slice = true;
          break;
       case VAEncMiscParameterBufferType: {
-         const VAEncMiscParameterBuffer *m = (void *)b->data;
-         REQ(b->bytes >= sizeof *m && m->type == VAEncMiscParameterTypeFrameRate);
+         REQ(avc_misc(&s->enc.rate, b));
          break;
       }
       default: return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
@@ -60,7 +59,9 @@ static Status encode_end(V c, struct session *s) {
    const VAEncPictureParameterBufferH264 *p = &s->enc.picture;
    const VAEncSliceParameterBufferH264 *sl = &s->enc.slice;
    bool key = p->pic_fields.bits.idr_pic_flag;
-   unsigned qp = (int)p->pic_init_qp + sl->slice_qp_delta;
+   unsigned qp = s->enc.rate.active ?
+      avc_target_qp(&s->enc.rate, s->enc.width, s->enc.height) :
+      (unsigned)((int)p->pic_init_qp + sl->slice_qp_delta);
    REQ(qp >= 10 && qp <= 51 && !sl->macroblock_address &&
        sl->num_macroblocks == s->enc.width / 16 * (align_to(s->enc.height, 16) / 16) && sl->slice_type == (key ? 2 : 0));
    REQ(p->pic_fields.bits.entropy_coding_mode_flag && !p->pic_fields.bits.weighted_pred_flag &&
@@ -81,11 +82,14 @@ static Status encode_end(V c, struct session *s) {
    REQ(e->h == s->enc.height && e->w == s->enc.width);
    if (key) {
       e->frame = 0;
+      if (s->enc.rate.num)
+         REQ(!gpup_encode_framerate(e, s->enc.rate.num, s->enc.rate.den));
       // The driver writes the headers. Alternate even for a run of IDR frames.
       e->idr = s->enc.keys & 1;
    }
    REQ(s->enc.width - 2*s->enc.crop_right >= 128 && s->enc.height >= 64);
    REQ(key || (e->bt709 == s->sdr[s->enc.input] && e->crop_right == s->enc.crop_right));
+   REQ(e->fps_num == s->enc.rate.num && e->fps_den == s->enc.rate.den);
    e->crop_right = s->enc.crop_right;
    e->bt709 = s->sdr[s->enc.input];
    e->qp = qp;
@@ -102,6 +106,7 @@ static Status encode_end(V c, struct session *s) {
    }
    *segment = (VACodedBufferSegment){.size = length, .buf = segment + 1, .status = qp};
    memcpy(segment->buf, bytes, length);
+   if (s->enc.rate.active) avc_feedback(&s->enc.rate, qp, length, key);
    s->enc.previous = p->CurrPic.picture_id;
    s->enc.count++;
    s->enc.keys += key;

@@ -13,6 +13,7 @@ struct gpup_encoder {
    unsigned ds8_pitch, ds8_size;
    unsigned qp, gop, frame, idr, crop_right;
    bool bt709;
+   unsigned fps_num, fps_den;
    struct import_cache cache;
    struct gpu *pad_hw;
    struct gpup_frame padded;
@@ -57,13 +58,26 @@ static unsigned headers(const struct gpup_encoder *e, uint8_t *out) {
    if (e->crop_right || crop_bottom) {
       ue(&s,0); ue(&s,e->crop_right); ue(&s,0); ue(&s,crop_bottom);
    }
-   bits(&s,1,e->bt709);  // vui_parameters_present_flag
-   if (e->bt709) {
-      bits(&s,2,0);                 // no aspect ratio or overscan
-      bits(&s,1,1); bits(&s,3,5);  // video signal type, unspecified format
-      bits(&s,1,0); bits(&s,1,1);  // limited range, colour description
-      bits(&s,8,1); bits(&s,8,1); bits(&s,8,1);  // BT.709
-      bits(&s,6,0);                 // no further optional fields
+   // A raw AVC stream has no container time base. Preserve fractional
+   // frame rates too. For progressive pictures a frame spans two ticks.
+   bool timing = e->fps_num && e->fps_den;
+   bits(&s,1,e->bt709 || timing);
+   if (e->bt709 || timing) {
+      bits(&s,2,0); // no aspect ratio or overscan
+      bits(&s,1,e->bt709);
+      if (e->bt709) {
+         bits(&s,3,5); // unspecified format
+         bits(&s,1,0); bits(&s,1,1); // limited range, colour description
+         bits(&s,8,1); bits(&s,8,1); bits(&s,8,1);
+      }
+      bits(&s,1,0); // chroma_loc_info_present_flag
+      bits(&s,1,timing);
+      if (timing) {
+         bits(&s,32,e->fps_den);
+         bits(&s,32,2*e->fps_num);
+         bits(&s,1,1);
+      }
+      bits(&s,4,0); // no HRD, picture structure or bitstream restriction
    }
    unsigned n = nal(out,0x67,&s);
    ue(&p,0); ue(&p,0); bits(&p,2,2);
@@ -305,6 +319,13 @@ static struct gpup_encoder *open_encoder(int fd, unsigned w, unsigned h, unsigne
 
 struct gpup_encoder *gpup_encode_open(int fd, unsigned w, unsigned h, unsigned qp, unsigned gop) {
    return open_encoder(fd,w,h,qp,gop,false,false);
+}
+
+int gpup_encode_framerate(struct gpup_encoder *e, unsigned num, unsigned den) {
+   if (!e || e->frame || !num || !den || num > 65535 || den > 65535) return -1;
+   e->fps_num = num;
+   e->fps_den = den;
+   return 0;
 }
 
 static int encode_picture(struct gpup_encoder *e, uintptr_t src, const uint8_t **out) {

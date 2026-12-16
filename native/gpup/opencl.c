@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: MIT
+// Experimental ICD subset for an isolated DMA-BUF interoperability test.
+// One built-in kernel. In-order, blocking completion, no events, no JIT.
+#define CL_TARGET_OPENCL_VERSION 300
+#include <CL/cl_icd.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <limits.h>
+#include "device.h"
+#include "shared.h"
+#include "compute.h"
+
+#define BUILTIN "gpup_plane_xor"
+#define EXTERNAL "cl_khr_external_memory cl_khr_external_memory_dma_buf"
+static const cl_icd_dispatch dispatch;
+struct _cl_platform_id { const cl_icd_dispatch *table; };
+struct _cl_device_id { const cl_icd_dispatch *table; };
+static struct _cl_platform_id platform = {&dispatch};
+static struct _cl_device_id device = {&dispatch};
+
+#define OBJECT const cl_icd_dispatch *table; atomic_uint refs
+struct _cl_context {
+   OBJECT;
+   pthread_mutex_t lock;
+   struct gpu gpu;
+   cl_mem buffers;
+};
+struct _cl_command_queue { OBJECT; cl_context ctx; };
+struct _cl_mem {
+   OBJECT;
+   cl_context ctx;
+   cl_mem next;
+   struct gpup_frame frame;
+   dev_t dev;
+   ino_t ino;
+   cl_mem_flags flags;
+   bool acquired;
+};
+struct _cl_program { OBJECT; cl_context ctx; };
+struct _cl_kernel {
+   OBJECT;
+   cl_program program;
+   cl_mem buffers[2];
+   uint32_t args[4];
+   unsigned set;
+};
+#undef OBJECT
+
+static cl_int info(size_t cap, void *out, size_t *len, const void *value, size_t n) {
+   if (out && cap < n) return CL_INVALID_VALUE;
+   if (out) memcpy(out, value, n);
+   if (len) *len = n;
+   return CL_SUCCESS;
+}
+#define STRING(s) return info(cap, out, len, s, sizeof(s))
+#define VALUE(t,x) return info(cap, out, len, &(t){x}, sizeof(t))
+
+static cl_int platforms(cl_uint n, cl_platform_id *p, cl_uint *count) {
+   if ((!p && !count) || (p && !n)) return CL_INVALID_VALUE;
+   if (p) *p = &platform;
+   if (count) *count = 1;
+   return CL_SUCCESS;
+}
+static cl_int platform_info(cl_platform_id p, cl_platform_info id, size_t cap, void *out, size_t *len) {
+   if (p != &platform) return CL_INVALID_PLATFORM;
+   switch (id) {
+   case CL_PLATFORM_NAME: STRING("GPU-P interop prototype");
+   case CL_PLATFORM_VENDOR: STRING("gpup");
+   case CL_PLATFORM_PROFILE: STRING("EMBEDDED_PROFILE");
+   case CL_PLATFORM_VERSION: STRING("OpenCL 3.0 experimental built-in subset");
+   case CL_PLATFORM_EXTENSIONS: STRING("cl_khr_icd " EXTERNAL);
+   case CL_PLATFORM_ICD_SUFFIX_KHR: STRING("GPUP");
+   case CL_PLATFORM_EXTERNAL_MEMORY_IMPORT_HANDLE_TYPES_KHR:
+      VALUE(cl_external_memory_handle_type_khr, CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR);
+   default: return CL_INVALID_VALUE;
+   }
+}
+static cl_int devices(cl_platform_id p, cl_device_type type, cl_uint n, cl_device_id *d,
+                      cl_uint *count) {
+   if (p != &platform) return CL_INVALID_PLATFORM;
+   if ((!d && !count) || (d && !n)) return CL_INVALID_VALUE;
+   if (count) *count = 0;
+   if (!(type & (CL_DEVICE_TYPE_GPU | CL_DEVICE_TYPE_DEFAULT))) return CL_DEVICE_NOT_FOUND;
+   int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+   struct gpu probe = {.fd = -1};
+   if (fd < 0) return CL_DEVICE_NOT_FOUND;
+   int rc = init_hw(&probe, fd, UNIT, 5);
+   close(fd);
+   if (rc || shutdown_hw(&probe)) return CL_DEVICE_NOT_FOUND;
+   if (d) *d = &device;
+   if (count) *count = 1;
+   return CL_SUCCESS;
+}
+static cl_int device_info(cl_device_id d, cl_device_info id, size_t cap, void *out, size_t *len) {
+   if (d != &device) return CL_INVALID_DEVICE;
+   switch (id) {
+   case CL_DEVICE_NAME: STRING("Intel 7D67 GPU-P Compute");
+   case CL_DEVICE_VENDOR: STRING("Intel");
+   case CL_DEVICE_VENDOR_ID: VALUE(cl_uint, 0x8086);
+   case CL_DEVICE_PLATFORM: VALUE(cl_platform_id, &platform);
+   case CL_DEVICE_TYPE: VALUE(cl_device_type, CL_DEVICE_TYPE_GPU);
+   case CL_DEVICE_VERSION: STRING("OpenCL 3.0 experimental built-in subset");
+   case CL_DRIVER_VERSION: STRING("gpup prototype");
+   case CL_DEVICE_BUILT_IN_KERNELS: STRING(BUILTIN);
+   case CL_DEVICE_EXTENSIONS: STRING(EXTERNAL);
+   case CL_DEVICE_MAX_WORK_GROUP_SIZE: VALUE(size_t, 1024);
+   case CL_DEVICE_MAX_MEM_ALLOC_SIZE: VALUE(cl_ulong, DXGDRM_MAX_SIZE);
+   case CL_DEVICE_ADDRESS_BITS: VALUE(cl_uint, 64);
+   case CL_DEVICE_AVAILABLE: VALUE(cl_bool, CL_TRUE);
+   case CL_DEVICE_IMAGE_SUPPORT:
+   case CL_DEVICE_LINKER_AVAILABLE:
+   case CL_DEVICE_COMPILER_AVAILABLE: VALUE(cl_bool, CL_FALSE);
+   case CL_DEVICE_EXTERNAL_MEMORY_IMPORT_HANDLE_TYPES_KHR:
+      VALUE(cl_external_memory_handle_type_khr, CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR);
+   default: return CL_INVALID_VALUE;
+   }
+}
+
+static void *result(void *obj, cl_int *err, cl_int code) {
+   if (err) *err = code;
+   return obj;
+}
+#define RETAIN(type, name, error) \
+   static cl_int retain_##name(type obj) { \
+      if (!obj) return error; \
+      atomic_fetch_add(&obj->refs, 1); \
+      return CL_SUCCESS; \
+   }
+RETAIN(cl_context, context, CL_INVALID_CONTEXT)
+RETAIN(cl_command_queue, queue, CL_INVALID_COMMAND_QUEUE)
+RETAIN(cl_mem, memory, CL_INVALID_MEM_OBJECT)
+RETAIN(cl_program, program, CL_INVALID_PROGRAM)
+RETAIN(cl_kernel, kernel, CL_INVALID_KERNEL)
+
+static cl_context new_context(const cl_context_properties *props, cl_uint n, const cl_device_id *d,
+                              void (*notify)(const char *, const void *, size_t, void *),
+                              void *data, cl_int *err) {
+   if (props && *props && (*props != CL_CONTEXT_PLATFORM ||
+                           props[1] != (intptr_t)&platform || props[2]))
+      return result(NULL, err, CL_INVALID_PROPERTY);
+   if (n != 1 || !d || *d != &device) return result(NULL, err, CL_INVALID_DEVICE);
+   if (!notify && data) return result(NULL, err, CL_INVALID_VALUE);
+   cl_context ctx = calloc(1, sizeof *ctx);
+   if (!ctx) return result(NULL, err, CL_OUT_OF_HOST_MEMORY);
+   ctx->table = &dispatch;
+   atomic_init(&ctx->refs, 1);
+   int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+   if (fd < 0 || init_hw(&ctx->gpu, fd, 9*UNIT, 5)) {
+      if (fd >= 0) close(fd);
+      free(ctx);
+      return result(NULL, err, CL_DEVICE_NOT_AVAILABLE);
+   }
+   close(fd);
+   if (pthread_mutex_init(&ctx->lock, NULL)) {
+      shutdown_hw(&ctx->gpu);
+      free(ctx);
+      return result(NULL, err, CL_OUT_OF_RESOURCES);
+   }
+   return result(ctx, err, CL_SUCCESS);
+}
+static cl_int release_context(cl_context ctx) {
+   if (!ctx) return CL_INVALID_CONTEXT;
+   if (atomic_fetch_sub(&ctx->refs, 1) != 1) return CL_SUCCESS;
+   int rc = shutdown_hw(&ctx->gpu);
+   pthread_mutex_destroy(&ctx->lock);
+   free(ctx);
+   return rc ? CL_OUT_OF_RESOURCES : CL_SUCCESS;
+}
+static cl_command_queue new_queue(cl_context ctx, cl_device_id d, cl_command_queue_properties flags,
+                                  cl_int *err) {
+   if (!ctx) return result(NULL, err, CL_INVALID_CONTEXT);
+   if (d != &device) return result(NULL, err, CL_INVALID_DEVICE);
+   if (flags) return result(NULL, err, CL_INVALID_QUEUE_PROPERTIES);
+   cl_command_queue q = calloc(1, sizeof *q);
+   if (!q) return result(NULL, err, CL_OUT_OF_HOST_MEMORY);
+   q->table = &dispatch;
+   atomic_init(&q->refs, 1);
+   retain_context(ctx);
+   q->ctx = ctx;
+   return result(q, err, CL_SUCCESS);
+}
+static cl_command_queue queue_props(cl_context ctx, cl_device_id d,
+                                    const cl_queue_properties *props, cl_int *err) {
+   if (props && *props && (*props != CL_QUEUE_PROPERTIES || props[1] || props[2]))
+      return result(NULL, err, CL_INVALID_QUEUE_PROPERTIES);
+   return new_queue(ctx, d, 0, err);
+}
+static cl_int release_queue(cl_command_queue q) {
+   if (!q) return CL_INVALID_COMMAND_QUEUE;
+   if (atomic_fetch_sub(&q->refs, 1) != 1) return CL_SUCCESS;
+   cl_context ctx = q->ctx;
+   free(q);
+   return release_context(ctx);
+}
+static cl_int finish(cl_command_queue q) {
+   if (!q) return CL_INVALID_COMMAND_QUEUE;
+   pthread_mutex_lock(&q->ctx->lock);
+   bool failed = q->ctx->gpu.failed;
+   pthread_mutex_unlock(&q->ctx->lock);
+   return failed ? CL_OUT_OF_RESOURCES : CL_SUCCESS;
+}
+
+// One binding per live DMA-BUF. Refuse aliases so a second import cannot
+// modify a decoder-owned reference or bypass external ownership tracking.
+static cl_mem import_buffer(cl_context ctx, const cl_mem_properties *props, cl_mem_flags flags,
+                            size_t bytes, void *host, cl_int *err) {
+   if (!ctx) return result(NULL, err, CL_INVALID_CONTEXT);
+   if (!props || *props != CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR ||
+       props[1] > INT_MAX || props[2]) return result(NULL, err, CL_INVALID_PROPERTY);
+   if (!bytes || bytes > DXGDRM_MAX_SIZE || bytes % UNIT)
+      return result(NULL, err, CL_INVALID_BUFFER_SIZE);
+   if (host) return result(NULL, err, CL_INVALID_HOST_PTR);
+   if (!flags) flags = CL_MEM_READ_WRITE;
+   if (flags != CL_MEM_READ_ONLY && flags != CL_MEM_WRITE_ONLY && flags != CL_MEM_READ_WRITE)
+      return result(NULL, err, CL_INVALID_VALUE);
+   int fd = (int)props[1];
+   struct stat st;
+   if (fstat(fd, &st) || (uint64_t)st.st_size != bytes ||
+       (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDWR)
+      return result(NULL, err, CL_INVALID_VALUE);
+   cl_mem m = calloc(1, sizeof *m);
+   if (!m) return result(NULL, err, CL_OUT_OF_HOST_MEMORY);
+   pthread_mutex_lock(&ctx->lock);
+   for (cl_mem it = ctx->buffers; it; it = it->next) {
+      if (st.st_ino == it->ino && st.st_dev == it->dev) {
+         pthread_mutex_unlock(&ctx->lock);
+         free(m);
+         return result(NULL, err, CL_INVALID_OPERATION);
+      }
+   }
+   if (acquire_frame(&ctx->gpu, &m->frame, bytes, fd)) {
+      pthread_mutex_unlock(&ctx->lock);
+      free(m);
+      return result(NULL, err, CL_MEM_OBJECT_ALLOCATION_FAILURE);
+   }
+   close(fd); // Successful import consumes the supplied fd. frame owns a dup.
+   m->table = &dispatch;
+   atomic_init(&m->refs, 1);
+   retain_context(ctx);
+   m->ctx = ctx;
+   m->flags = flags;
+   m->dev = st.st_dev;
+   m->ino = st.st_ino;
+   m->next = ctx->buffers;
+   ctx->buffers = m;
+   pthread_mutex_unlock(&ctx->lock);
+   return result(m, err, CL_SUCCESS);
+}
+static cl_int release_memory(cl_mem m) {
+   if (!m) return CL_INVALID_MEM_OBJECT;
+   if (atomic_fetch_sub(&m->refs, 1) != 1) return CL_SUCCESS;
+   cl_context ctx = m->ctx;
+   pthread_mutex_lock(&ctx->lock);
+   cl_mem *link = &ctx->buffers;
+   while (*link != m) link = &(*link)->next;
+   *link = m->next;
+   int rc = release_frame(&ctx->gpu, &m->frame);
+   pthread_mutex_unlock(&ctx->lock);
+   free(m);
+   return (release_context(ctx) || rc) ? CL_OUT_OF_RESOURCES : CL_SUCCESS;
+}
+static bool member(cl_context ctx, cl_mem m) {
+   for (cl_mem it = ctx->buffers; it; it = it->next)
+      if (it == m) return true;
+   return false;
+}
+static cl_int ownership(cl_command_queue q, cl_uint n, const cl_mem *objects, bool acquire) {
+   if (!q) return CL_INVALID_COMMAND_QUEUE;
+   if (!n || !objects) return CL_INVALID_VALUE;
+   cl_context ctx = q->ctx;
+   cl_int rc = CL_SUCCESS;
+   pthread_mutex_lock(&ctx->lock);
+   for (cl_uint i = 0; i < n && !rc; i++) {
+      if (!member(ctx, objects[i])) rc = CL_INVALID_MEM_OBJECT;
+      else if (objects[i]->acquired == acquire) rc = CL_INVALID_OPERATION;
+      for (cl_uint j = 0; j < i; j++)
+         if (objects[i] == objects[j]) rc = CL_INVALID_VALUE;
+   }
+   if (!rc)
+      for (cl_uint i = 0; i < n; i++) objects[i]->acquired = acquire;
+   pthread_mutex_unlock(&ctx->lock);
+   return rc;
+}
+static cl_int acquire_external(cl_command_queue q, cl_uint n, const cl_mem *m, cl_uint nw,
+                               const cl_event *wait, cl_event *event) {
+   if (nw || wait || event) return CL_INVALID_OPERATION;
+   return ownership(q, n, m, true);
+}
+static cl_int release_external(cl_command_queue q, cl_uint n, const cl_mem *m, cl_uint nw,
+                               const cl_event *wait, cl_event *event) {
+   if (nw || wait || event) return CL_INVALID_OPERATION;
+   return ownership(q, n, m, false);
+}
+
+static cl_program builtin(cl_context ctx, cl_uint n, const cl_device_id *d, const char *names,
+                          cl_int *err) {
+   if (!ctx) return result(NULL, err, CL_INVALID_CONTEXT);
+   if (n != 1 || !d || *d != &device) return result(NULL, err, CL_INVALID_DEVICE);
+   if (!names || strcmp(names, BUILTIN)) return result(NULL, err, CL_INVALID_VALUE);
+   cl_program p = calloc(1, sizeof *p);
+   if (!p) return result(NULL, err, CL_OUT_OF_HOST_MEMORY);
+   p->table = &dispatch;
+   atomic_init(&p->refs, 1);
+   retain_context(ctx);
+   p->ctx = ctx;
+   return result(p, err, CL_SUCCESS);
+}
+static cl_int release_program(cl_program p) {
+   if (!p) return CL_INVALID_PROGRAM;
+   if (atomic_fetch_sub(&p->refs, 1) != 1) return CL_SUCCESS;
+   cl_context ctx = p->ctx;
+   free(p);
+   return release_context(ctx);
+}
+static cl_kernel new_kernel(cl_program p, const char *name, cl_int *err) {
+   if (!p) return result(NULL, err, CL_INVALID_PROGRAM);
+   if (!name || strcmp(name, BUILTIN)) return result(NULL, err, CL_INVALID_KERNEL_NAME);
+   cl_kernel k = calloc(1, sizeof *k);
+   if (!k) return result(NULL, err, CL_OUT_OF_HOST_MEMORY);
+   k->table = &dispatch;
+   atomic_init(&k->refs, 1);
+   retain_program(p);
+   k->program = p;
+   return result(k, err, CL_SUCCESS);
+}
+static cl_int release_kernel(cl_kernel k) {
+   if (!k) return CL_INVALID_KERNEL;
+   if (atomic_fetch_sub(&k->refs, 1) != 1) return CL_SUCCESS;
+   cl_program p = k->program;
+   free(k);
+   return release_program(p);
+}
+static cl_int set_arg(cl_kernel k, cl_uint i, size_t bytes, const void *arg) {
+   if (!k) return CL_INVALID_KERNEL;
+   if (i >= 6) return CL_INVALID_ARG_INDEX;
+   if (!arg) return CL_INVALID_ARG_VALUE;
+   if (bytes != (i < 2 ? sizeof(cl_mem) : sizeof(uint32_t))) return CL_INVALID_ARG_SIZE;
+   if (i < 2) memcpy(&k->buffers[i], arg, bytes);
+   else memcpy(&k->args[i-2], arg, bytes);
+   k->set |= 1u << i;
+   return CL_SUCCESS;
+}
+static cl_int enqueue(cl_command_queue q, cl_kernel k, cl_uint dims, const size_t *offset,
+                      const size_t *global, const size_t *local, cl_uint nw,
+                      const cl_event *wait, cl_event *event) {
+   if (!q) return CL_INVALID_COMMAND_QUEUE;
+   if (!k) return CL_INVALID_KERNEL;
+   if (nw || wait || event) return CL_INVALID_OPERATION;
+   if (dims != 1) return CL_INVALID_WORK_DIMENSION;
+   if (offset && *offset) return CL_INVALID_GLOBAL_OFFSET;
+   if (!global || !*global || *global > DXGDRM_MAX_SIZE / 4) return CL_INVALID_GLOBAL_WORK_SIZE;
+   if (*global % 1024 || (local && *local != 1024)) return CL_INVALID_WORK_GROUP_SIZE;
+   if (q->ctx != k->program->ctx) return CL_INVALID_CONTEXT;
+   if (k->set != 63) return CL_INVALID_KERNEL_ARGS;
+   cl_mem src = k->buffers[0], dst = k->buffers[1];
+   cl_context ctx = q->ctx;
+   pthread_mutex_lock(&ctx->lock);
+   cl_int rc = CL_SUCCESS;
+   if (!member(ctx, src) || !member(ctx, dst)) rc = CL_INVALID_MEM_OBJECT;
+   else if (src == dst || !src->acquired || !dst->acquired ||
+            src->flags == CL_MEM_WRITE_ONLY || dst->flags == CL_MEM_READ_ONLY)
+      rc = CL_INVALID_OPERATION;
+   else if (!k->args[0] || k->args[0] > src->frame.size/4 ||
+            k->args[0] > dst->frame.size/4 || k->args[1] > k->args[0])
+      rc = CL_INVALID_ARG_VALUE;
+   else if (compute_plane(&ctx->gpu, src->frame.addr, dst->frame.addr, k->args, *global/1024))
+      rc = CL_OUT_OF_RESOURCES;
+   pthread_mutex_unlock(&ctx->lock);
+   return rc;
+}
+
+static void *lookup(const char *name) {
+   if (!name) return NULL;
+   if (!strcmp(name, "clIcdGetPlatformIDsKHR")) return platforms;
+   if (!strcmp(name, "clEnqueueAcquireExternalMemObjectsKHR")) return acquire_external;
+   if (!strcmp(name, "clEnqueueReleaseExternalMemObjectsKHR")) return release_external;
+   return NULL;
+}
+static void *lookup_platform(cl_platform_id p, const char *name) {
+   return p == &platform ? lookup(name) : NULL;
+}
+// Keep the dispatch table local to avoid interposition by libOpenCL.
+void *clGetExtensionFunctionAddress(const char *name) { return lookup(name); }
+cl_int clGetPlatformInfo(cl_platform_id p, cl_platform_info id, size_t cap, void *out, size_t *len) {
+   return platform_info(p, id, cap, out, len);
+}
+cl_int clIcdGetPlatformIDsKHR(cl_uint n, cl_platform_id *p, cl_uint *count) {
+   return platforms(n, p, count);
+}
+static const cl_icd_dispatch dispatch = {
+   .clGetPlatformIDs = platforms, .clGetPlatformInfo = platform_info,
+   .clGetDeviceIDs = devices, .clGetDeviceInfo = device_info,
+   .clGetExtensionFunctionAddress = lookup, .clGetExtensionFunctionAddressForPlatform = lookup_platform,
+   .clCreateContext = new_context, .clRetainContext = retain_context, .clReleaseContext = release_context,
+   .clCreateCommandQueue = new_queue, .clCreateCommandQueueWithProperties = queue_props,
+   .clRetainCommandQueue = retain_queue, .clReleaseCommandQueue = release_queue,
+   .clCreateBufferWithProperties = import_buffer, .clRetainMemObject = retain_memory,
+   .clReleaseMemObject = release_memory, .clCreateProgramWithBuiltInKernels = builtin,
+   .clRetainProgram = retain_program, .clReleaseProgram = release_program,
+   .clCreateKernel = new_kernel, .clRetainKernel = retain_kernel, .clReleaseKernel = release_kernel,
+   .clSetKernelArg = set_arg, .clEnqueueNDRangeKernel = enqueue, .clFlush = finish, .clFinish = finish,
+};

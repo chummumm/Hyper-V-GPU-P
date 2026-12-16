@@ -53,6 +53,7 @@ def encode(width, height, qp, gop, count, video=None):
     output = c.POINTER(c.c_void_p)
     lib.gpup_encode_open.argtypes = [c.c_int, U, U, U, U]
     lib.gpup_encode_open.restype = c.c_void_p
+    lib.gpup_encode_framerate.argtypes = [c.c_void_p, U, U]
     lib.gpup_encode_nv12.argtypes = [c.c_void_p, c.c_char_p, U, output]
     lib.gpup_encode_prime.argtypes = [c.c_void_p, c.c_int, U, U, U, output]
     lib.gpup_encode_close.argtypes = [c.c_void_p]
@@ -63,6 +64,8 @@ def encode(width, height, qp, gop, count, video=None):
         os.close(device)
     check(encoder, 'open')
     try:
+        # samples.sh and verify-encode.sh use 24 progressive pictures/s.
+        check(lib.gpup_encode_framerate(encoder, 24, 1) == 0, 'frame rate')
         with source(video) as src:
             for i in range(count):
                 address = c.c_void_p()
