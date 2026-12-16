@@ -1,0 +1,36 @@
+--- a/va/va.c
++++ b/va/va.c
+@@ -378,7 +378,10 @@
+     char *saveptr;
+     char *driver_dir;
+ 
+-    if (geteuid() == getuid())
++    const int builtin = !strcmp(driver_name, "dxgdrm");
++    if (builtin)
++        search_path = "builtin";
++    else if (geteuid() == getuid())
+         /* don't allow setuid apps to use LIBVA_DRIVERS_PATH */
+         search_path = secure_getenv("LIBVA_DRIVERS_PATH");
+     if (!search_path)
+@@ -393,7 +396,8 @@
+     driver_dir = strtok_r(search_path, ENV_VAR_SEPARATOR, &saveptr);
+     while (driver_dir) {
+         void *handle = NULL;
+-        char *driver_path = va_getDriverPath(driver_dir, driver_name);
++        char *driver_path = builtin ? strdup("dxgdrm_drv_video.so")
++                                    : va_getDriverPath(driver_dir, driver_name);
+         if (!driver_path) {
+             va_errorMessage(dpy, "%s L%d Out of memory\n",
+                             __FUNCTION__, __LINE__);
+@@ -688,7 +692,10 @@
+     ctx = CTX(dpy);
+     driver_name_env = secure_getenv("LIBVA_DRIVER_NAME");
+ 
+-    if ((ctx->override_driver_name) || (driver_name_env && (geteuid() == getuid()))) {
++    /* The physical ID alone can't select a driver for GPU-PV. Honor an
++     * unambiguous dxgdrm kernel driver's name ahead of hardware-only guesses. */
++    const int dxg = num_drivers == 1 && drivers[0] && !strcmp(drivers[0], "dxgdrm");
++    if (!dxg && ((ctx->override_driver_name) || (driver_name_env && (geteuid() == getuid())))) {
+         const char *driver = ctx->override_driver_name ?
+                              ctx->override_driver_name : driver_name_env;
+ 

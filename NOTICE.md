@@ -1,0 +1,7 @@
+# Sources and licenses
+
+- Mesa is based on commit [4e4fed8f5c6c4a53d42da4b853a93539303258c4](https://gitlab.freedesktop.org/mesa/mesa/-/commit/4e4fed8f5c6c4a53d42da4b853a93539303258c4). The patch series preserves the copyright notices and SPDX identifiers carried by upstream files. See [Mesa's licensing notes](https://docs.mesa3d.org/license.html).
+- Original userspace code, shader sources and scripts are under the [MIT License](LICENSES/MIT.txt). The DXIL headers in the video patch correspond to the included HLSL. The optional ahead-of-time media program tool accepts user-supplied OpenCL sources. The originating program's license governs those sources and generated programs.
+- The `dxgdrm` kernel module is GPL-2.0-only. The userspace ABI header includes the Linux syscall exception. See [GPL version 2](LICENSES/GPL-2.0-only.txt) and the [Linux syscall note](LICENSES/Linux-syscall-note.txt).
+- The VA loader patch targets [libva 2.22.0](https://github.com/intel/libva/tree/2.22.0) under the applicable upstream file license. The DRM adapter identification example targets [libdrm 2.4.124](https://gitlab.freedesktop.org/mesa/drm/-/tags/libdrm-2.4.124).
+- The tested Microsoft guest kernel transport was based on [WSL2 Linux Kernel commit 3982a2100b5f763d875296f55a21df102a9c7dca](https://github.com/microsoft/WSL2-Linux-Kernel/commit/3982a2100b5f763d875296f55a21df102a9c7dca). DirectX-Headers is acquired separately through Mesa's pinned `v1.620.2` wrap or a compatible system package.

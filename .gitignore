@@ -1,0 +1,14 @@
+/build/
+/.build/
+/stage/
+/mesa-source/
+/tmp/
+*.ko
+*.mod
+*.o
+*.so
+*.so.*
+*.deb
+*.log
+media_programs_local.h
+__pycache__/

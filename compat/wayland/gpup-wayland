@@ -1,0 +1,67 @@
+#!/bin/bash
+# Private, on-demand GPU-P Wayland session for headless VMs.
+set -euo pipefail
+umask 077
+if [ "$#" = 0 ]; then echo "usage: gpup-wayland command [args...]" >&2; exit 2; fi
+if (( EUID == 0 )); then echo "Run gpup-wayland as an ordinary render-group user." >&2; exit 2; fi
+base=${GPUP_PREFIX:-/opt/mesa-gpup}
+test -r /dev/dxg && test -w /dev/dxg || { echo 'GPU-P device unavailable' >&2; exit 1; }
+command -v weston >/dev/null || { echo 'Weston is required' >&2; exit 1; }
+for g in /sys/class/drm/renderD*;do
+ if test -r "$g/device/vendor" && test "$(cat "$g/device/vendor")" = 0x1414 && test -w "/dev/dri/${g##*/}";then device=$g;break;fi
+done
+test -n "${device:-}" || { echo 'No usable GPU-P render device' >&2;exit 1; }
+# Chromium creates a further directory and a SingletonSocket below TMPDIR.
+# Keep space for that suffix in Linux's 108-byte sun_path. Count bytes,
+# including multibyte names, without changing the application's locale.
+make_session() {
+  local LC_ALL=C parent probe fs bits template="$2"
+  [[ "$1" == /* && ! -L "$1" ]] || return 1
+  parent=$(realpath -m -- "$1") || return 1
+  (( ${#parent} + 1 + ${#template} <= 56 )) || return 1
+  case "$parent" in /tmp|/tmp/*|/dev/shm|/dev/shm/*) return 1;; esac
+  probe=$parent
+  while [[ ! -e "$probe" ]]; do probe=$(dirname -- "$probe") || return 1; done
+  fs=$(findmnt -n -T "$probe" -o FSTYPE) || return 1
+  case "$fs" in ''|tmpfs|ramfs|devtmpfs|overlay) return 1;; esac
+  if [[ "$parent" == /var/tmp ]]; then
+    [[ $(stat -c '%u:%a' -- "$parent") == 0:1777 ]] || return 1
+  else
+    if [[ ! -d "$parent" ]]; then mkdir -p -m700 -- "$parent" || return 1; fi
+    [[ -O "$parent" && -w "$parent" && ! -L "$parent" ]] || return 1
+    bits=$(stat -c '%a' -- "$parent") || return 1
+    (( (8#$bits & 0022) == 0 )) || return 1
+  fi
+  mktemp -d -- "$parent/$template"
+}
+d=$(make_session "${XDG_CACHE_HOME:-$HOME/.cache}/gpup" session.XXXXXXXX ||
+    make_session "${TMPDIR:-}" g.XXXXXXXX ||
+    make_session "$HOME/.cache" g.XXXXXXXX ||
+    make_session /var/tmp gpup.XXXXXXXX) || {
+    echo 'No short private session directory available on disk.' >&2
+    exit 1
+}
+pid=
+cleanup(){
+ if test -n "$pid";then kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :;fi
+ rm -rf -- "$d"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+unset DISPLAY WAYLAND_DISPLAY
+export TMPDIR="$d" TMP="$d" TEMP="$d" XDG_RUNTIME_DIR="$d" XDG_SESSION_TYPE=wayland
+export GBM_BACKENDS_PATH="$base/browser" LIBVA_DRIVERS_PATH="$base/browser"
+export LD_LIBRARY_PATH="$base/browser:$base/experimental:$base/lib:$base/video/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LOCAL_DXG_NV12=1 GALLIUM_DRIVER=d3d12
+LOCAL_DXG_WINDOW=r weston --backend=headless-backend.so --renderer=gl --idle-time=0 --no-config --shell=kiosk-shell.so --width=1440 --height=900 --socket=gpup-wl > "$d/compositor.log" 2>&1 &
+pid=$!
+for ((i=0;i<100;i++));do
+ if test -S "$d/gpup-wl";then break;fi
+ kill -0 "$pid" 2>/dev/null || break
+ sleep .05
+done
+if ! test -S "$d/gpup-wl";then tail -6 "$d/compositor.log" >&2;exit 1;fi
+export WAYLAND_DISPLAY=gpup-wl LOCAL_DXG_WINDOW=w
+"$@"

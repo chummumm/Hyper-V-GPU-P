@@ -1,0 +1,9 @@
+This repository contains several components with distinct licenses.
+
+The original userspace glue, scripts, documentation and shader sources
+are available under the MIT License (LICENSES/MIT.txt), except where an
+individual file states different terms. Mesa and other upstream changes
+follow the applicable terms of their upstream files. See NOTICE.md.
+
+The dxgdrm kernel module is licensed under GPL-2.0-only. The userspace ABI
+header carries the Linux-syscall-note exception. See LICENSES/.

@@ -1,0 +1,19 @@
+[Unit]
+Description=DRM buffer provider for Hyper-V GPU-P
+After=systemd-modules-load.service
+Before=display-manager.service
+StartLimitIntervalSec=60
+StartLimitBurst=8
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/sbin/modprobe dxgkrnl
+ExecStart=/usr/sbin/modprobe dxgdrm
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
+
+
