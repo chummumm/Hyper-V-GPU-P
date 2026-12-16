@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Read-only VA views. Do not advertise general OpenCL image support or
-// the complete Intel extension until writable images and events work.
+// VA views share the backing until the last plane is released.
 static cl_int media_devices(cl_platform_id p, cl_va_api_device_source_intel type, void *display,
                             cl_va_api_device_set_intel set, cl_uint n, cl_device_id *list, cl_uint *count) {
    if (p != &platform) return CL_INVALID_PLATFORM;
@@ -30,7 +29,9 @@ static bool media_export(cl_context ctx, VASurfaceID id, VADRMPRIMESurfaceDescri
 
 static cl_mem media_create(cl_context ctx, cl_mem_flags flags, VASurfaceID *id, cl_uint plane, cl_int *err) {
    if (!ctx) return result(NULL,err,CL_INVALID_CONTEXT);
-   if (plane > 1 || flags != CL_MEM_READ_ONLY) return result(NULL,err,CL_INVALID_VALUE);
+   if (flags!=CL_MEM_READ_ONLY && !media_enabled()) return result(NULL,err,CL_INVALID_VALUE);
+   if (!flags) flags=CL_MEM_READ_WRITE;
+   if (plane > 1 || (flags!=CL_MEM_READ_ONLY && flags!=CL_MEM_WRITE_ONLY && flags!=CL_MEM_READ_WRITE)) return result(NULL,err,CL_INVALID_VALUE);
    VADRMPRIMESurfaceDescriptor d;
    struct stat st;
    if (!id || !media_export(ctx,*id,&d,&st))
@@ -129,11 +130,15 @@ static cl_int media_access(cl_command_queue q, cl_uint n, const cl_mem *list, bo
 }
 static cl_int media_acquire(cl_command_queue q, cl_uint n, const cl_mem *m, cl_uint nw,
                             const cl_event *wait, cl_event *e) {
-   return nw || wait || e ? CL_INVALID_OPERATION : media_access(q,n,m,true);
+   if ((nw || wait) && event_wait(nw,wait)) return CL_INVALID_EVENT_WAIT_LIST;
+   cl_int rc=media_access(q,n,m,true);
+   return rc ? rc : event_complete(q,CL_COMMAND_ACQUIRE_VA_API_MEDIA_SURFACES_INTEL,e);
 }
 static cl_int media_release(cl_command_queue q, cl_uint n, const cl_mem *m, cl_uint nw,
                             const cl_event *wait, cl_event *e) {
-   return nw || wait || e ? CL_INVALID_OPERATION : media_access(q,n,m,false);
+   if ((nw || wait) && event_wait(nw,wait)) return CL_INVALID_EVENT_WAIT_LIST;
+   cl_int rc=media_access(q,n,m,false);
+   return rc ? rc : event_complete(q,CL_COMMAND_RELEASE_VA_API_MEDIA_SURFACES_INTEL,e);
 }
 
 static cl_int media_copy(cl_command_queue q, cl_mem src, cl_mem dst, const size_t *origin,
@@ -143,7 +148,8 @@ static cl_int media_copy(cl_command_queue q, cl_mem src, cl_mem dst, const size_
    cl_context ctx=q->ctx;
    pthread_mutex_lock(&ctx->lock);
    cl_int rc=CL_INVALID_MEM_OBJECT;
-   if (!member(ctx,src) || !member(ctx,dst) || !src->image.allocation || dst->external) goto end;
+   if (!member(ctx,src) || !member(ctx,dst) || !src->image.allocation || dst->external ||
+       (src->flags & CL_MEM_WRITE_ONLY) || (dst->flags & CL_MEM_READ_ONLY)) goto end;
    if (!src->acquired) { rc=CL_VA_API_MEDIA_SURFACE_NOT_ACQUIRED_INTEL; goto end; }
    const struct media_image *im=&src->image;
    rc=CL_INVALID_VALUE;

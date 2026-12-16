@@ -21,7 +21,44 @@ static void retire(void *opaque,uint8_t *data) {
    gbm_bo_destroy(slots[id]);
    slots[id]=NULL;
 }
+// A client can retain the DMA-BUF before the first picture is decoded.
+static AVBufferRef *preexport(AVHWFramesContext *f,size_t size) {
+   int ten=f->sw_format==AV_PIX_FMT_P010;
+   unsigned rt=ten ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+   uint64_t mod=DRM_FORMAT_MOD_LINEAR;
+   VADRMFormatModifierList list={.num_modifiers=1,.modifiers=&mod};
+   VASurfaceAttrib attr={.type=VASurfaceAttribDRMFormatModifiers,.flags=VA_SURFACE_ATTRIB_SETTABLE,
+                          .value={.type=VAGenericValueTypePointer,.value.p=&list}};
+   VASurfaceID id;
+   if (vaCreateSurfaces(display,rt,f->width,f->height,&id,1,&attr,linear==3)) return NULL;
+   VADRMPRIMESurfaceDescriptor d;
+   if (!id || id>=256 || slots[id] ||
+       vaExportSurfaceHandle(display,id,VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                             VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,&d))
+      goto fail;
+   if (d.num_objects!=1 || d.objects[0].drm_format_modifier!=mod || d.num_layers!=2 ||
+       d.layers[0].drm_format!=(ten ? DRM_FORMAT_R16 : DRM_FORMAT_R8) ||
+       d.layers[1].drm_format!=(ten ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88)) {
+      for (unsigned i=0;i<d.num_objects;i++) close(d.objects[i].fd);
+      goto fail;
+   }
+   struct gbm_import_fd_modifier_data input={
+      .width=d.width,.height=d.height,.format=ten?DRM_FORMAT_P010:DRM_FORMAT_NV12,.num_fds=1,
+      .fds={d.objects[0].fd},.strides={d.layers[0].pitch[0],d.layers[1].pitch[0]},
+      .offsets={0,d.layers[1].offset[0]},.modifier=mod};
+   slots[id]=gbm_bo_import(g,GBM_BO_IMPORT_FD_MODIFIER,&input,GBM_BO_USE_LINEAR);
+   close(d.objects[0].fd);
+   if (!slots[id]) goto fail;
+   imported++;
+   AVBufferRef *ref=av_buffer_create((uint8_t *)(uintptr_t)id,size,retire,NULL,0);
+   if (!ref) retire(NULL,(uint8_t *)(uintptr_t)id);
+   return ref;
+fail:
+   vaDestroySurfaces(display,&id,1);
+   return NULL;
+}
 static AVBufferRef *take(void *opaque,size_t size) {
+   if (linear>=2) return preexport(opaque,size);
    AVHWFramesContext *f=opaque;
    int ten=f->sw_format==AV_PIX_FMT_P010;
    unsigned w=f->width,h=f->height;
@@ -145,7 +182,7 @@ int original(unsigned id,unsigned *pitch,unsigned *uv,unsigned *size) {
    *pitch=gbm_bo_get_stride(bo);
    *uv=gbm_bo_get_offset(bo,1);
    *size=st.st_size;
-   if (!linear) {
+   if (linear!=1) {
       VADRMPRIMESurfaceDescriptor d;
       if (vaExportSurfaceHandle(display,id,VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
                                 VA_EXPORT_SURFACE_READ_ONLY|VA_EXPORT_SURFACE_COMPOSED_LAYERS,&d)) return -1;

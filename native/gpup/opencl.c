@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Experimental ICD subset for an isolated DMA-BUF interoperability test.
-// One built-in kernel. In-order, blocking completion, no events, no JIT.
+// In-order media queues, synchronous execution and precompiled kernels.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #define CL_TARGET_OPENCL_VERSION 300
 #include <CL/cl_icd.h>
 #include <CL/cl_va_api_media_sharing_intel.h>
@@ -27,6 +30,11 @@ struct media_image {
 };
 
 #define BUILTIN "gpup_plane_xor"
+static bool media_enabled(void) {
+   const char *v=secure_getenv("GPUP_MEDIA_ICD");
+   return v && !strcmp(v,"1");
+}
+#define SHARING "cl_intel_va_api_media_sharing "
 #define EXTERNAL "cl_khr_external_memory cl_khr_external_memory_dma_buf"
 static const cl_icd_dispatch dispatch;
 struct _cl_platform_id { const cl_icd_dispatch *table; };
@@ -41,6 +49,8 @@ struct _cl_context {
    struct gpu gpu;
    cl_mem buffers;
    VADisplay display;
+   cl_context_properties props[7];
+   unsigned nprops;
 };
 struct _cl_command_queue { OBJECT; cl_context ctx; };
 struct _cl_mem {
@@ -52,14 +62,18 @@ struct _cl_mem {
    ino_t ino;
    cl_mem_flags flags;
    size_t bytes;
+   void *mapped;
    bool external, acquired;
    struct media_image image;
 };
-struct _cl_program { OBJECT; cl_context ctx; };
+struct _cl_program { OBJECT; cl_context ctx; cl_build_status status; bool source; int chroma; };
+struct _cl_event { OBJECT; cl_command_queue queue; cl_command_type type; };
 struct _cl_kernel {
    OBJECT;
    cl_program program;
-   cl_mem buffers[2];
+   cl_mem buffers[5];
+   float peak;
+   unsigned calls;
    uint32_t args[4];
    unsigned set;
 };
@@ -87,7 +101,9 @@ static cl_int platform_info(cl_platform_id p, cl_platform_info id, size_t cap, v
    case CL_PLATFORM_VENDOR: STRING("gpup");
    case CL_PLATFORM_PROFILE: STRING("EMBEDDED_PROFILE");
    case CL_PLATFORM_VERSION: STRING("OpenCL 3.0 experimental built-in subset");
-   case CL_PLATFORM_EXTENSIONS: STRING("cl_khr_icd " EXTERNAL);
+   case CL_PLATFORM_EXTENSIONS:
+      if (media_enabled()) STRING("cl_khr_icd " SHARING EXTERNAL);
+      STRING("cl_khr_icd " EXTERNAL);
    case CL_PLATFORM_ICD_SUFFIX_KHR: STRING("GPUP");
    case CL_PLATFORM_EXTERNAL_MEMORY_IMPORT_HANDLE_TYPES_KHR:
       VALUE(cl_external_memory_handle_type_khr, CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR);
@@ -121,12 +137,18 @@ static cl_int device_info(cl_device_id d, cl_device_info id, size_t cap, void *o
    case CL_DEVICE_VERSION: STRING("OpenCL 3.0 experimental built-in subset");
    case CL_DRIVER_VERSION: STRING("gpup prototype");
    case CL_DEVICE_BUILT_IN_KERNELS: STRING(BUILTIN);
-   case CL_DEVICE_EXTENSIONS: STRING(EXTERNAL);
+   case CL_DEVICE_EXTENSIONS:
+      if (media_enabled()) STRING(SHARING EXTERNAL);
+      STRING(EXTERNAL);
    case CL_DEVICE_MAX_WORK_GROUP_SIZE: VALUE(size_t, 1024);
    case CL_DEVICE_MAX_MEM_ALLOC_SIZE: VALUE(cl_ulong, DXGDRM_MAX_SIZE);
    case CL_DEVICE_ADDRESS_BITS: VALUE(cl_uint, 64);
    case CL_DEVICE_AVAILABLE: VALUE(cl_bool, CL_TRUE);
-   case CL_DEVICE_IMAGE_SUPPORT:
+   case CL_DEVICE_IMAGE_SUPPORT: VALUE(cl_bool,media_enabled() ? CL_TRUE : CL_FALSE);
+   case CL_DEVICE_IMAGE2D_MAX_WIDTH: VALUE(size_t,3840);
+   case CL_DEVICE_IMAGE2D_MAX_HEIGHT: VALUE(size_t,2176);
+   case CL_DEVICE_PROFILE: STRING("EMBEDDED_PROFILE");
+   case CL_DEVICE_REFERENCE_COUNT: VALUE(cl_uint,1);
    case CL_DEVICE_LINKER_AVAILABLE:
    case CL_DEVICE_COMPILER_AVAILABLE: VALUE(cl_bool, CL_FALSE);
    case CL_DEVICE_EXTERNAL_MEMORY_IMPORT_HANDLE_TYPES_KHR:
@@ -150,10 +172,12 @@ RETAIN(cl_command_queue, queue, CL_INVALID_COMMAND_QUEUE)
 RETAIN(cl_mem, memory, CL_INVALID_MEM_OBJECT)
 RETAIN(cl_program, program, CL_INVALID_PROGRAM)
 RETAIN(cl_kernel, kernel, CL_INVALID_KERNEL)
+RETAIN(cl_event,event,CL_INVALID_EVENT)
 
 static cl_context new_context(const cl_context_properties *props, cl_uint n, const cl_device_id *d,
                               void (*notify)(const char *, const void *, size_t, void *),
                               void *data, cl_int *err) {
+   const cl_context_properties *start=props;
    VADisplay display = NULL;
    bool platform_seen = false, sync_seen = false;
    for (; props && *props; props += 2) {
@@ -171,6 +195,10 @@ static cl_context new_context(const cl_context_properties *props, cl_uint n, con
    if (!notify && data) return result(NULL, err, CL_INVALID_VALUE);
    cl_context ctx = calloc(1, sizeof *ctx);
    if (!ctx) return result(NULL, err, CL_OUT_OF_HOST_MEMORY);
+   if (start) {
+      ctx->nprops=props-start+1;
+      memcpy(ctx->props,start,ctx->nprops*sizeof(*start));
+   }
    ctx->display = display;
    ctx->table = &dispatch;
    atomic_init(&ctx->refs, 1);
@@ -293,7 +321,7 @@ static cl_int memory_info(cl_mem m, cl_mem_info id, size_t cap, void *out, size_
    case CL_MEM_HOST_PTR: VALUE(void *,NULL);
    case CL_MEM_ASSOCIATED_MEMOBJECT: VALUE(cl_mem,NULL);
    case CL_MEM_OFFSET: VALUE(size_t,0);
-   case CL_MEM_MAP_COUNT: VALUE(cl_uint,0);
+   case CL_MEM_MAP_COUNT: VALUE(cl_uint,m->mapped!=NULL);
    default: return CL_INVALID_VALUE;
    }
 }
@@ -442,9 +470,11 @@ static cl_int release_program(cl_program p) {
    free(p);
    return release_context(ctx);
 }
+#include "cl_video.h"
 static cl_kernel new_kernel(cl_program p, const char *name, cl_int *err) {
    if (!p) return result(NULL, err, CL_INVALID_PROGRAM);
-   if (!name || strcmp(name, BUILTIN)) return result(NULL, err, CL_INVALID_KERNEL_NAME);
+   if (p->source && p->status!=CL_BUILD_SUCCESS) return result(NULL,err,CL_INVALID_PROGRAM_EXECUTABLE);
+   if (!name || strcmp(name, p->source?"tonemap":BUILTIN)) return result(NULL, err, CL_INVALID_KERNEL_NAME);
    cl_kernel k = calloc(1, sizeof *k);
    if (!k) return result(NULL, err, CL_OUT_OF_HOST_MEMORY);
    k->table = &dispatch;
@@ -457,6 +487,7 @@ static cl_int release_kernel(cl_kernel k) {
    if (!k) return CL_INVALID_KERNEL;
    if (atomic_fetch_sub(&k->refs, 1) != 1) return CL_SUCCESS;
    cl_program p = k->program;
+   if (k->calls && getenv("GPUP_TRACE_CL")) fprintf(stderr,"gpup CL Hable completed %u\n",k->calls);
    free(k);
    return release_program(p);
 }
@@ -464,6 +495,13 @@ static cl_int set_arg(cl_kernel k, cl_uint i, size_t bytes, const void *arg) {
    if (!k) return CL_INVALID_KERNEL;
    if (i >= 6) return CL_INVALID_ARG_INDEX;
    if (!arg) return CL_INVALID_ARG_VALUE;
+   if (k->program->source) {
+      if (bytes!=(i<5 ? sizeof(cl_mem):sizeof(float))) return CL_INVALID_ARG_SIZE;
+      if (i<5) memcpy(&k->buffers[i],arg,bytes);
+      else memcpy(&k->peak,arg,bytes);
+      k->set|=1u<<i;
+      return CL_SUCCESS;
+   }
    if (bytes != (i < 2 ? sizeof(cl_mem) : sizeof(uint32_t))) return CL_INVALID_ARG_SIZE;
    if (i < 2) memcpy(&k->buffers[i], arg, bytes);
    else memcpy(&k->args[i-2], arg, bytes);
@@ -475,6 +513,7 @@ static cl_int enqueue(cl_command_queue q, cl_kernel k, cl_uint dims, const size_
                       const cl_event *wait, cl_event *event) {
    if (!q) return CL_INVALID_COMMAND_QUEUE;
    if (!k) return CL_INVALID_KERNEL;
+   if (k->program->source) return tone_dispatch(q,k,dims,offset,global,local,nw,wait,event);
    if (nw || wait || event) return CL_INVALID_OPERATION;
    if (dims != 1) return CL_INVALID_WORK_DIMENSION;
    if (offset && *offset) return CL_INVALID_GLOBAL_OFFSET;
@@ -531,6 +570,10 @@ static const cl_icd_dispatch dispatch = {
    .clCreateContext = new_context, .clRetainContext = retain_context, .clReleaseContext = release_context,
    .clCreateCommandQueue = new_queue, .clCreateCommandQueueWithProperties = queue_props,
    .clRetainCommandQueue = retain_queue, .clReleaseCommandQueue = release_queue,
+   .clGetContextInfo=ctx_info, .clGetSupportedImageFormats=image_formats, .clCreateImage=image_create,
+   .clWaitForEvents=event_wait,.clRetainEvent=retain_event,.clReleaseEvent=event_drop,.clGetEventInfo=event_info,
+   .clEnqueueMapBuffer=buffer_map,.clEnqueueUnmapMemObject=buffer_unmap,
+   .clCreateProgramWithSource=source_program,.clBuildProgram=build_program,.clGetProgramBuildInfo=build_info,
    .clGetImageInfo = media_info, .clEnqueueCopyImageToBuffer = media_copy,
    .clCreateBuffer = new_buffer, .clGetMemObjectInfo = memory_info,
    .clEnqueueReadBuffer = read_buffer, .clEnqueueWriteBuffer = write_buffer,

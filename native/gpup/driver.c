@@ -75,6 +75,7 @@ struct session {
    uint64_t serial;
    unsigned scaled[VA_SLOTS + 1];
    unsigned width, height, pitch, uv, surface, stride, target;
+   bool explicit_layout[YUV_SLOTS + 1];
    bool used[VA_SLOTS + 1], valid[VA_SLOTS + 1], sdr[VA_SLOTS + 1];
    struct buffer b[SLOTS];
    pthread_mutex_t lock;
@@ -410,6 +411,7 @@ static Status finish_encode(V c, struct session *s) {
 }
 #include "va_scale.h"
 #include "va_prime.h"
+static int new_upload_frame(int, struct gpup_frame *, unsigned);
 static Status surfaces_locked(V c, unsigned format, unsigned w, unsigned h, VASurfaceID *ids, unsigned n,
                        VASurfaceAttrib *a, unsigned ac) {
    SESSION;
@@ -420,11 +422,17 @@ static Status surfaces_locked(V c, unsigned format, unsigned w, unsigned h, VASu
    REQ(ids && n && (!ac || a));
    unsigned type=VA_SURFACE_ATTRIB_MEM_TYPE_VA;
    const void *external=NULL;
+   const VADRMFormatModifierList *mods=NULL;
    for (unsigned i=0;i<ac;i++) {
       if (a[i].type==VASurfaceAttribPixelFormat) REQ(a[i].value.value.i==(int)fourcc);
       if (a[i].type==VASurfaceAttribMemoryType) {
          REQ(a[i].value.type==VAGenericValueTypeInteger);
          type=a[i].value.value.i;
+      }
+      if (a[i].type==VASurfaceAttribDRMFormatModifiers) {
+         REQ(a[i].value.type==VAGenericValueTypePointer && !mods);
+         mods=a[i].value.value.p;
+         REQ(mods && mods->num_modifiers && mods->modifiers);
       }
       if (a[i].type==VASurfaceAttribExternalBufferDescriptor) {
          REQ(a[i].value.type==VAGenericValueTypePointer && !external);
@@ -432,17 +440,24 @@ static Status surfaces_locked(V c, unsigned format, unsigned w, unsigned h, VASu
       }
    }
    if (!!external != (type!=VA_SURFACE_ATTRIB_MEM_TYPE_VA)) return VA_STATUS_ERROR_INVALID_PARAMETER;
+   bool linear=false;
+   if (mods) {
+      REQ(!external && !rgb);
+      bool tiled=false;
+      for (unsigned k=0;k<mods->num_modifiers;k++) {
+         tiled |= mods->modifiers[k]==I915_FORMAT_MOD_4_TILED;
+         linear |= mods->modifiers[k]==DRM_FORMAT_MOD_LINEAR;
+      }
+      if (tiled) linear=false;
+      if (!tiled && !linear) return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+   }
    unsigned width = align_to(w, 16), height = align_to(h, 16);
    // Keep hardware reference indices in [1, MAX_SURFACES]. A second
    // pool can have a different format, size, pitch and chroma-plane offset.
-   if (!rgb && !s->width && !external) {
-      s->tenbit = tenbit;
-      s->width = width;
-      s->height = height;
-   }
-   bool primary = width == s->width && height == s->height && tenbit == s->tenbit;
+   bool primary = !s->width || (width == s->width && height == s->height && tenbit == s->tenbit);
+   if (linear && !primary) return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
    unsigned first = rgb ? YUV_SLOTS + 1 : primary ? 1 : MAX_SURFACES + 1;
-   unsigned last = rgb ? VA_SLOTS : external ? MAX_SURFACES : YUV_SLOTS;
+   unsigned last = rgb ? VA_SLOTS : (external || linear) ? MAX_SURFACES : YUV_SLOTS;
    if (external && (rgb || n!=1 || (s->width && !primary) || h>2160))
       return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
    if (external) first=1;
@@ -453,16 +468,30 @@ static Status surfaces_locked(V c, unsigned format, unsigned w, unsigned h, VASu
    unsigned pitch = align_to(width * (tenbit ? 2 : 1), 128);
    unsigned uv = pitch * align_to(height, 32);
    unsigned size = align_to(uv + pitch * align_to(height / 2, 32), UNIT);
+   struct gpup_frame targets[MAX_SURFACES];
+   if (linear) {
+      const struct drm_state *drm=c->drm_state;
+      for (unsigned k=0;k<n;k++)
+         if (!drm || new_upload_frame(drm->fd,targets+k,size)) {
+            while (k) close(targets[--k].prime);
+            return VA_STATUS_ERROR_ALLOCATION_FAILED;
+         }
+   }
    for (unsigned i = first; i <= last && n; i++)
       if (!s->used[i]) {
          const struct video_layout layout={width,height,pitch,uv,size,tenbit};
          if (external) {
             Status rc=prime_target(s,external,type,w,h,&layout,&s->destinations[i]);
             if (rc) return rc;
+         } else if (linear) {
+            s->destinations[i]=(struct va_target){.fd=targets[n-1].prime};
+         }
+         if (!rgb && !s->width) {
             s->width=width;
             s->height=height;
             s->tenbit=tenbit;
          }
+         if (!rgb) s->explicit_layout[i]=!!mods;
          *ids++ = i;
          s->views[i] = (struct video_view){layout,w,h};
          if (rgb)
@@ -696,7 +725,7 @@ static Status begin(V c, VAContextID ctx, VASurfaceID id) {
       struct scale_ctx *v = &s->vpp[ctx - SCALE_CTX];
       REQ(v->hw && id && id <= YUV_SLOTS && s->used[id] &&
           (id>MAX_SURFACES || s->destinations[id].fd<0) &&
-          (!s->frames[id].size || s->scaled[id] == ctx));
+          (!s->frames[id].alloc.v || s->scaled[id] == ctx));
       v->overlay = (struct caption){0};
       v->layer = 0;
       v->target = id;
@@ -728,10 +757,8 @@ static Status begin(V c, VAContextID ctx, VASurfaceID id) {
    const struct video_layout *target=&s->views[id].layout;
    REQ(target->pitch == s->pitch && target->width == s->width && target->height == s->height &&
        target->tenbit == s->tenbit && target->size == s->surface && target->uv == s->uv*s->pitch);
-   if (s->frames[id].size && !s->frames[id].alloc.v)
-      REQ(!release_frame(&s->gpu, &s->frames[id]));
    int backing=s->destinations[id].tiled ? s->destinations[id].fd : -1;
-   if (!s->frames[id].size && acquire_frame(&s->gpu, &s->frames[id], s->surface, backing))
+   if (bind_picture(&s->gpu,&s->frames[id],s->surface,backing))
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
    s->target = id;
    s->ready = false;
@@ -843,7 +870,7 @@ static Status sync_surface(V c, VASurfaceID id) {
    // FFmpeg synchronizes a fresh destination before vaPutImage. A surface
    // with no outstanding producer is idle, but cannot yet be read or exported.
    REQ(id && id <= VA_SLOTS && s->used[id] &&
-       (s->valid[id] || s->captions[id].width || (!s->frames[id].size && !s->scaled[id])));
+       (s->valid[id] || s->captions[id].width || (!s->frames[id].alloc.v && !s->scaled[id])));
    return 0;
 }
 static Status sync2(V c, VASurfaceID id, uint64_t timeout) { return sync_surface(c, id); }
@@ -1030,25 +1057,56 @@ static Status download(V c, VASurfaceID id, int x, int y, unsigned w, unsigned h
    s->images++;
    return 0;
 }
-// Synchronous producer. The caller must keep the VA frame alive and
-// finish reading before returning it to the decoder for reuse.
-static Status export_frame(V c, VASurfaceID id, uint32_t type, uint32_t flags, void *desc) {
+// A client may export a pool before the first decode. Allocate the PRIME
+// storage once and attach it to the producer queue on the first submission.
+static Status ensure_storage(V c, VASurfaceID id) {
    SESSION;
+   REQ(id && id<=YUV_SLOTS && s->used[id]);
+   if (s->frames[id].size) return 0;
+   const struct drm_state *drm=c->drm_state;
+   const struct video_layout *l=&s->views[id].layout;
+   if (id>MAX_SURFACES || !s->destinations[id].tiled)
+      return !drm || new_upload_frame(drm->fd,&s->frames[id],l->size) ?
+         VA_STATUS_ERROR_ALLOCATION_FAILED : VA_STATUS_SUCCESS;
+   int fd=fcntl(s->destinations[id].fd,F_DUPFD_CLOEXEC,3);
+   if (fd<0) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+   s->frames[id]=(struct gpup_frame){.prime=fd,.size=l->size,.reservation=MAP_FAILED};
+   return 0;
+}
+static Status export_locked(V c, VASurfaceID id, uint32_t type, uint32_t flags, void *desc) {
+   SESSION;
+   if (getenv("GPUP_TRACE_GBM"))
+      fprintf(stderr,"gpup export id=%u type=%x flags=%x\n",id,type,flags);
    if (type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
       return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
-   REQ(desc && !sync_surface(c, id) && s->valid[id] && s->frames[id].size && !s->captions[id].width && (flags & VA_EXPORT_SURFACE_READ_ONLY) &&
+   REQ(desc && id && id<=YUV_SLOTS && s->used[id] && s->target!=id &&
        !(flags & ~(VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS |
                    VA_EXPORT_SURFACE_SEPARATE_LAYERS)) &&
        !((flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) && (flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS)));
    const struct video_layout *layout = &s->views[id].layout;
-   int fd = fcntl(s->frames[id].prime, F_DUPFD_CLOEXEC, 0);
+   // A display client may export separate R/GR textures before any decode.
+   // Keep that linear output stable. Decode references remain in Tile4.
+   // Explicitly negotiated or already allocated storage never changes layout.
+   if ((flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) && !s->explicit_layout[id] &&
+       id<=MAX_SURFACES && s->destinations[id].fd<0 && !s->frames[id].size && !s->valid[id]) {
+      struct gpup_frame blank;
+      const struct drm_state *drm=c->drm_state;
+      if (!drm || new_upload_frame(drm->fd,&blank,layout->size)) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+      s->destinations[id]=(struct va_target){.fd=blank.prime};
+   }
+   bool linear=id<=MAX_SURFACES && s->destinations[id].fd>=0 && !s->destinations[id].tiled;
+   if (!linear) {
+      Status rc=ensure_storage(c,id);
+      if (rc) return rc;
+   }
+   int fd = fcntl(linear?s->destinations[id].fd:s->frames[id].prime,F_DUPFD_CLOEXEC,3);
    if (fd < 0)
       return VA_STATUS_ERROR_OPERATION_FAILED;
    VADRMPRIMESurfaceDescriptor *d = desc;
    *d = (VADRMPRIMESurfaceDescriptor){
        .fourcc = layout->tenbit ? VA_FOURCC_P010 : VA_FOURCC_NV12, .width = layout->width, .height = layout->height,
        .num_objects = 1, .objects = {{.fd = fd, .size = layout->size,
-                                      .drm_format_modifier = I915_FORMAT_MOD_4_TILED}},
+                                      .drm_format_modifier = linear ? DRM_FORMAT_MOD_LINEAR : I915_FORMAT_MOD_4_TILED}},
        .num_layers = 1, .layers = {{.drm_format = layout->tenbit ? DRM_FORMAT_P010 : DRM_FORMAT_NV12, .num_planes = 2,
                                    .offset = {0, layout->uv}, .pitch = {layout->pitch, layout->pitch}}}};
    if (flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) {
@@ -1062,6 +1120,13 @@ static Status export_frame(V c, VASurfaceID id, uint32_t type, uint32_t flags, v
    }
    return 0;
 }
+static Status export_frame(V c,VASurfaceID id,uint32_t type,uint32_t flags,void *desc) {
+   SESSION;
+   pthread_mutex_lock(&s->lock);
+   Status rc=export_locked(c,id,type,flags,desc);
+   pthread_mutex_unlock(&s->lock);
+   return rc;
+}
 // Sharing is only valid when the VA and CL entry points resolve to this
 // same loaded driver. The application holds the VA display and surface.
 V gpup_va_context(VADisplay display) {
@@ -1069,6 +1134,26 @@ V gpup_va_context(VADisplay display) {
    if (!d || d->vadpy_magic != VA_DISPLAY_MAGIC) return NULL;
    V c = d->pDriverContext;
    return c && c->pDriverData && c->vtable && c->vtable->vaExportSurfaceHandle == export_frame ? c : NULL;
+}
+// A write submitted through the CL interface must target the very same
+// unbound output storage that will later be imported by the encoder.
+static bool same_storage(int a, int b) {
+   struct stat x,y;
+   return !fstat(a,&x) && !fstat(b,&y) && x.st_dev==y.st_dev && x.st_ino==y.st_ino;
+}
+int gpup_va_compute(VADisplay display,VASurfaceID src,int a,VASurfaceID dst,int b,bool done) {
+   V c=gpup_va_context(display);
+   if (!c || !src || src>YUV_SLOTS || !dst || dst>YUV_SLOTS || src==dst) return -1;
+   SESSION;
+   pthread_mutex_lock(&s->lock);
+   bool ok=s->used[src] && s->valid[src] && s->used[dst] && !s->scaled[dst] &&
+      (dst>MAX_SURFACES || s->destinations[dst].fd<0) && !s->frames[dst].alloc.v &&
+      s->views[src].layout.tenbit && !s->views[dst].layout.tenbit &&
+      s->frames[src].size && s->frames[dst].size &&
+      same_storage(a,s->frames[src].prime) && same_storage(b,s->frames[dst].prime);
+   if (ok) s->valid[dst]=s->sdr[dst]=done;
+   pthread_mutex_unlock(&s->lock);
+   return ok ? 0 : -1;
 }
 static Status terminate(V c) {
    SESSION;

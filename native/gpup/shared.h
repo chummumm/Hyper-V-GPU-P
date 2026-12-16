@@ -171,3 +171,15 @@ static int clear_imports(struct gpu *g, struct import_cache *ctx) {
       rc |= release_frame(g, &ctx->images[i].frame);
    return rc;
 }
+
+// Rebind an existing exported buffer without changing its DMA-BUF identity.
+static inline int bind_picture(struct gpu *gpu, struct gpup_frame *f, unsigned bytes, int fd) {
+   if (!f->size) return acquire_frame(gpu,f,bytes,fd);
+   if (f->size!=bytes) return -1;
+   if (f->alloc.v) return 0;
+   struct gpup_frame next={0};
+   if (acquire_frame(gpu,&next,bytes,f->prime)) return -1;
+   close(f->prime);
+   *f=next;
+   return 0;
+}

@@ -11,6 +11,8 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <stdio.h>
+#define LOG(...) do { if (getenv("GPUP_TRACE_GBM")) fprintf(stderr, "gbm-gpup " __VA_ARGS__); } while (0)
 #include <string.h>
 #include <unistd.h>
 #include "gpup_drm.h"
@@ -30,13 +32,21 @@ struct media_bo {
    size_t size;
 };
 
+static bool rgb(uint32_t f) {
+   return f==DRM_FORMAT_ABGR8888 || f==DRM_FORMAT_XBGR8888 ||
+          f==DRM_FORMAT_ARGB8888 || f==DRM_FORMAT_XRGB8888;
+}
 static unsigned pixel(uint32_t f) {
-   return f==DRM_FORMAT_NV12 ? 1 : f==DRM_FORMAT_P010 ? 2 : 0;
+   return rgb(f) ? 4 : f==DRM_FORMAT_NV12 ? 1 : f==DRM_FORMAT_P010 ? 2 : 0;
 }
 static int supported(struct gbm_device *g, uint32_t format, uint32_t usage) {
-   return pixel(format) && !(usage & ~GBM_BO_USE_LINEAR);
+   LOG("support %08x %x\n",format,usage);
+   unsigned allowed=GBM_BO_USE_LINEAR | GBM_BO_USE_SCANOUT;
+   if (rgb(format)) allowed|=GBM_BO_USE_RENDERING;
+   return pixel(format) && !(usage & ~allowed);
 }
 static int planes(struct gbm_device *g, uint32_t f, uint64_t mod) {
+   if (rgb(f)) return mod==DRM_FORMAT_MOD_LINEAR;
    return pixel(f) && (mod==DRM_FORMAT_MOD_LINEAR || mod==I915_FORMAT_MOD_4_TILED) ? 2 : 0;
 }
 static void drop(int fd, uint32_t handle) {
@@ -86,11 +96,12 @@ static struct gbm_bo *wrap(struct gbm_device *g, unsigned w, unsigned h, unsigne
    return &bo->base;
 }
 static bool dimensions(uint32_t w,uint32_t h) {
-   return w && h && w<=3840 && h<=2176 && !((w|h)&1);
+   return w && h && w<=3840 && h<=2176;
 }
 static struct gbm_bo *create(struct gbm_device *g, uint32_t w, uint32_t h, uint32_t fmt,
                              uint32_t use, const uint64_t *mods, unsigned n) {
-   if (!dimensions(w,h) || !supported(g,fmt,use)) return NULL;
+   LOG("create %08x %ux%u flags=%x mods=%u\n",fmt,w,h,use,n);
+   if (!dimensions(w,h) || (!rgb(fmt) && ((w|h)&1)) || !supported(g,fmt,use)) return NULL;
    uint64_t mod=DRM_FORMAT_MOD_LINEAR;
    if (n) {
       if (!mods) return NULL;
@@ -100,8 +111,8 @@ static struct gbm_bo *create(struct gbm_device *g, uint32_t w, uint32_t h, uint3
       mod=mods[i];
    }
    unsigned pitch=(w*pixel(fmt)+127)&~127u;
-   unsigned uv=pitch*((h+31)&~31u);
-   unsigned bytes=uv+pitch*((h/2+31)&~31u);
+   unsigned uv=rgb(fmt) ? 0 : pitch*((h+31)&~31u);
+   unsigned bytes=rgb(fmt) ? pitch*h : uv+pitch*((h/2+31)&~31u);
    struct dxgdrm_create alloc={.size=(bytes+65535)&~65535u};
    if (ioctl(g->v0.fd,DRM_IOCTL_DXGDRM_CREATE,&alloc)) return NULL;
    struct drm_prime_handle prime={.handle=alloc.handle,.flags=DRM_CLOEXEC|DRM_RDWR};
@@ -110,10 +121,19 @@ static struct gbm_bo *create(struct gbm_device *g, uint32_t w, uint32_t h, uint3
    return rc ? NULL : wrap(g,w,h,fmt,pitch,uv,mod,prime.fd,alloc.size);
 }
 static struct gbm_bo *import(struct gbm_device *g, uint32_t type, void *data, uint32_t use) {
+   LOG("import %u flags=%x\n", type, use);
    if (type!=GBM_BO_IMPORT_FD_MODIFIER || !data) return NULL;
    const struct gbm_import_fd_modifier_data *p=data;
    unsigned w=p->width,h=p->height,pitch=p->strides[0],uv=p->offsets[1];
-   if (!dimensions(w,h) || !supported(g,p->format,use) || !planes(g,p->format,p->modifier) ||
+   if (rgb(p->format)) {
+      struct stat st;
+      if (!dimensions(w,h) || !supported(g,p->format,use) || p->modifier ||
+          p->num_fds!=1 || p->offsets[0] || (pitch&3) || pitch<w*4 || pitch>32768 ||
+          fstat(p->fds[0],&st) || st.st_size<(int64_t)pitch*h ||
+          (uint64_t)st.st_size>DXGDRM_MAX_SIZE) return NULL;
+      return wrap(g,w,h,p->format,pitch,0,0,fcntl(p->fds[0],F_DUPFD_CLOEXEC,3),st.st_size);
+   }
+   if (!dimensions(w,h) || ((w|h)&1) || !supported(g,p->format,use) || !planes(g,p->format,p->modifier) ||
        (p->num_fds!=1 && p->num_fds!=2) || p->offsets[0] || p->offsets[1]<0 ||
        p->strides[1]!=p->strides[0] || pitch<w*pixel(p->format) || pitch>8192 ||
        (pitch|uv)&1 || ((use & GBM_BO_USE_LINEAR) && p->modifier)) return NULL;
@@ -126,15 +146,15 @@ static struct gbm_bo *import(struct gbm_device *g, uint32_t type, void *data, ui
    } else if (uv<h*pitch || (uint64_t)uv+pitch*(h/2)>(uint64_t)a.st_size) return NULL;
    return wrap(g,w,h,p->format,pitch,uv,p->modifier,fcntl(p->fds[0],F_DUPFD_CLOEXEC,3),a.st_size);
 }
-static int count(struct gbm_bo *b) { return 2; }
-static uint32_t stride(struct gbm_bo *b,int p) { return (unsigned)p<2 ? b->v0.stride : 0; }
+static int count(struct gbm_bo *b) { return rgb(b->v0.format)?1:2; }
+static uint32_t stride(struct gbm_bo *b,int p) { return p>=0 && p<count(b) ? b->v0.stride : 0; }
 static uint32_t offset(struct gbm_bo *b,int p) { return p==1 ? ((struct media_bo *)b)->uv : 0; }
 static uint64_t modifier(struct gbm_bo *b) { return ((struct media_bo *)b)->modifier; }
 static union gbm_bo_handle handle(struct gbm_bo *b,int p) {
-   return (unsigned)p<2 ? b->v0.handle : (union gbm_bo_handle){.s32=-1};
+   return p>=0 && p<count(b) ? b->v0.handle : (union gbm_bo_handle){.s32=-1};
 }
 static int dup_fd(struct gbm_bo *b) { return fcntl(((struct media_bo *)b)->fd,F_DUPFD_CLOEXEC,3); }
-static int plane_fd(struct gbm_bo *b,int p) { return (unsigned)p<2 ? dup_fd(b) : -1; }
+static int plane_fd(struct gbm_bo *b,int p) { return p>=0 && p<count(b) ? dup_fd(b) : -1; }
 struct mapping { void *ptr; struct dma_buf_sync sync; };
 static void *map(struct gbm_bo *b,uint32_t x,uint32_t y,uint32_t w,uint32_t h,
                  uint32_t flags,uint32_t *row,void **cookie) {
@@ -175,6 +195,7 @@ static void release(struct gbm_device *g) {
    free(g);
 }
 static struct gbm_device *open_device(int fd,uint32_t version) {
+   LOG("open fd=%d abi=%u\n",fd,version);
    char name[16]={0};
    struct drm_version v={.name_len=sizeof name-1,.name=name};
    struct gpup_info info={0};

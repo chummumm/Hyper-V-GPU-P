@@ -146,13 +146,9 @@ static Status scale_end(struct session *s, unsigned ctx) {
    }
    v->input = v->target = 0;
    struct gpup_frame *out = &s->frames[dst];
-   if (out->size && !out->alloc.v)
-      REQ(!release_frame(v->hw, out));
-   if (!out->size) {
-      if (acquire_frame(v->hw, out, v->dst.layout.size, -1))
-         return VA_STATUS_ERROR_ALLOCATION_FAILED;
-      s->scaled[dst] = ctx;
-   }
+   if (bind_picture(v->hw,out,v->dst.layout.size,-1))
+      return VA_STATUS_ERROR_ALLOCATION_FAILED;
+   s->scaled[dst]=ctx;
    REQ(s->scaled[dst] == ctx && out->size == v->dst.layout.size);
    REQ(!gpup_scale_planes(v->hw, s->frames[src].prime, &v->src, out->addr,
                           &v->dst, v->linear, v->pq, &v->overlay));

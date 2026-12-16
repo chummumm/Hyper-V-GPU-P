@@ -1,0 +1,44 @@
+--- a/xf86drm.c
++++ b/xf86drm.c
+@@ -4111,3 +4111,41 @@
+         if (ret)
+             goto free_device;
++        /* GPU-PV has a synthetic PCI transport. Only resolve the unique
++         * graphics adapter on our DRM device. Keep its guest node and BDF. */
++        if (dev->deviceinfo.pci->vendor_id == 0x1414 && dev->deviceinfo.pci->device_id == 0x008e) {
++            extern int gpup_physical_ids(int fd, uint32_t *id);
++            uint32_t id[5];
++            int fd = -1;
++            if (node_type == DRM_NODE_RENDER) {
++                fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
++            } else {
++                char dpath[128];
++                snprintf(dpath,sizeof dpath,"/sys/dev/char/%d:%d/device/drm", maj, min);
++                DIR *dir=opendir(dpath);
++                if(dir) {
++                    struct dirent *e;
++                    while((e=readdir(dir))) {
++                        if(strncmp(e->d_name,"renderD",7) || !e->d_name[7] ||
++                           strspn(e->d_name+7,"0123456789")!=strlen(e->d_name+7)) continue;
++                        char path[288];
++                        snprintf(path,sizeof path,DRM_DIR_NAME "/%s",e->d_name);
++                        fd=open(path,O_RDWR|O_CLOEXEC|O_NOFOLLOW);
++                        break;
++                    }
++                    closedir(dir);
++                }
++            }
++            if(fd>=0) {
++                drmVersionPtr v=drmGetVersion(fd);
++                if (v && v->name && !strcmp(v->name,"gpup") && gpup_physical_ids(fd, id)) {
++                    dev->deviceinfo.pci->vendor_id=id[0];
++                    dev->deviceinfo.pci->device_id=id[1];
++                    dev->deviceinfo.pci->subvendor_id=id[2];
++                    dev->deviceinfo.pci->subdevice_id=id[3];
++                    if (flags & DRM_DEVICE_GET_PCI_REVISION) dev->deviceinfo.pci->revision_id=id[4];
++                }
++                if(v)drmFreeVersion(v);
++                close(fd);
++            }
++        }
+     }

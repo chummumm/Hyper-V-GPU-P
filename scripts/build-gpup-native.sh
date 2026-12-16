@@ -30,7 +30,12 @@ build gfx.o: cc $src/render.c
 build vk_probe.o: cc $src/vk_probe.c
 build cl.o: cc $src/opencl.c
   extra = -Wno-unused-function
-build gpup.so: link va.o gbm.o gfx.o vk_probe.o cl.o | $src/exports.map
+build b3.o: cc $MESA/src/util/blake3/blake3.c
+build b3_portable.o: cc $MESA/src/util/blake3/blake3_portable.c
+  extra = -Wno-unused-function
+build b3_dispatch.o: cc $MESA/src/util/blake3/blake3_dispatch.c
+  extra = -Wno-unused-function -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512
+build gpup.so: link va.o gbm.o gfx.o vk_probe.o cl.o b3.o b3_portable.o b3_dispatch.o | $src/exports.map
 NINJA
 ninja -f build.ninja
 for alias in gpup_drv_video.so gpup_gbm.so; do

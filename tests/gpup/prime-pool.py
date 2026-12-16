@@ -12,12 +12,13 @@ import sys
 from share import check,U
 
 def main(video,ref,mode):
-    check(mode in ('linear','tile4'),mode)
-    linear=mode=='linear'
+    modes=('tile4','linear','preexport','linear-mod')
+    check(mode in modes,mode)
+    linear=mode!='tile4'
     c.CDLL('libavformat.so.61',mode=c.RTLD_GLOBAL)
     d=c.CDLL('./prime-pool.so')
     hashes=[r.split(',')[-1].strip() for r in Path(ref).read_text().splitlines() if r.startswith('0,')]
-    profiles=d.start_pool(os.fsencode(video),linear)
+    profiles=d.start_pool(os.fsencode(video),modes.index(mode))
     check(profiles==13,('profiles',profiles))
     sid,w,h,pitch,uv,size=(U() for i in range(6))
     lib=c.CDLL('./gpup_drv_video.so')

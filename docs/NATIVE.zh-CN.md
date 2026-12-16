@@ -64,13 +64,21 @@ VA 导出一个 Tile4 的 NV12 或 P010 对象。支持单层双平面与分层�
 
 ## GBM 与应用预分配图像
 
-标准加载器按 DRM 名称查找 `gpup_gbm.so` 和 `gpup_drv_video.so`。构建脚本使这两个入口指向同一个 `gpup.so`。GBM 后端只处理 NV12 和 P010 视频图像，支持线性与 Intel Tile4。没有 KMS 扫描输出、GBM 窗口或 EGL 实现。请求指定修饰符时，调用方可用 `gbm_bo_create_with_modifiers2`，将不需要的扫描输出标志清零。
+标准加载器按 DRM 名称查找 `gpup_gbm.so` 和 `gpup_drv_video.so`。构建脚本使这两个入口指向同一个 `gpup.so`。GBM 后端支持线性或 Intel Tile4 布局的 NV12 和 P010，也支持线性的 ARGB、XRGB、ABGR、XBGR 8888 图像。对合成器接受带扫描输出用途的分配请求。没有 KMS 扫描输出、GBM 窗口或 EGL 实现。请求指定修饰符时，调用方可用 `gbm_bo_create_with_modifiers2`，将不需要的扫描输出标志清零。
 
 - 先由 VA 分配时，GBM 校验图像尺寸、每行字节数、色度起点和两个文件描述符指向的对象。重复导入同一对象只在最后一次释放时关闭共用的 GEM 句柄。Tile4 图像拒绝普通 CPU 线性映射。
 - 先由应用分配时，解码器可在无目标列表的情况下建立上下文。通过 `DRM_PRIME_2` 传入带显式 Tile4 修饰符的同一对象，解码器可以直接写到该对象。线性目标通过 VEBOX 从内部 Tile4 参考帧转换一次。旧式 `DRM_PRIME` 仅接受线性布局。每次导入一张，两平面须属同一个原生对象，符合驱动计算的行距、色度偏移与分配大小。此入口仅用于解码输出。应用必须等解码结束再取用，保留参考帧直至解码器释放。
 - 应用预分配的 Tile4、线性和 VA 导出给 GBM 的三路测试各覆盖 9 组共 160 帧，从 320×192 到 3840×2160。核对应用原缓冲区的像素，Tile4 另查 DMA-BUF 身份。仅线性路线多一次 GPU 转换。测试末端读回像素用于对照。
 - VA 配置句柄分别记录请求的格式、配置和入口。测试覆盖 13 组能力查询、同时存在的两份配置、释放后查询、属性数组太小和未创建表面时创建解码器。AV1 编码的 2160 行内容需允许分配对齐后的 2176 行表面。
-- Chromium 早期丢弃缺少最大尺寸或配置查询的编解码能力。修正后两种报错消失。测试中原生无头和 Wayland 仍未得到可用的硬件图形上下文，强制图形路径曾导致共享图像创建失败和 GPU 进程重启。不能据此将网页加速或显示零拷贝列为通过。
+- 应用提前导出分平面的解码目标时，默认使用稳定的线性 DMA-BUF。若显式限定为 Tile4，则保留该布局。解码器内部仍使用 Tile4，线性输出由 VEBOX 转换一次。未分配的合并平面目标按首次导出的对象绑定，后续写帧保留原对象。对四个 1280×720 样片分别测试预导出、指定线性修饰符、导入线性和导入 Tile4，每组 24 帧，384 帧的有效像素摘要与软件解码逐帧一致。另测 320×192 HEVC Main 10 的 P010 输出，四种方式各 12 帧也逐帧匹配。
+
+### Chromium 显示验证
+
+测试环境为 Chromium 156、Weston 无头 Wayland 合成器和 Debian Mesa。使用系统 libva 与配套的 GBM 后端。浏览器通过本机 HTTP 加载四个 720p 视频，分别核对媒体事件中的解码器、驱动完成帧数、EGL 导入结果和画布像素。验证时让浏览器进程使用同一套 Mesa 的 libEGL、libgbm、DRI 和 Gallium 库。
+
+- Mesa 25.0.7 在导入线性 DMA-BUF 时出现 EGL_BAD_ALLOC。媒体事件显示硬解，画布读数仍为全黑。改用 Debian trixie-backports 的 26.1.6 后，四个样片均能显示。
+- 使用 Wayland 并加 `--ignore-gpu-blocklist` 的受控测试中，H.264、HEVC、VP9 和 AV1 均使用 `VaapiVideoDecoder`。将播放帧和软件参考划成 16×9 个区域，逐通道比较块平均值。四个画面各通道的平均绝对误差均低于 2/255。短测有丢帧。该参数会影响其他图形功能，未加入系统启动配置。
+- 默认图形设置下，H.264、VP9、AV1 使用软件解码，HEVC 播放失败。此次图形上下文为 llvmpipe，WebGPU 适配器获取失败。硬解到显示有一次 GPU 布局转换和软件图形处理，不能计为全程零拷贝。尚未验证原生无头 Chromium 的硬件显示路径。
 
 ## OpenCL 与视频帧共享
 
@@ -85,7 +93,9 @@ VA 导出一个 Tile4 的 NV12 或 P010 对象。支持单层双平面与分层�
 
 [Intel VA 共享接口](https://registry.khronos.org/OpenCL/extensions/intel/cl_intel_va_api_media_sharing.txt)的只读实验支持同一驱动实例中的设备选择、平面导入、获取、释放和图像属性查询。Y 与 UV 视图复用同一个 DMA-BUF 绑定。导入期间必须保持 VA 显示连接和对应表面有效。显式请求 `clEnqueueCopyImageToBuffer` 时，由 GPU [读取 Tile4](../native/gpup/tile.cl) 并写入线性缓冲区。仅限四字节对齐的区域。9 组共 160 帧的两平面均匹配软件参考。此处显式复制用于检查像素，不能称为整条计算链零拷贝。
 
-该 ICD 只实现上述测试调用子集，不提供在线编译、任意程序、通用可写图像或事件队列。没有公布完整的 Intel 共享扩展。未实现的调度表项可能为空，未做 OpenCL 一致性认证，请勿注册到系统默认 ICD 目录。
+默认只开放只读媒体视图。进程显式设置 `GPUP_MEDIA_ICD=1` 后，可以使用受限的 VA 读写视图和同步完成事件。驱动按完整源代码摘要匹配两个已验证的 FFmpeg 风格 Hable 程序，再运行自行实现的[预编译计算内核](../native/gpup/hable.cl)。范围限于有限量程 BT.2020 PQ P010 到 BT.709 NV12。VA 和计算接口共享原生对象。固定算法按输入峰值做色调映射，未复现任意滤镜参数和跨帧统计。源代码或选项改变会导致构建被拒绝，需要重新核对。
+
+该 ICD 不提供在线编译、任意 OpenCL 程序和通用可写图像。未实现的调度表项可能为空，未做 OpenCL 一致性认证。仅在对应应用的独立运行环境中选择它，请勿注册为全局 ICD。
 
 ## 验证范围
 
@@ -135,14 +145,22 @@ VA 导出一个 Tile4 的 NV12 或 P010 对象。支持单层双平面与分层�
 
 ## 应用如何找到驱动
 
-Plex 与系统 FFmpeg 测试加载了同一份 `gpup.so`。Plex 自带的 libva 从 DRM 设备识别名字 `gpup`，再找 `gpup_drv_video.so`。驱动没有程序名、安装目录或电影路径判断，也无需另起转码代理。
+Plex 与系统 FFmpeg 测试使用同一份 `gpup.so`。系统 libva 和 GBM 使用标准驱动名称。Plex 会重置子进程的 VA 搜索目录和 OpenCL 选择。为此另行构建两份开源用户态接口库，限于独立的 musl 服务环境。测试不修改应用的安装文件，不向 Plex 缓存写入驱动硬链接，无驱动目录挂载、预加载库或转码代理。影片库仍需按正常方式提供。
 
-直接调用转码器时可以指定标准 libva 搜索路径。服务器点播时，Plex 会为转码子进程重设搜索路径，单独设置父进程的路径无法让它找到驱动。已在临时服务中验证无挂载方式。在服务器实际使用的 VA 驱动缓存目录，为已安装的驱动创建一个名为 `gpup_drv_video.so` 的硬链接。两个文件名指向同一 inode，无额外常驻进程或库预加载，不遮盖缓存中的其他文件。测试结束仅移除新加的名字，未改 Plex 安装文件或内置库。使用专用缓存目录这一要求仍然存在。
+- [libdrm](../compat/libdrm/gpup-id.patch) 保留虚拟 PCI 地址和节点。只在微软虚拟设备、DRM 名为 `gpup`、单一适配器且查询成功时，按 [D3DKMT_DEVICE_IDS](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_device_ids) 返回硬件标识。多适配器或查询失败时保留原值。
+- [libva](../compat/libva/gpup-loader.patch) 在唯一 DRM 驱动名为 `gpup` 时，优先通过动态库搜索路径查找 `gpup_drv_video.so`。仅在显式设置 `GPUP_MEDIA_ICD=1` 时，它还会在进程内将 `OCL_ICD_FILENAMES` 指向同一份驱动。这一步须早于首次初始化 OpenCL。
+- 用 [构建脚本](../scripts/build-gpup-compat.sh) 生成 `libdrm.so.2` 与 `libva.so.2`。另需 musl-gcc、已生成的 libva 头文件和 Linux x86-64 UAPI。指定绝对路径，使用新的输出目录。
 
-硬链接要求同一文件系统，源驱动必须由管理员控制且服务只能读取。安装时须检查目标，避免覆盖其他驱动。更新若原子替换文件或缓存被重建，应重新核对两个名称的设备号和 inode。正式服务没有切换。
+```bash
+export DRM_SRC=/path/to/libdrm-2.4.124 VA_SRC=/path/to/libva-2.22.0
+export VA=/path/to/libva-dev/usr/include DXG=/path/to/include/uapi/misc
+bash scripts/build-gpup-compat.sh "$BUILD/compat"
+```
 
-- 直接调用 Plex 转码器，四部 4K HDR10 实片分别关闭与开启 PGS，输出 H.264 SDR 共 1,920 帧。独立解码通过。另测 `tonemap_vaapi`，能调用固定的 PQ BT.2020 到有限范围 BT.709 映射。未处理动态元数据。
-- 通过服务器请求 DASH 分段，SDR 样片报告全硬件流程。四段 HDR 转 SDR 使用硬解和硬编，中间仍自动选择软件色调映射。第二轮分别请求 9、9、8、8 秒视频，耗时 11.82、10.42、12.36、9.60 秒。分段独立解码共 816 帧。转码仍可能跟不上播放，不能据此认定手机、平板、浏览器已通过。
+测试将两份接口库和名为 `gpup_drv_video.so` 的原生驱动放入同一管理员控制、服务只读的独立目录。仅在该服务中把此目录放到原有库路径之前，并设置上述开关。禁止用这些 musl 库覆盖发行版或应用内置文件。服务原有的库搜索目录仍需保留。
+
+通过原版服务器发起 DASH 请求。1080p 档的一段 SDR 和四段 4K HDR10 片源各取 36 秒，四段 HDR 输出均自动使用 VA 硬解、GPU 缩放、`tonemap_opencl`、H.264 硬编码。各段耗时 16.5 到 18.4 秒。五段共 4,320 帧独立解码通过。此前直接指定 `tonemap_vaapi` 的结果与本次自动选择分开记录。另测较低码率档的音视频分段，服务器会按片源决定实际输出尺寸。客机实验尚未覆盖完整影片、所有字幕模式或真实手机和平板播放。
+
 - `vaPutImage` 增加 NV12 和 P010 上传。8 组共 88 帧，64 帧用 VEBOX，其余由 CPU 排列，下载后有效像素与软件解码一致。这是显式上传测试，不能计入零拷贝。
 
 ## HEVC 硬编码与回读
@@ -301,7 +319,7 @@ export GBM_BACKENDS_PATH="$PWD"
 for clip in "$BUILD/samples/b1.264" "$BUILD/hevc/p10.hevc"; do
     python3 -B "$repo/tests/gpup/gbm-media.py" "$clip" "${clip%.*}.ref"
     python3 -B "$repo/tests/gpup/cl-media.py" "$clip" "${clip%.*}.ref"
-    for layout in tile4 linear; do
+    for layout in tile4 linear preexport linear-mod; do
         python3 -B "$repo/tests/gpup/prime-pool.py" "$clip" "${clip%.*}.ref" "$layout"
     done
 done
