@@ -16,8 +16,12 @@ struct arl_header {
    uint8_t bytes[184];
 };
 
+static inline int arl_media(unsigned node) {
+   return node == 1 || node == 3 || node == 4;
+}
+
 static inline uint8_t arl_umd(unsigned node) {
-   return node == 1 ? 1 : 4; // UMD_MEDIA, UMD_OGL
+   return arl_media(node) ? 1 : node == 5 ? 5 : 4; // MEDIA, OCL, OGL
 }
 
 static inline void arl_pack_context(struct arl_context *ctx, unsigned node, uint32_t pid,
@@ -26,7 +30,7 @@ static inline void arl_pack_context(struct arl_context *ctx, unsigned node, uint
    uintptr_t address = (uintptr_t)hwid;
    memcpy(ctx->bytes, &address, sizeof address);
    memcpy(ctx->bytes + 12, &pid, sizeof pid);
-   ctx->bytes[19] = node == 1; // IsMediaUsage
+   ctx->bytes[19] = arl_media(node); // IsMediaUsage
    ctx->bytes[36] = 1;         // GpuVAContext
    ctx->bytes[80] = arl_umd(node);
 }

@@ -7,8 +7,46 @@
 1. 内核模块在 Hyper-V 的虚拟 PCI 渲染设备上注册 DRM。保留标准 `cardN` 和一个渲染节点。模块没有注册 `/dev/dxg`。Linux 自带的 `hv_vmbus`、`drm` 和 `drm_shmem_helper` 仍是依赖。
 2. libva 打开渲染节点，驱动复制调用方传入的文件描述符。3D 测试调用同一动态库的 `gpup_3d_*` 接口。实测设备编号为 `renderD128`，测试工具按这个编号打开。用户态要求只枚举到一块 GPU，且设备 ID 为 `8086:7D67`。
 3. [实验 ABI](../kernel/gpup/gpup_drm.h) 通过 `GPUP_INFO` 返回版本和操作掩码，通过 `GPUP_SUBMIT` 分派 18 种操作。操作号、长度、进程归属和嵌套参数仍须与配套驱动匹配。部分参数沿用微软 D3DKMT 结构。该接口只用于当前 64 位实验环境。
-4. 内核保留微软开源传输代码，经 VMBus 和宿主 WDDM 驱动提交。用户态用 [arl_abi.h](../native/gpup/arl_abi.h) 填写 144 字节的上下文记录和 184 字节的提交头。视频使用节点 1。MFX 处理 H.264，HCP 解码 HEVC 和 VP9，AVP 解码 AV1，VDEnc 配合 MFX 编码 H.264，配合 HCP 编码 HEVC。绘制与缓冲区复制使用节点 0 的 3D 管线。完成条件同时检查宿主 fence 和 GPU 写回标记。实验路径没有加载 Intel 的 `libwsl_compute_helper.so`、D3D12、DXCore 或 Dozen。
+4. 内核保留微软开源传输代码，经 VMBus 和宿主 WDDM 驱动提交。用户态用 [arl_abi.h](../native/gpup/arl_abi.h) 填写 144 字节的上下文记录和 184 字节的提交头。视频解码优先走节点 4，编码走节点 1。MFX 处理 H.264，HCP 解码 HEVC 和 VP9，AVP 解码 AV1，VDEnc 配合 MFX 编码 H.264，配合 HCP 编码 HEVC。绘制走节点 0，线性缓冲区复制优先走节点 2。完成条件同时检查宿主 fence 和 GPU 写回标记。实验路径没有加载 Intel 的 `libwsl_compute_helper.so`、D3D12、DXCore 或 Dozen。
 5. GEM 对象保存 Tile4 图像。DRM PRIME 在不同进程之间传递 DMA-BUF。`GPUP_BIND` 只接受该设备的原生对象，核对分配尺寸并持有 DRM 页引用，直至宿主映射释放。两个进程各有自己的 GPU 虚拟地址。位流、命令和运动矢量保留在私有内存。
+
+## 节点与并行
+
+`renderD128` 是应用打开的设备。Windows WDDM 通过 GPU-P 提供内部的引擎编号。驱动在创建上下文时选择编号，同一设备可以拥有多个队列。测试平台的适配器统计返回 15 个编号。用旧模块和新的 DRM 模块分别查询，15 项元数据一致。按 [Windows SDK 的 d3dkmdt.h](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/shared/d3dkmdt.h) 对 `D3DKMT_NODEMETADATA` 逐字节打包，含两个布尔字段共 78 字节。按普通 C 结构对齐成 80 字节会导致这台设备拒绝查询。
+
+| 编号 | 宿主返回的类型或名称 | 7D67 客机验证结果 |
+| --- | --- | --- |
+| 0 | 3D | 光栅化、缩放、色调映射、字幕合成、64 行 HEVC 补边 |
+| 1 | Video Decode | 已验证解码及 H.264、HEVC 编码。当前为编码保留 |
+| 2 | Copy | Vulkan 线性缓冲区复制。创建复制队列失败时保留 3D 复制路径 |
+| 3 | Video Processing | VEBOX 将 NV12、P010 从 Tile4 转成线性图像 |
+| 4 | Video Decode | 四种格式硬解。仅在建队列失败时改用节点 1 |
+| 5 | Compute | 固定 Xe-LPG 计算内核，8 个上下文共 512 个单精度平方结果正确 |
+| 6 | GSC | 显卡控制器内部通道，未向它提交应用任务 |
+| 7–14 | Other，名称为空 | 均未报告 GPU MMU 或 I/O MMU 支持，未确认可提交的任务类型，跳过 |
+
+[微软的引擎说明](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/)指出多个引擎可能共用底层资源。[Intel 枚举](https://github.com/intel/gmmlib/blob/intel-gmmlib-22.10.2/Source/inc/umKmInc/UmKmEnum.h)有虚拟编号，[i915 文档](https://docs.kernel.org/6.9/gpu/i915.html)说明各引擎用途。编号表只适用于实测配置。通用节点 0–5 均通过了 8 次队列信号测试。并发运行两路硬转码、独立视频读回、Vulkan 复制和固定计算，结果与各自对照一致。测试没有测量物理单元占用率，也没有实现 OpenCL。
+
+两路同时转 HEVC 时，以下数字是两个 FFmpeg 进程的总输出帧率。每组交替测试六次，取总帧数除以耗时中位数。对照只改变解码节点，缩放在 0，编码在 1，固定 CQP 24、GOP 24、异步深度 1。每组输出与对照的整条码流 SHA-256 一致。短测包含进程启动，受 GPU-P 共享与缓存影响。
+
+| 输入到输出 | 每路帧数 | 解码在 1 | 解码在 4 |
+| --- | ---: | ---: | ---: |
+| H.264 720p 到 854×480 Main | 240 | 858.0 | 934.2 |
+| HEVC 1080p 到 720p Main 10 | 144 | 571.1 | 566.1 |
+| HEVC 4K 到 1080p Main 10 | 40 | 151.7 | 153.2 |
+
+显式 `vaGetImage` 读回时，首个图像槽的未压缩数据达到 1 MiB 后，优先用 VEBOX 直接写入可映射的线性结果。按有效字节数选路径，同时考虑位深。较小图像、其他同时占用的图像槽、布局不匹配或没有可用队列时由 CPU 解排。此选择只影响读回。纯 GPU 转码不分配读回内存。
+
+下表单独测量 FFmpeg 硬解后显式下载到线性图像的开销，两组都在节点 4 硬解。对照组用 CPU 做布局转换。每组测四轮并交替执行，按整段墙钟时间和 FFmpeg 的用户态与内核态 CPU 时间分别取中位数。CPU 秒数对应整段样片。该表不能用来预测 Plex 的播放帧率。
+
+| 样片 | 帧数 | CPU 解排时的帧/秒 | VEBOX 解排时的帧/秒 | 整段 CPU 秒数变化 |
+| --- | ---: | ---: | ---: | ---: |
+| H.264 720p 8 位 | 240 | 781.3 | 729.9 | 0.327 → 0.152 |
+| HEVC 720p 10 位 | 144 | 394.6 | 508.0 | 0.398 → 0.207 |
+| HEVC 1080p 10 位 | 144 | 198.8 | 319.5 | 0.784 → 0.320 |
+| HEVC 4K 10 位 | 40 | 43.4 | 66.6 | 0.986 → 0.474 |
+
+较小的 H.264 画面中，128×64 和 320×192 显式读回用 CPU 的耗时更短。1 MiB 是该设备上的折中值，720p 8 位按节约 CPU 优先。没有改动小尺寸硬件编解码的选择。
 
 ## 共享的边界
 
@@ -58,7 +96,7 @@ VA 导出一个 Tile4 的 NV12 或 P010 对象。支持单层双平面与分层�
 
 `VAProfileHEVCMain` 对应 NV12，`VAProfileHEVCMain10` 对应 P010。两个配置都提供 `VAEntrypointVLD` 和 `VAEntrypointEncSliceLP`。主画面从解码或缩放表面经 PRIME 直接送入 VDEnc。VA 客户端提供 VPS、SPS、PPS、可选前缀 SEI 和切片头，HCP 与 VDEnc 生成压缩数据。CPU 仍负责打包命令、同步、处理码流和封装。
 
-当前编码器限定为 320×192 至 3840×2160、偶数宽高、4:2:0、64×64 CTU、单切片、CQP 10–51。使用 `-bf 0`，FFmpeg 把预测帧写成低延迟 GPB。两个参考列表都指向上一帧，不依赖未来画面。仅测过 QP 24、GOP 1 到 120 的部分组合。尚未实现码率控制、多参考、分块和帧重排序。
+当前编码器限定为 128×64 至 3840×2160、偶数宽高、4:2:0、64×64 CTU、单切片、CQP 10–51。使用 `-bf 0`，FFmpeg 把预测帧写成低延迟 GPB。两个参考列表都指向上一帧，不依赖未来画面。仅测过 QP 24、GOP 1 到 120 的部分组合。尚未实现码率控制、多参考、分块和帧重排序。
 
 | FFmpeg 7.1.6 硬编码输出 | 帧数 | IDR | GPB | 相对输入的最低单帧平均 PSNR |
 | --- | ---: | ---: | ---: | ---: |
@@ -67,7 +105,11 @@ VA 导出一个 Tile4 的 NV12 或 P010 对象。支持单层双平面与分层�
 
 每帧经过独立软件解码和新驱动硬解再下载，两份 NV12 或 P010 的 SHA-256 均一致。PSNR 比较的是有损编码前后画面。测试分开检查硬件解码正确性与编码失真。转码本身的 VA 下载次数为零。
 
-早期关键帧试验遇到 GPU 等待失败。为低延迟模式的参考槽绑定实际缓冲区后，常规样片通过。128×64 试验仍发生两次等待失败，包括关闭预取的对照。现通过 VA 尺寸属性和提交前检查拒绝小于已验证下限的请求。该下限是此实现的保守范围。未确定硬件的真实下限，也未用 Windows 日志判定这些失败是否触发宿主重置。
+早期关键帧试验遇到 GPU 等待失败。为低延迟模式的参考槽绑定实际缓冲区后，常规样片通过。128×64 和 320×64 的单行 CTU 请求出现等待超时。现在仅对编码高度为 64 的 HEVC 图片增加一次 GPU 补边，重复底部亮度与色度行，送入 72 行。驱动改写关键帧前缀中的单层 Annex B SPS，保留原有裁剪、VUI 和后续 NAL，按 4:2:0 单位增加底部裁剪。客户端必须提供匹配的打包 SPS。未支持的头部在提交前拒绝。该路径增加一次 GPU 表面写入，无 CPU 回读。
+
+六组 MP4 共 528 帧，覆盖 128×64、130×64、320×64、854×64、128×66 和两种位深。显示尺寸、帧数、关键帧间隔和软硬解码的原始像素一致，最低单帧平均 PSNR 为 40.59 dB。另测 100 次重开、每次 12 帧的 128×64 转码，输出摘要一致，模块引用计数回到零。
+
+完成等待用单调时钟，短任务先短暂休眠，最长等待预算为 1.5 秒。移除哨兵、超时或完成标记不匹配时，驱动停止使用失效队列。VA 编码器清除陈旧输出，拒绝沿用丢失的参考图像，下一次提交 IDR 时重建上下文。白盒测试在空闲队列模拟这三种状态，得到可独立解码的 4 个 IDR 和 4 个 P 帧。真实在途设备移除、系统级重置和应用自动重试仍待验证。
 
 ## GPU 缩放和 HDR10 转 SDR
 
@@ -101,7 +143,7 @@ PGS 由 FFmpeg 在 CPU 解压并生成位图。FFmpeg 7.1.6 的 `overlay_vaapi` 
 
 ## Vulkan 离屏实验
 
-系统 Vulkan 加载器使用临时 ICD 清单，指向 VA 使用的同一个驱动文件。`vkCmdCopyBuffer` 覆盖 64、4,352、49,152 和 1,048,576 字节，每档 4 次。另用 `vkCmdClearColorImage` 清屏，以 `vkCmdBlitImage` 在 93×53 的源图上绘制偏心色块，最近邻缩放到 320×180 的不同目标区域，再用 `vkCmdCopyImageToBuffer` 回读。8 轮合计检查 460,800 个像素、目标外保护区及 VkFence 的等待、超时和复位。两部分共完成 68 批 GPU 命令。
+系统 Vulkan 加载器使用临时 ICD 清单，指向 VA 使用的同一个驱动文件。`vkCmdCopyBuffer` 覆盖 64、4,352、49,152 和 1,048,576 字节，每档 4 次。另用 `vkCmdClearColorImage` 清屏，以 `vkCmdBlitImage` 在 93×53 的源图上绘制偏心色块，最近邻缩放到 320×180 的不同目标区域，再用 `vkCmdCopyImageToBuffer` 回读。8 轮合计检查 460,800 个像素、目标外保护区及 VkFence 的等待、超时和复位。使用复制节点后两部分共完成 56 批 GPU 命令。
 
 这个私有 ICD 只实现上述 Vulkan 1.0 调用子集。队列同步完成，VkFence 在 CPU 确认 GPU 完成后置位。缓冲区复制的偏移与大小须为 64 字节的倍数。最多 8 个内存槽，每槽 1 MiB。图像限单层单级 BGRA8，单边最多 1024 像素且须放得进一个槽。只支持全源图像的最近邻缩放，回读宽度须为 16 的倍数。暂无线性过滤、通用 `vkCmdDraw`、计算管线、信号量或交换链。三角形测试使用自有接口。未通过 Vulkan 一致性认证，请勿安装为默认 ICD。
 
@@ -120,7 +162,7 @@ modinfo "$BUILD/kernel/gpup.ko"
 
 单独的 DKMS 模板在生成的内核目录，默认关闭自动安装。签名、加载和撤销由测试机管理员按现有策略处理。原模块与新模块争用同一虚拟设备。请先保留可恢复的驱动和服务配置。
 
-用户态构建需要 GCC 14 或兼容工具链、Ninja、Python 3、Mesa 生成工具所需的 Python 包、libdrm 与 libva 2.22 头文件。准备 [Mesa 和 IGT 2.0](../NOTICE.md) 源码以及 Intel IGC 2.43.9 中的 `iga64`。构建时组装两段像素着色器，运行时无需组装器或编译器。IGT 使用 [Debian 上游归档](https://deb.debian.org/debian/pool/main/i/intel-gpu-tools/intel-gpu-tools_2.0.orig.tar.xz)，SHA-256 为 `ab060a2652509e3bbaeb19d8b227c3b063074c9a905a37508830360435d2bb8f`。状态生成脚本依赖该版本的函数布局。
+用户态构建需要 GCC 14 或兼容工具链、Ninja、Python 3、Mesa 生成工具所需的 Python 包、libdrm 与 libva 2.22 头文件。准备 [Mesa 和 IGT 2.0](../NOTICE.md) 源码以及 Intel IGC 2.43.9 中的 `iga64`。构建时组装像素着色器，运行时无需组装器或编译器。IGT 使用 [Debian 上游归档](https://deb.debian.org/debian/pool/main/i/intel-gpu-tools/intel-gpu-tools_2.0.orig.tar.xz)，SHA-256 为 `ab060a2652509e3bbaeb19d8b227c3b063074c9a905a37508830360435d2bb8f`。状态生成脚本依赖该版本的函数布局。
 
 ```bash
 export MESA=/path/to/mesa
@@ -137,7 +179,7 @@ nm -D --defined-only "$BUILD/user/gpup.so"
 
 本实现仅覆盖小端 x86-64 客机、已验证的 7D67 驱动组合及当前使用的两种记录。设备编号相同无法保证私有结构不变。换版本前请先运行下面的独立测试，将对应版本的 Intel 库放入测试进程的加载路径。比较程序不打开 GPU。没有匹配的参考库或对照失败时，请先检查结构差异，避免向未知版本提交命令。
 
-仅此对照程序需要 G++、[compute-runtime 26.44.40734.8 和 gmmlib 22.10.2](../NOTICE.md) 头文件。它对媒体与 3D 两个节点分别比较 512 组上下文和 512 组提交头，包含完整填充字节。本机共 2,048 条记录完全一致。驱动本身没有运行时探测私有结构版本的机制。
+仅此对照程序需要 G++、[compute-runtime 26.44.40734.8 和 gmmlib 22.10.2](../NOTICE.md) 头文件。它对 0 至 5 六个节点分别比较 512 组上下文和 512 组提交头，包含完整填充字节。本机共 6,144 条记录完全一致。驱动本身没有运行时探测私有结构版本的机制。
 
 ```bash
 export NEO=/path/to/compute-runtime
@@ -160,7 +202,7 @@ tests/gpup/more-samples.sh "$BUILD/more"
 tests/gpup/pq-samples.sh "$BUILD/pq"
 ```
 
-以下操作只在已经临时加载该模块、确认没有 `/dev/dxg` 的测试机上执行。保持测试目录私有。脚本检查文件生命周期、绘制、直接硬解、跨进程共享、缓存淘汰、解码进程提前退出和 P010 数据。FFmpeg 不在默认搜索路径时可用环境变量 `FFMPEG` 指定可执行文件。只给第一个样片目录时跳过 HEVC。最后一行单独运行 Vulkan 测试。脚本不会加载内核模块或解绑设备。
+以下操作只在已经临时加载该模块、确认没有 `/dev/dxg` 的测试机上执行。保持测试目录私有。脚本检查文件生命周期、绘制、直接硬解、跨进程共享、缓存淘汰、解码进程提前退出和 P010 数据。FFmpeg 不在默认搜索路径时可用环境变量 `FFMPEG` 指定可执行文件。只给第一个样片目录时跳过 HEVC。脚本不会加载内核模块或解绑设备。`recovery` 在空闲上下文中模拟故障，预期会打印三条错误诊断。独立解码应得到 8 帧。
 
 ```bash
 repo="$PWD"
@@ -178,6 +220,13 @@ verify="$repo/tests/gpup/verify-encode.sh"
 "$verify" "$BUILD/samples/b1.264" 320 192 12 1
 "$repo/tests/gpup/verify-scale.sh" "$BUILD/samples" "$BUILD/hevc" "$BUILD/pq"
 "$repo/tests/gpup/vk-copy.sh"
+./nodes --signals
+./engines
+python3 -B "$repo/tests/gpup/compute.py"
+"$repo/tests/gpup/verify-tiny.sh" "$BUILD/samples" "$BUILD/hevc"
+"$repo/tests/gpup/parallel.sh" "$BUILD/samples/long.264"
+./recovery >recovery.264
+"${FFMPEG:-ffmpeg}" -v error -nostdin -xerror -i recovery.264 -f framehash -
 ```
 
 如果客机没有软件 AV1 解码器，可以用另一台机器的 libdav1d 从同一文件生成参考图像，并将其作为 `verify-encode.sh` 的第六个参数。下面的第一条命令在有 libdav1d 的机器上运行。
@@ -255,4 +304,4 @@ ffmpeg -nostdin -xerror -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_
 
 ## 后续工作
 
-下一步验证 AV1 硬编码、设备丢失后的回收、HDR 字幕、多路转码及音视频同步。图形仍需通用绘制和窗口呈现，OpenGL 与 OpenCL 也需独立接入。在 Chromium、Plex 和桌面分别验收前，请保留原来的驱动环境。
+下一步验证 AV1 硬编码、码率控制、运行中移除设备、HDR 字幕、多路持续负载及音视频同步。图形仍需通用绘制和窗口呈现，OpenGL 与 OpenCL 也需独立接入。在 Chromium、Plex 和桌面分别验收前，请保留原来的驱动环境。

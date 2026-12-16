@@ -9,6 +9,8 @@
 #include <stdatomic.h>
 #include "device.h"
 #include "shared.h"
+static unsigned align_to(unsigned a, unsigned b) { return (a + b - 1) & ~(b - 1); }
+#include "readback.h"
 #include <drm_fourcc.h>
 #include "stubs.h"
 typedef VADriverContextP V;
@@ -71,9 +73,11 @@ struct session {
       VAEncSliceParameterBufferH264 slice;
    } enc;
    atomic_uint images;
+   struct readback rd;
    unsigned submitted[3];
    struct {
       VAImage img;
+      bool linear_gpu;
       uint8_t *data;
    } dl[DOWNLOADS];
 };
@@ -104,8 +108,8 @@ static bool ten_bit_config(unsigned id) { return id == HEVC_CONFIG || id == HEVC
 static bool hevc_encoder(unsigned id) {
    return id == HEVC_ENC_CONFIG || id == HEVC10_ENC_CONFIG;
 }
-// The one-CTU-row experiment timed out. Bound both the API and actual SPS.
-enum { HEVC_MIN_W = 320, HEVC_MIN_H = 192 };
+// A 64-line picture uses a second, cropped CTU row on this device.
+enum { HEVC_MIN_W = 128, HEVC_MIN_H = 64 };
 static Status profiles(V c, VAProfile *p, int *n) {
    memcpy(p, supported, sizeof supported);
    *n = PROFILES;
@@ -227,10 +231,37 @@ static Status attributes(V c, VAConfigID id, VASurfaceAttrib *a, unsigned *n) {
    *n = count;
    return 0;
 }
-static unsigned align_to(unsigned a, unsigned b) { return (a + b - 1) & ~(b - 1); }
 #include "vdenc.h"
 #include "va_encode.h"
 #include "hevc_encode.h"
+
+// Discard stale output and reconstruction state after a lost queue. Never
+// re-submit the failed batch or reuse previous pictures across an IDR.
+static Status finish_encode(V c, struct session *s) {
+   REQ(s->enc.active && s->enc.have_picture && s->enc.input);
+   bool hevc = s->enc.hevc;
+   VABufferID id = hevc ? s->enc.req.pic.coded_buf : s->enc.picture.coded_buf;
+   REQ(id && id < SLOTS && s->b[id].data && s->b[id].type == VAEncCodedBufferType &&
+       s->b[id].bytes >= sizeof(VACodedBufferSegment));
+   memset(s->b[id].data, 0, sizeof(VACodedBufferSegment));
+   bool key = hevc ? s->enc.req.pic.pic_fields.bits.idr_pic_flag :
+                     s->enc.picture.pic_fields.bits.idr_pic_flag;
+   struct gpup_encoder *e = s->enc.hw;
+   if (e && (e->gpu.failed || (e->pad_hw && e->pad_hw->failed))) {
+      s->enc.hw = NULL;
+      s->enc.previous = VA_INVALID_ID;
+      if (gpup_encode_close(e)) return VA_STATUS_ERROR_OPERATION_FAILED;
+   }
+   if (!s->enc.hw && !key) return VA_STATUS_ERROR_OPERATION_FAILED;
+   Status rc = hevc ? hevc_end(c, s) : encode_end(c, s);
+   s->enc.input = 0;
+   e = s->enc.hw;
+   if (rc && e && (e->gpu.failed || (e->pad_hw && e->pad_hw->failed))) {
+      s->enc.previous = VA_INVALID_ID;
+      if (rc == VA_STATUS_ERROR_INVALID_PARAMETER) rc = VA_STATUS_ERROR_OPERATION_FAILED;
+   }
+   return rc;
+}
 #include "va_scale.h"
 static Status surfaces_locked(V c, unsigned format, unsigned w, unsigned h, VASurfaceID *ids, unsigned n,
                        VASurfaceAttrib *a, unsigned ac) {
@@ -359,7 +390,9 @@ static Status create(V c, VAConfigID id, int w, int h, int flags, VASurfaceID *t
       memset(s->av1, 0, sizeof s->av1);
       break;
    }
-   REQ(drm && drm->fd >= 0 && !init_hw(&s->gpu, drm->fd, POOL + extra, 1));
+   // Keep decode on VCS2 and encode on VIDEO. Only fall back during
+   // creation, never replay a failed submission on another queue.
+   REQ(drm && drm->fd >= 0 && !init_hw(&s->gpu, drm->fd, POOL + extra, 4));
    *ctx = 1;
    return 0;
 }
@@ -548,7 +581,7 @@ static Status end(V c, VAContextID id) {
       return rc;
    }
    if (id == ENCODE_CTX)
-      return s->enc.hevc ? hevc_end(c, s) : encode_end(c, s);
+      return finish_encode(c, s);
    REQ(id == 1 && s->ready && s->par && (s->codec != AVC_CONFIG || s->iq) && s->ns && s->ns == s->nd && s->target && !s->gpu.failed);
    s->ready = false;
    REQ(s->b[s->par].data && s->b[s->sl[0]].data);
@@ -573,7 +606,9 @@ static Status end(V c, VAContextID id) {
       words = decode(s, (void *)s->b[s->par].data, (void *)s->b[s->iq].data, sl);
       type = sl->slice_type;
    }
-   REQ(words && type < 3 && !run_hw(&s->gpu, words));
+   REQ(words && type < 3);
+   if (run_hw(&s->gpu, words))
+      return VA_STATUS_ERROR_OPERATION_FAILED;
    if (s->codec == VP9_CONFIG || s->codec == VP9_10_CONFIG) {
       const VADecPictureParameterBufferVP9 *vp = (void *)s->b[s->par].data;
       vp9_finish(s, vp);
@@ -621,12 +656,16 @@ static Status image(V c, VAImageFormat *f, int w, int h, VAImage *img) {
       *img = (VAImage){.format=bgra, .width=w, .height=h, .num_planes=1,
                        .pitches={w*4}, .data_size=w*h*4};
    // The download thread and decoder own disjoint buffer IDs.
-   uint8_t *payload = malloc(img->data_size);
-   if (!payload)
-      return VA_STATUS_ERROR_ALLOCATION_FAILED;
    pthread_mutex_lock(&s->lock);
    for (unsigned i = 0; i < DOWNLOADS; i++)
       if (!s->dl[i].data) {
+         const struct drm_state *drm = c->drm_state;
+         uint8_t *payload = NULL;
+         if (!i && !rgb && img->data_size >= 1024*1024 && drm && drm->fd >= 0)
+            payload = reserve_readback(&s->rd, drm->fd, img);
+         s->dl[i].linear_gpu = payload != NULL;
+         if (!payload) payload = malloc(img->data_size);
+         if (!payload) break;
          img->image_id = img->buf = SLOTS + i;
          s->dl[i].img = *img;
          s->dl[i].data = payload;
@@ -634,14 +673,13 @@ static Status image(V c, VAImageFormat *f, int w, int h, VAImage *img) {
          return 0;
       }
    pthread_mutex_unlock(&s->lock);
-   free(payload);
    return VA_STATUS_ERROR_ALLOCATION_FAILED;
 }
 static Status drop_image(V c, VAImageID id) {
    SESSION;
    REQ(id >= SLOTS && id < SLOTS + DOWNLOADS);
    pthread_mutex_lock(&s->lock);
-   uint8_t *ptr = s->dl[id - SLOTS].data;
+   uint8_t *ptr = s->dl[id - SLOTS].linear_gpu ? NULL : s->dl[id - SLOTS].data;
    s->dl[id - SLOTS].data = NULL;
    pthread_mutex_unlock(&s->lock);
    free(ptr);
@@ -684,9 +722,20 @@ static Status download(V c, VASurfaceID id, int x, int y, unsigned w, unsigned h
    REQ(!s->captions[id].width && w <= layout->width && h <= layout->height &&
        s->dl[image - SLOTS].img.format.fourcc == (layout->tenbit ? VA_FOURCC_P010 : VA_FOURCC_NV12));
    // Tile4 to linear NV12/P010 for explicitly requested CPU downloads.
-   w = s->dl[image - SLOTS].img.pitches[0];
+   const VAImage *img = &s->dl[image - SLOTS].img;
+   unsigned row_bytes = w * (layout->tenbit ? 2 : 1);
    int fd = s->frames[id].prime;
    uint8_t *dst = s->dl[image - SLOTS].data;
+   if (s->dl[image-SLOTS].linear_gpu && layout->pitch == img->pitches[0] &&
+       layout->uv == img->offsets[1] && layout->size >= img->data_size) {
+      struct readback *r = &s->rd;
+      struct gpup_frame *src_frame = get_image(&r->gpu,&r->cache,fd,layout->size);
+      if (!src_frame || detile(&r->gpu,src_frame->addr,(uintptr_t)dst,w,h,
+                                layout->pitch,layout->uv/layout->pitch,layout->tenbit))
+         return VA_STATUS_ERROR_OPERATION_FAILED;
+      s->images++;
+      return 0;
+   }
    uint8_t *src = mmap(NULL, layout->size, PROT_READ, MAP_SHARED, fd, 0);
    if (src == MAP_FAILED)
       return VA_STATUS_ERROR_OPERATION_FAILED;
@@ -699,9 +748,10 @@ static Status download(V c, VASurfaceID id, int x, int y, unsigned w, unsigned h
       unsigned row = j < h ? j : j - h + layout->uv / layout->pitch;
       unsigned start =
           (row / 32) * layout->pitch * 32 + (row % 32 / 8) * 1024 + (row % 8 / 4) * 256 + (row % 4) * 16;
-      for (unsigned i = 0; i < w; i += 16) {
+      unsigned offset = j < h ? j*img->pitches[0] : img->offsets[1]+(j-h)*img->pitches[1];
+      for (unsigned i = 0; i < row_bytes; i += 16) {
          unsigned off = start + i / 128 * 4096 + i % 128 / 64 * 512 + (i % 64 / 16) * 64;
-         memcpy(dst + j * w + i, src + off, w - i < 16 ? w - i : 16);
+         memcpy(dst + offset + i, src + off, row_bytes - i < 16 ? row_bytes - i : 16);
       }
    }
    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
@@ -760,7 +810,8 @@ static Status terminate(V c) {
    for (unsigned i = 0; i < SLOTS; i++)
       free(s->b[i].data);
    for (unsigned i = 0; i < DOWNLOADS; i++)
-      free(s->dl[i].data);
+      if (!s->dl[i].linear_gpu) free(s->dl[i].data);
+   release_readback(&s->rd);
    pthread_mutex_destroy(&s->lock);
    free(s);
    c->pDriverData = NULL;

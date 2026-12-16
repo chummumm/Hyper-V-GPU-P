@@ -1,4 +1,4 @@
 {
-  global: __vaDriverInit_1_22; vk_icd*; gpup_3d_*; gpup_encode_*;
+  global: __vaDriverInit_1_22; vk_icd*; gpup_3d_*; gpup_encode_*; gpup_compute_square;
   local: *;
 };

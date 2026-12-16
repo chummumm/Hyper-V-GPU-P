@@ -12,3 +12,15 @@ cd "$1"
  -l:libvulkan.so.1 -o vk-copy
 "${CC:-cc}" -O2 -Wall -Werror "$root/tests/gpup/check-scale.c" -lm -o check-scale
 "${CC:-cc}" -O2 -Wall -Werror "$root/tests/gpup/check-pq.c" -lm -o check-pq
+for test in nodes engines; do
+  "${CC:-cc}" -O2 -Wall -Werror -Wno-unused-function -I"$root/native/gpup" \
+    -I"$root/kernel/gpup" -I"$root/kernel/dxgdrm" -isystem "${DRMINC:-/usr/include/libdrm}" -I"$DXG" \
+    "$root/tests/gpup/$test.c" -o "$test"
+done
+# Same VA translation unit, compiled only into this white-box test.
+cat >recovery.ninja <<NINJA
+include build.ninja
+build recovery.o: cc $root/tests/gpup/recovery.c
+NINJA
+ninja -f recovery.ninja recovery.o
+"${CC:-cc}" -pthread recovery.o gfx.o -lm -o recovery

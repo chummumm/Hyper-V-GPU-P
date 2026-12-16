@@ -72,3 +72,13 @@ replace_exact('return intel_bb_copy_data(ibb, kernel, size, 64);',
 replace_exact('/* intruction buffer size */\n\tintel_bb_out(ibb, 1 << 12 | 1);',
               '/* instruction buffer size */\n\tintel_bb_out(ibb, (ibb->uv ? PQ_PROGRAM : 0) + 4096 + 1);')
 Path('igt-state.inc').write_text(out)
+
+# Only the fixed Xe-LPG square test kernel. Do not accept caller-supplied ISA.
+import hashlib
+import re
+square = (lib / 'intel_compute_square_kernels.c').read_text()
+square = square.split('unsigned char xelpg_kernel_square_bin[] = {', 1)[1].split('};', 1)[0]
+isa = bytes(int(v, 16) for v in re.findall(r'0x[0-9a-fA-F]{2}', square))
+if hashlib.sha256(isa).hexdigest() != '5bc066ce951f21985a555e8a8a63200d1ea70fd5ad7d056b7376be18768948f1':
+    raise SystemExit('unrecognized Xe-LPG compute kernel')
+Path('square.inc').write_text(','.join(map(str, isa)))

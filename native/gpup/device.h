@@ -5,6 +5,7 @@
 #include <sys/ioctl.h>
 #include <linux/types.h>
 #include <unistd.h>
+#include <time.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,29 +22,65 @@
 #endif
 #include "transport.h"
 #include "arl_abi.h"
+#include "nodes.h"
 // One resident allocation: batch and completion marker, four row stores,
 // a bounded slice buffer and direct-MV storage. Pictures use separate GEM objects.
 enum { VIDEO_MARKER = 16384, VIDEO_WORDS = VIDEO_MARKER / 4 - 16, UNIT = 65536, INPUT = 5 * UNIT, POOL = INPUT + 32 * UNIT, MAX_SURFACES = 32 };
 struct gpu {
    bool failed, pending;
-   unsigned node;
+   unsigned node, pending_node;
    int fd;
-   struct d3dkmthandle adapter, dev, context, queue, alloc;
+   struct d3dkmthandle adapter, dev, context, blt, queue, alloc;
    struct d3dkmt_createsynchronizationobject2 fence;
    uint8_t *mem;
    uint32_t span;
    uint64_t done;
    volatile __u64 *ready;
 };
+static uint64_t monotonic_us(void) {
+   struct timespec t;
+   clock_gettime(CLOCK_MONOTONIC, &t);
+   return (uint64_t)t.tv_sec*1000000 + t.tv_nsec/1000;
+}
+
+// The monitored fence is written by WDDM. UINT64_MAX denotes removal,
+// never a successful completion. Retry signal interruptions to the same
+// deadline, without making every small job pay a half-millisecond sleep.
 static bool wait_for(volatile __u64 *p, uint64_t value) {
-   if (!p)
-      return false;
-   for (int i = 0; i < 2000 && *p < value; i++)
-      usleep(500);
-   return *p >= value && *p != UINT64_MAX;
+   if (!p) return false;
+   uint64_t start = monotonic_us();
+   for (;;) {
+      uint64_t current = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+      if (current >= value) return current != UINT64_MAX;
+      uint64_t elapsed = monotonic_us() - start;
+      if (elapsed >= 1500000) return false;
+      usleep(elapsed < 250 ? 20 : elapsed < 2000 ? 100 : 500);
+   }
+}
+static int drop_context(struct gpu *g, struct d3dkmthandle *handle) {
+   if (!handle->v) return 0;
+   struct d3dkmt_destroycontext dc = {*handle};
+   if (GPUP_CALL(g->fd, DESTROYCONTEXT, &dc) < 0) return -1;
+   handle->v = 0;
+   return 0;
+}
+
+// Stop the queues before tearing down referenced objects. On a failed
+// destroy, shutdown retries and uses synchronous allocation destruction.
+static int stop_queues(struct gpu *g) {
+   int rc = drop_context(g, &g->blt);
+   rc |= drop_context(g, &g->context);
+   if (!rc) g->pending = false;
+   return rc;
+}
+static int fail_hw(struct gpu *g) {
+   g->failed = true;
+   if (stop_queues(g)) perror("retire queue");
+   return -1;
 }
 static int shutdown_hw(struct gpu *g) {
-   int rc = 0;
+   int rc = stop_queues(g);
+   bool released = true;
    if (g->alloc.v) {
       struct d3dkmt_destroyallocation2 del = {.device = g->dev,
                                               .allocations = (uintptr_t)&g->alloc,
@@ -51,10 +88,11 @@ static int shutdown_hw(struct gpu *g) {
                                               .flags.synchronous_destroy = 1};
       if (GPUP_CALL(g->fd, DESTROYALLOCATION2, &del) < 0) {
          perror("destroy heap");
+         released = false;
          rc = -1;
       }
    }
-   if (!rc)
+   if (released)
       free(g->mem);
    if (g->queue.v) {
       struct d3dddi_destroypagingqueue dp = {g->queue};
@@ -64,11 +102,6 @@ static int shutdown_hw(struct gpu *g) {
    if (g->fence.sync_object.v) {
       struct d3dkmt_destroysynchronizationobject df = {g->fence.sync_object};
       if (GPUP_CALL(g->fd, DESTROYSYNCHRONIZATIONOBJECT, &df) < 0)
-         rc = -1;
-   }
-   if (g->context.v) {
-      struct d3dkmt_destroycontext dc = {g->context};
-      if (GPUP_CALL(g->fd, DESTROYCONTEXT, &dc) < 0)
          rc = -1;
    }
    if (g->dev.v) {
@@ -93,8 +126,22 @@ static int shutdown_hw(struct gpu *g) {
          goto fail;                                                                                     \
       }                                                                                                 \
    } while (0)
+static int create_queue(struct gpu *g, unsigned node, struct d3dkmthandle *out) {
+   struct gpup_metadata m;
+   if (read_node(g->fd, g->adapter, node, &m) < 0 || !matches_node(&m, node))
+      return -1;
+   struct arl_context data;
+   uint32_t hwid = 0;
+   arl_pack_context(&data, node, getpid(), &hwid);
+   struct d3dkmt_createcontextvirtual c = {
+       .device = g->dev, .node_ordinal = node, .priv_drv_data = (uintptr_t)&data, .priv_drv_data_size = sizeof data};
+   if (GPUP_CALL(g->fd, CREATECONTEXTVIRTUAL, &c) < 0) return -1;
+   *out = c.context;
+   return 0;
+}
+
 static int init_hw(struct gpu *g, int render_fd, uint32_t span, unsigned node) {
-   if (node > 1 || !span || span % UNIT)
+   if (node > 5 || !span || span % UNIT)
       return -1;
    g->node = node;
    struct gpup_info info = {0};
@@ -124,13 +171,10 @@ static int init_hw(struct gpu *g, int render_fd, uint32_t span, unsigned node) {
    struct d3dkmt_createdevice dev = {.adapter = g->adapter};
    DX(CREATEDEVICE, dev);
    g->dev = dev.device;
-   struct arl_context data;
-   uint32_t hwid = 0;
-   arl_pack_context(&data, node, getpid(), &hwid);
-   struct d3dkmt_createcontextvirtual c = {
-       .device = g->dev, .node_ordinal = node, .priv_drv_data = (uintptr_t)&data, .priv_drv_data_size = sizeof data};
-   DX(CREATECONTEXTVIRTUAL, c);
-   g->context = c.context;
+   if (create_queue(g, node, &g->context)) {
+      if (node != 4 || create_queue(g, 1, &g->context)) goto fail;
+      g->node = node = 1;
+   }
    g->fence.device = g->dev;
    g->fence.info.type = _D3DDDI_MONITORED_FENCE;
    DX(CREATESYNCHRONIZATIONOBJECT, g->fence);
@@ -176,12 +220,13 @@ fail:
    shutdown_hw(g);
    return -1;
 }
-static int submit_hw(struct gpu *g, unsigned words) {
-   if (g->failed || g->pending)
+static int submit_on(struct gpu *g, unsigned words, unsigned node) {
+   bool blt = node == 2 && g->node == 0;
+   if (g->failed || g->pending || (!blt && g->node != node) || (blt && !g->blt.v))
       return -1;
    uint64_t base = (uintptr_t)g->mem, target = base + (g->node ? VIDEO_MARKER : 4096), value = g->done + 1;
    struct arl_header header;
-   arl_pack_header(&header, g->node, g->fence.info.monitored_fence.fence_gpu_virtual_address, value);
+   arl_pack_header(&header, node, g->fence.info.monitored_fence.fence_gpu_virtual_address, value);
    if (words > (g->node ? VIDEO_WORDS : 1000))
       return -1;
    const uint32_t flush[8] = {0x13004003u,
@@ -195,23 +240,28 @@ static int submit_hw(struct gpu *g, unsigned words) {
    // On the render node emit PIPE_CONTROL with CS stall, render target
    // flush and a PPGTT post-sync write. Video uses MI_FLUSH_DW instead.
    const uint32_t render_flush[8] = {
-       0x7a000004u, (1u << 20) | (1u << 14) | (1u << 12),
+       0x7a000004u, (1u << 20) | (1u << 14) | (node == 5 ? 0 : (1u << 12)),
        (uint32_t)target, (uint32_t)(target >> 32),
        (uint32_t)value, 0x13579bdfu, 0x05000000u, 0};
-   memcpy(g->mem + 4 * words, g->node == 0 ? render_flush : flush, sizeof flush);
+   memcpy(g->mem + 4 * words, node == 0 || node == 5 ? render_flush : flush, sizeof flush);
    __sync_synchronize();
    struct d3dkmt_submitcommand submit = {.command_buffer = base,
                                          .command_length = ((words + 9u) & ~1u) * 4,
                                          .broadcast_context_count = 1,
-                                         .broadcast_context = {g->context},
+                                         .broadcast_context = {blt ? g->blt : g->context},
                                          .priv_drv_data = (uintptr_t)&header,
                                          .priv_drv_data_size = sizeof header};
    if (GPUP_CALL(g->fd, SUBMITCOMMAND, &submit) < 0) {
       perror("submit");
-      return -1;
+      return fail_hw(g);
    }
+   g->pending_node = node;
    g->pending = true;
    return 0;
+}
+
+static int submit_hw(struct gpu *g, unsigned words) {
+   return submit_on(g, words, g->node);
 }
 
 // The queue owns the batch and all its references until this fence passes.
@@ -220,16 +270,19 @@ static int complete_hw(struct gpu *g) {
       return -1;
    uint64_t value = g->done + 1;
    if (!wait_for(g->fence.info.monitored_fence.fence_cpu_virtual_address, value)) {
-      fprintf(stderr, "native-video fence failed (value=%llu)\n", *g->fence.info.monitored_fence.fence_cpu_virtual_address);
-      g->failed = true;
-      return -1;
+      __u64 seen = __atomic_load_n(g->fence.info.monitored_fence.fence_cpu_virtual_address, __ATOMIC_ACQUIRE);
+      fprintf(stderr, "native-video fence %s node=%u expected=%llu observed=%llu\n",
+              seen == UINT64_MAX ? "removed" : "timeout", g->pending_node,
+              (unsigned long long)value, seen);
+      return fail_hw(g);
    }
    __sync_synchronize();
    volatile uint32_t *r = (void *)(g->mem + (g->node ? VIDEO_MARKER : 4096));
    g->pending = false;
    if (r[-1] || r[0] != (uint32_t)value || r[1] != 0x13579bdfu || r[2]) {
-      g->failed = true;
-      return -1;
+      fprintf(stderr, "native-video marker mismatch node=%u expected=%u observed=%u\n",
+              g->pending_node, (unsigned)value, r[0]);
+      return fail_hw(g);
    }
    g->done = value;
    return 0;

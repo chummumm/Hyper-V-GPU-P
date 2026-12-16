@@ -55,6 +55,7 @@ static Status hevc_params(struct session *s, VABufferID *ids, int n) {
    return 0;
 }
 
+#include "hevc_crop.h"
 #include "hevc_batch.h"
 static Status hevc_end(V c, struct session *s) {
    struct hevc_request *r=&s->enc.req;
@@ -87,18 +88,40 @@ static Status hevc_end(V c, struct session *s) {
        (s->enc.count && sl->slice_type==0 && !sl->num_ref_idx_l0_active_minus1 &&
         !sl->num_ref_idx_l1_active_minus1 && sl->ref_pic_list0[0].picture_id==s->enc.previous &&
         sl->ref_pic_list1[0].picture_id==s->enc.previous));
+   bool extend=h==64;
+   if (extend && key) REQ(extend_sps(r,w,h,8));
    REQ(p->coded_buf && p->coded_buf<SLOTS);
    struct buffer *out=&s->b[p->coded_buf];
    REQ(out->data && out->type==VAEncCodedBufferType);
    if (!s->enc.hw) {
       const struct drm_state *drm=c->drm_state;
       REQ(drm && drm->fd>=0);
-      s->enc.hw=open_encoder(drm->fd,s->enc.width,s->enc.height,qp,120,true,s->enc.tenbit);
+      s->enc.hw=open_encoder(drm->fd,s->enc.width,extend?72:s->enc.height,qp,120,true,s->enc.tenbit);
       REQ(s->enc.hw);
    }
    struct gpup_encoder *e=s->enc.hw;
    const struct gpup_frame *f=&s->frames[s->enc.input];
-   const struct video_layout *layout=&s->views[s->enc.input].layout;
+   const struct video_view *view=&s->views[s->enc.input];
+   const struct video_layout *layout=&view->layout;
+   struct video_view larger;
+   if (extend) {
+      // Decoder surfaces can report their 16-pixel allocation. Clamp
+      // only for the extra border pass. Ordinary encodes use the SPS.
+      struct video_view visible=*view;
+      if (visible.width>w) visible.width=w;
+      REQ(w-visible.width<8 && visible.height==h);
+      if (!e->pad_hw) {
+         e->pad_hw=gpup_scale_open(((const struct drm_state *)c->drm_state)->fd);
+         REQ(e->pad_hw);
+      }
+      if (!e->padded.size)
+         REQ(!acquire_frame(e->pad_hw,&e->padded,e->surface,-1));
+      larger=(struct video_view){{e->w,80,e->pitch,e->uv*e->pitch,e->surface,s->enc.tenbit},
+                                 w,72};
+      REQ(!gpup_extend_planes(e->pad_hw,f->prime,&visible,e->padded.addr,&larger));
+      f=&e->padded;
+      layout=&larger.layout;
+   }
    REQ(!e->gpu.failed && f->size==e->surface && layout->pitch==e->pitch && layout->uv==e->uv*e->pitch);
    struct gpup_frame *input=get_image(&e->gpu,&e->cache,f->prime,f->size);
    REQ(input);

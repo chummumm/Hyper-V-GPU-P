@@ -3,6 +3,7 @@
 // our driver supplies memory, queues, completion and the DRM transport.
 #include "device.h"
 #include "shared.h"
+#include "copy.h"
 #include "transfer.h"
 #include "video_scale.h"
 #include <i915_drm.h>
@@ -258,7 +259,7 @@ static int caption_texture(struct render_context *ctx, const struct caption *c, 
 
 // Input is a completed decoder or VPP PRIME object. The output is a separate
 // Tile4 allocation on this render context, ready for a subsequent VA consumer.
-int gpup_scale_planes(struct gpu *g, int prime, const struct video_view *src, uintptr_t target,
+static int process_planes(struct gpu *g, bool extend, int prime, const struct video_view *src, uintptr_t target,
                       const struct video_view *dst, bool linear, bool pq, const struct caption *overlay) {
    if (g->failed || g->pending || g->span < SECOND_STATE + PQ_PROGRAM + 4096 ||
        (pq && (!src->layout.tenbit || dst->layout.tenbit || !linear)) ||
@@ -281,7 +282,7 @@ int gpup_scale_planes(struct gpu *g, int prime, const struct video_view *src, ui
       memset(state, 0, 4096);
       struct intel_bb b = {.handle=1, .devid=0x7d67, .batch_offset=(uintptr_t)state,
                            .source=in.addr.offset, .dest=out.addr.offset, .mem=state,
-                           .scale=true, .linear=linear, .p010_filter=linear && dst->layout.tenbit,
+                           .scale=!extend, .linear=linear, .p010_filter=linear && dst->layout.tenbit,
                            .uv=pq ? &uv : blend ? &layer : NULL};
       const uint32_t (*kernel)[4] = gen12p71_render_copy;
       unsigned bytes = sizeof gen12p71_render_copy;
@@ -303,6 +304,20 @@ int gpup_scale_planes(struct gpu *g, int prime, const struct video_view *src, ui
       return -1;
    ctx->completions++;
    return 0;
+}
+
+int gpup_extend_planes(struct gpu *g, int prime, const struct video_view *src, uintptr_t target,
+                       const struct video_view *dst) {
+   // Non-scaled coordinates continue beyond the input. Clamp the sampler
+   // to the final row instead of stretching the visible image.
+   if (dst->width < src->width || dst->height < src->height ||
+       dst->layout.tenbit != src->layout.tenbit) return -1;
+   return process_planes(g, true, prime, src, target, dst, false, false, &(struct caption){0});
+}
+
+int gpup_scale_planes(struct gpu *g, int prime, const struct video_view *src, uintptr_t target,
+                      const struct video_view *dst, bool linear, bool pq, const struct caption *overlay) {
+   return process_planes(g, false, prime, src, target, dst, linear, pq, overlay);
 }
 
 // Sample the same Tile4 GEM object from both planes. Only the separate
@@ -359,6 +374,12 @@ int gpup_transfer(struct gpu *g, uint32_t from, uint32_t to, uint32_t size) {
        (from < to + size && to < from + size))
       return -1;
    uintptr_t base = (uintptr_t)gpup_transfer_base(g);
+   // Both queues use the same device and heap. Each operation completes
+   // before this synchronous Vulkan queue can issue its next operation.
+   if (!g->blt.v && !create_queue(g, 2, &g->blt))
+      fprintf(stderr, "native-vk copy node=2\n");
+   if (g->blt.v)
+      return linear_copy(g, base + from, base + to, size);
    while (size) {
       unsigned pitch = size < 4096 ? size : 4096;
       unsigned rows = size / pitch < 256 ? size / pitch : 256;
@@ -414,3 +435,4 @@ int gpup_draw_rect(struct gpu *g, const struct gpup_rect *r) {
                    NULL, NULL, gen12p71_render_copy, sizeof(gen12p71_render_copy));
    return run_hw(g, b.pos / 4);
 }
+#include "compute.h"

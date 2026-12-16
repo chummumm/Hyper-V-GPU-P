@@ -19,6 +19,8 @@ struct video_view {
    struct video_layout layout;
    unsigned width, height;
 };
+int gpup_extend_planes(struct gpu *g, int prime, const struct video_view *src, uintptr_t target,
+                       const struct video_view *dst);
 struct gpu *gpup_scale_open(int fd);
 int gpup_scale_planes(struct gpu *g, int prime, const struct video_view *src, uintptr_t target,
                       const struct video_view *dst, bool linear, bool pq, const struct caption *overlay);

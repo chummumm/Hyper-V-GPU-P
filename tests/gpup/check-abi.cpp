@@ -32,7 +32,7 @@ int main() {
    if (!size || !translate)
       return 2;
    uint32_t ids[512]{};
-   for (unsigned node = 0; node < 2; node++) {
+   for (unsigned node = 0; node < 6; node++) {
       for (unsigned i = 0; i < 512; i++) {
          const uint32_t pid = i * 2654435761u;
          auto *id = i ? &ids[i] : nullptr;
@@ -41,11 +41,13 @@ int main() {
          TOKSTR__CREATECONTEXT_PVTDATA ctx{};
          ctx.ProcessID.setValue(pid);
          ctx.GpuVAContext.setValue(1);
-         ctx.IsMediaUsage.setValue(node);
-         ctx.UmdContextType.setValue(node ? UMD_MEDIA : UMD_OGL);
+         const bool media = node == 1 || node == 3 || node == 4;
+         const auto kind = media ? UMD_MEDIA : node == 5 ? UMD_OCL : UMD_OGL;
+         ctx.IsMediaUsage.setValue(media);
+         ctx.UmdContextType.setValue(kind);
          ctx.pHwContextId.setValue(id);
          TOKSTR_COMMAND_BUFFER_HEADER_REC hdr{};
-         hdr.UmdContextType.setValue(node ? UMD_MEDIA : UMD_OGL);
+         hdr.UmdContextType.setValue(kind);
          hdr.MonitorFenceVA.setValue(address);
          hdr.MonitorFenceValue.setValue(value);
          hdr.RequiresCoherency.setValue(1);

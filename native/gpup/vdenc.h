@@ -14,6 +14,8 @@ struct gpup_encoder {
    unsigned qp, gop, frame, idr, crop_right;
    bool bt709;
    struct import_cache cache;
+   struct gpu *pad_hw;
+   struct gpup_frame padded;
 };
 struct rbsp { unsigned bits; uint8_t data[128]; };
 
@@ -353,6 +355,10 @@ int gpup_encode_prime(struct gpup_encoder *e, int fd, unsigned size, unsigned pi
 int gpup_encode_close(struct gpup_encoder *e) {
    if (!e) return -1;
    int rc = clear_imports(&e->gpu, &e->cache);
+   if (e->pad_hw) {
+      rc |= release_frame(e->pad_hw, &e->padded);
+      rc |= gpup_3d_close(e->pad_hw);
+   }
    if (e->cache.imports)
       fprintf(stderr, "VDEnc imports=%llu hits=%llu evictions=%llu\n",
               (unsigned long long)e->cache.imports, (unsigned long long)e->cache.reuse,

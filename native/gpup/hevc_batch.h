@@ -11,6 +11,7 @@ static unsigned hevc_batch(struct gpup_encoder *e, uintptr_t input, const struct
    const VAEncSliceParameterBufferHEVC *sl=&r->slice;
    bool key=r->pic.pic_fields.bits.idr_pic_flag;
    unsigned w=r->seq.pic_width_in_luma_samples, h=r->seq.pic_height_in_luma_samples;
+   if (h==64) h=72; // Avoid single-row VDEnc stalls, see extend_sps().
    struct gpu *g=&e->gpu;
    unsigned slot=e->frame&1, depth=r->seq.seq_fields.bits.bit_depth_luma_minus8;
    uintptr_t base=(uintptr_t)g->mem, dpb=base+ENC_SOURCE+e->surface;
