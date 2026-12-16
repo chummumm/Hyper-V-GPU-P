@@ -19,9 +19,25 @@ flowchart LR
 - **浏览器**通过 `gpup-wayland` 启动离屏 Weston 会话。符合条件的 NV12/P010 解码表面可在 Mesa GL 中直接读取，省去视频帧搬回 CPU 再上传的步骤。
 - **Plex** 可在同一转码进程使用与其 libc ABI 匹配的 VA 和 Mesa 库。公开树包含驱动、接口适配和本地生成色调映射程序的工具。
 
+## 驱动由哪些部分组成
+
+同一块核显有两个内核模块。进程用 `dxgkrnl` 提交工作，用 `dxgdrm` 分配和共享 DRM 缓冲区。两者可以同时加载，单 GPU 配置下只需一个对应的 `renderD*` 节点。
+
+| 构建产物 | 职责 |
+| --- | --- |
+| `dxgkrnl.ko` | 提供 `/dev/dxg` 和 Hyper-V 通道。本仓库提供微软上游源码的补丁及 Debian 6.12 构建步骤 |
+| `dxgdrm.ko` | 提供 DRM 渲染节点和 PRIME 缓冲区 |
+| `libvulkan_dzn.so` | Mesa Dozen Vulkan 驱动 |
+| `libgallium-*.so` | 系统 OpenGL 和 VA-API 共用的 Gallium D3D12 驱动，GLX、EGL、VA 通过各自入口访问 |
+| 专用 VA-API 库 | 可选。按 Plex 等应用的运行库 ABI 单独构建视频驱动 |
+
+详见 [DXG 查询修复与内核模块构建](docs/DXG.zh-CN.md)。全局功能查询通过全局通道发送，特定可选探测的预期失败保留返回码并改用调试日志。
+
+## 源码目录
+
 | 目录 | 内容 |
 | --- | --- |
-| `kernel/` | `dxgdrm` 源码、用户态 ABI、DKMS 构建定义 |
+| `kernel/` | `dxgdrm` 源码、用户态 ABI、`dxgkrnl` 补丁及两个模块的 DKMS 定义 |
 | `mesa/` | 固定 Mesa 版本的补丁、HLSL 和本地 OpenCL 程序打包工具 |
 | `compat/` | Wayland/GBM、DRM 设备识别、libva 加载和服务进程适配 |
 | `scripts/` | 应用补丁、构建 Mesa、编译 Wayland 辅助库和重生成 DXIL |

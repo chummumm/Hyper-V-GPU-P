@@ -16,6 +16,15 @@ Intel Arrow Lake `8086:7D67`、Debian 13 x86-64、Linux 6.12、Windows 11 Hyper-
 
 5 次自然结束的转码退出码都是 0。9 次提前停止中有 2 次，Plex 发送 SIGKILL 时客机记录了 `-512`。这是内核等待被打断。其中一次随后不到一秒就成功开始了新的硬件转码。诊断时应把这类停止事件与设备移除、宿主 TDR 以及后续任务失败对照。较早的宿主日志曾记录媒体引擎故障。后续测试后的 Windows 日志覆盖不完整。
 
+## DXG 查询回归
+
+在 Debian 13、Linux `6.12.118+deb13-amd64` 上，用公开的构建脚本生成并签名安装 `dxgkrnl` 模块。加载 `2.0.3-gpup1` 后完成以下检查。
+
+- 全局统计扩展查询从 `-EINVAL` 变为成功，实测 `version=1 known=True enabled=True`。不同宿主的功能状态可以不同。
+- VA 初始化过程中 DX9、DX10、DX11 驱动名仍返回 `-EINVAL`，DX12 返回成功，`DXCoreWSLAttributes` 仍返回 `-ENOENT`。该组查询没有新增内核错误。
+- Chromium 重新打开了两个设备节点。独立的 Vulkan 枚举与 EGL 上下文均识别到 Intel 硬件。Dozen 运行时仍提示未通过 Vulkan 一致性认证。无窗口 EGL 探测时观察到 DRI2 初始化警告，最终渲染器为 D3D12 Intel。
+- 合成的 640×360 H.264 视频经 VA-API 硬编与硬解后取回 24 帧，采样点与输入一致。此项只覆盖短片，未重复此前的 Plex 长片或宿主稳定性测试。
+
 ## 适用条件
 
 - 视频快速缩放针对同格式 P010、符合对齐和同步条件的私有全画幅缩小。两轴比例从实际画幅计算，单轴最大 32:1。旋转、裁剪、放大、奇数尺寸或不兼容颜色处理使用原视频处理器。
@@ -25,4 +34,4 @@ Intel Arrow Lake `8086:7D67`、Debian 13 x86-64、Linux 6.12、Windows 11 Hyper-
 
 ## 公开源码构建验收
 
-从本文所列 Mesa 提交的干净归档应用补丁后，图形版产出了 Dozen Vulkan、Mesa EGL 和含 VA-API 入口的 Gallium 图形库，视频版产出了独立 VA-API 驱动。三份 HLSL 经 DXC 编译和 DXIL 验证，生成的头文件与部署版一致。公开版 `dxgdrm` 在 Ubuntu 7.0 内核头文件上通过模块编译，模块运行测试来自上述 Debian 6.12 部署。Wayland 辅助库、DXCore 适配库两种构建和 libva/DRM 源码修改均已复核。完整的运行时测试结果来自部署环境，公开版没有另行在宿主上执行 GPU 测试。
+从本文所列 Mesa 提交的干净归档应用补丁后，图形版产出了 Dozen Vulkan、Mesa EGL 和含 VA-API 入口的 Gallium 图形库，视频版产出了独立 VA-API 驱动。三份 HLSL 经 DXC 编译和 DXIL 验证，生成的头文件与部署版一致。公开版 `dxgdrm` 在 Ubuntu 7.0 内核头文件上通过模块编译，模块运行测试来自上述 Debian 6.12 部署。Wayland 辅助库、DXCore 适配库两种构建和 libva/DRM 源码修改均已复核。除上述 DXG 查询回归外，公开版构建与部署环境的完整运行时测试分别进行。

@@ -1,0 +1,68 @@
+--- a/dxgmodule.c
++++ b/dxgmodule.c
+@@ -27,6 +27,26 @@
+ 
+ #undef dev_fmt
+ #define dev_fmt(fmt)	"dxgk: " fmt
++
++/*
++ * GPU paravirtualization global DXGK channel
++ * {DDE9CBC0-5060-4436-9448-EA1254A5D177}
++ */
++#ifndef HV_GPUP_DXGK_GLOBAL_GUID
++#define HV_GPUP_DXGK_GLOBAL_GUID \
++	.guid = GUID_INIT(0xdde9cbc0, 0x5060, 0x4436, 0x94, 0x48, \
++			  0xea, 0x12, 0x54, 0xa5, 0xd1, 0x77)
++#endif
++
++/*
++ * GPU paravirtualization per virtual GPU DXGK channel
++ * {6E382D18-3336-4F4B-ACC4-2B7703D4DF4A}
++ */
++#ifndef HV_GPUP_DXGK_VGPU_GUID
++#define HV_GPUP_DXGK_VGPU_GUID \
++	.guid = GUID_INIT(0x6e382d18, 0x3336, 0x4f4b, 0xac, 0xc4, \
++			  0x2b, 0x77, 0x3, 0xd4, 0xdf, 0x4a)
++#endif
+ 
+ /*
+  * Interface from dxgglobal
+@@ -969,4 +989,4 @@
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("Microsoft Dxgkrnl virtual compute device Driver");
+-MODULE_VERSION("2.0.3");
++MODULE_VERSION("2.0.3-gpup1");
+--- a/dxgsyncfile.c
++++ b/dxgsyncfile.c
+@@ -459,8 +459,8 @@
+ 	syncpoint = to_syncpoint(fence);
+ 	if (syncpoint == 0)
+ 		return true;
+-	return __dma_fence_is_later(fence, syncpoint->fence_value,
+-		fence->seqno);
++	return __dma_fence_is_later(syncpoint->fence_value, fence->seqno,
++		fence->ops);
+ }
+ 
+ static bool dxgdmafence_enable_signaling(struct dma_fence *fence)
+--- a/dxgvmbus.c
++++ b/dxgvmbus.c
+@@ -685,7 +685,7 @@
+ 	struct dxgkvmb_command_createprocess *command;
+ 	struct dxgkvmb_command_createprocess_return result = { 0 };
+ 	struct dxgvmbusmsg msg;
+-	char s[WIN_MAX_PATH];
++	char s[TASK_COMM_LEN];
+ 	int i;
+ 	struct dxgglobal *dxgglobal = dxggbl();
+ 
+@@ -704,7 +704,7 @@
+ 	command->linux_process = 1;
+ 	s[0] = 0;
+ 	get_task_comm(s, current);
+-	for (i = 0; i < WIN_MAX_PATH; i++) {
++	for (i = 0; i < TASK_COMM_LEN; i++) {
+ 		command->process_name[i] = s[i];
+ 		if (s[i] == 0)
+ 			break;

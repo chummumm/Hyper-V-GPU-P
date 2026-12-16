@@ -1,0 +1,123 @@
+--- a/dxgkrnl.h
++++ b/dxgkrnl.h
+@@ -963,7 +963,8 @@
+ 				struct d3dkmthandle handle);
+ int dxgvmb_send_query_adapter_info(struct dxgprocess *process,
+ 				   struct dxgadapter *adapter,
+-				   struct d3dkmt_queryadapterinfo *args);
++				   struct d3dkmt_queryadapterinfo *args,
++				   bool *probe_miss);
+ int dxgvmb_send_submit_command_hwqueue(struct dxgprocess *process,
+ 				       struct dxgadapter *adapter,
+ 				       struct d3dkmt_submitcommandtohwqueue *a);
+--- a/dxgvmbus.c
++++ b/dxgvmbus.c
+@@ -22,6 +22,7 @@
+ #include <linux/vmalloc.h>
+ #include "dxgkrnl.h"
+ #include "dxgvmbus.h"
++#include "dxgquery.h"
+ 
+ #pragma GCC diagnostic ignored "-Warray-bounds"
+ 
+@@ -4223,11 +4224,13 @@
+ 
+ int dxgvmb_send_query_adapter_info(struct dxgprocess *process,
+ 				   struct dxgadapter *adapter,
+-				   struct d3dkmt_queryadapterinfo *args)
++				   struct d3dkmt_queryadapterinfo *args,
++				   bool *probe_miss)
+ {
+ 	struct dxgkvmb_command_queryadapterinfo *command;
+ 	u32 cmd_size = sizeof(*command) + args->private_data_size - 1;
+ 	int ret;
++	int optional_status;
+ 	u32 private_data_size;
+ 	void *private_data;
+ 	struct dxgvmbusmsg msg = {.hdr = NULL};
+@@ -4261,13 +4264,20 @@
+ 		private_data_size = command->private_data_size;
+ 	}
+ 
++	/* The reply overwrites the request. Inspect its kernel copy once. */
++	optional_status = dxg_optional_probe_status(args->type,
++						    command->private_data,
++						    args->private_data_size);
+ 	ret = dxgvmb_send_sync_msg(msg.channel, msg.hdr, msg.size,
+ 				   private_data, private_data_size);
+ 	if (ret < 0)
+ 		goto cleanup;
+ 
+ 	if (dxgglobal->vmbus_ver >= DXGK_VMBUS_INTERFACE_VERSION) {
+-		ret = ntstatus2int(*(struct ntstatus *)private_data);
++		struct ntstatus status = *(struct ntstatus *)private_data;
++
++		*probe_miss = optional_status && status.v == optional_status;
++		ret = ntstatus2int(status);
+ 		if (ret < 0)
+ 			goto cleanup;
+ 		private_data = (char *)private_data + sizeof(struct ntstatus);
+--- a/ioctl.c
++++ b/ioctl.c
+@@ -631,6 +631,7 @@
+ {
+ 	struct d3dkmt_queryadapterinfo args;
+ 	int ret;
++	bool probe_miss = false;
+ 	struct dxgadapter *adapter = NULL;
+ 
+ 	ret = copy_from_user(&args, inargs, sizeof(args));
+@@ -659,7 +660,8 @@
+ 	if (ret < 0)
+ 		goto cleanup;
+ 
+-	ret = dxgvmb_send_query_adapter_info(process, adapter, &args);
++	ret = dxgvmb_send_query_adapter_info(process, adapter, &args,
++					   &probe_miss);
+ 
+ 	dxgadapter_release_lock_shared(adapter);
+ 
+@@ -668,7 +670,11 @@
+ 	if (adapter)
+ 		kref_put(&adapter->adapter_kref, dxgadapter_release);
+ 
+-	DXG_TRACE_IOCTL_END(ret);
++	if (probe_miss)
++		dev_dbg(DXGDEV, "Optional adapter query %u returned %d\n",
++			args.type, ret);
++	else
++		DXG_TRACE_IOCTL_END(ret);
+ 	return ret;
+ }
+ 
+@@ -5941,6 +5947,16 @@
+ 		goto cleanup;
+ 	}
+ 
++	/* Global WDDM features use a null adapter handle. */
++	if (!args.adapter.v) {
++		ret = dxgglobal_acquire_channel_lock();
++		if (ret < 0)
++			goto cleanup;
++		ret = dxgvmb_send_is_feature_enabled(NULL, &args);
++		dxgglobal_release_channel_lock();
++		goto copy_result;
++	}
++
+ 	adapter = dxgprocess_adapter_by_handle(process, args.adapter);
+ 	if (adapter == NULL) {
+ 		ret = -EINVAL;
+@@ -5953,10 +5969,12 @@
+ 	adapter_locked = true;
+ 
+ 	ret = dxgvmb_send_is_feature_enabled(adapter, &args);
++copy_result:
+ 	if (ret)
+ 		goto cleanup;
+ 
+-	ret = copy_to_user(&uargs->result, &args.result, sizeof(args.result));
++	if (copy_to_user(&uargs->result, &args.result, sizeof(args.result)))
++		ret = -EFAULT;
+ 
+ cleanup:
+ 
