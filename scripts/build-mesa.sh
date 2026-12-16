@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if (( $# < 4 )); then
-    echo "Usage: $0 MESA_SOURCE BUILD_DIR PREFIX graphics|video [MESON_OPTIONS...]" >&2
+    echo "Usage: $0 MESA_SOURCE BUILD_DIR PREFIX unified|video [MESON_OPTIONS...]" >&2
     exit 2
 fi
 mesa_source=$1
@@ -19,9 +19,9 @@ common=(
 )
 drivers=()
 case "$variant" in
-    graphics)
+    unified|graphics)
         drivers=(-Dplatforms=x11 -Dglx=dri -Dglvnd=enabled -Degl=enabled
-                 -Dgbm=enabled -Dgallium-drivers=d3d12,softpipe
+                 -Dgbm=enabled '-Dgallium-drivers=d3d12,softpipe'
                  -Dvulkan-drivers=microsoft-experimental)
         ;;
     video)

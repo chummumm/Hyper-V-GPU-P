@@ -6,8 +6,9 @@
 
 ```mermaid
 flowchart LR
-    A["Linux 应用<br/>Vulkan / OpenGL / VA-API"] --> B["Mesa<br/>Dozen / Gallium D3D12"]
-    A --> C["dxgdrm<br/>DRM 渲染节点与 PRIME 缓冲区"]
+    A["Linux 应用"] -->|"Vulkan / OpenGL / VA-API"| B["一个 Mesa 系统驱动<br/>Dozen / Gallium D3D12"]
+    A -->|"libva / GBM"| C["dxgdrm<br/>DRM 渲染节点与 PRIME 缓冲区"]
+    B <-->|"共享缓冲区标识"| C
     B --> D["D3D12 / DXCore 用户态运行时"]
     D --> E["dxgkrnl /dev/dxg"]
     E --> F["Hyper-V GPU-P 与 Windows Intel 驱动"]
@@ -21,15 +22,19 @@ flowchart LR
 
 ## 驱动由哪些部分组成
 
-同一块核显有两个内核模块。进程用 `dxgkrnl` 提交工作，用 `dxgdrm` 分配和共享 DRM 缓冲区。两者可以同时加载，单 GPU 配置下只需一个对应的 `renderD*` 节点。
+系统上的 Vulkan、OpenGL 和 VA-API 可以加载同一个 `libgallium` 文件。Dozen 和 Gallium 共用 DXCore 工厂函数的加载逻辑，仍各自管理设备和队列。GLVND、Vulkan Loader 和 libva 保留各自的标准入口。
+
+应用调用图形或视频 API。D3D12 和 DXCore 在调用进程里打开 `/dev/dxg`，因此进程的文件描述符中会出现这个节点。应用无需自己实现 DXG 协议。Linux 侧的设备发现和帧共享还会用到 `/dev/dri/renderD*`。这两个节点职责独立，渲染命令无需先通过 DRM 再转发给 DXG。单 GPU 配置下通常只有一个对应的 DRM 渲染节点。
 
 | 构建产物 | 职责 |
 | --- | --- |
 | `dxgkrnl.ko` | 提供 `/dev/dxg` 和 Hyper-V 通道。本仓库提供微软上游源码的补丁及 Debian 6.12 构建步骤 |
 | `dxgdrm.ko` | 提供 DRM 渲染节点和 PRIME 缓冲区 |
-| `libvulkan_dzn.so` | Mesa Dozen Vulkan 驱动 |
-| `libgallium-*.so` | 系统 OpenGL 和 VA-API 共用的 Gallium D3D12 驱动，GLX、EGL、VA 通过各自入口访问 |
-| 专用 VA-API 库 | 可选。按 Plex 等应用的运行库 ABI 单独构建视频驱动 |
+| `libgallium-*.so` | 同时提供 Vulkan ICD、OpenGL DRI 和 VA-API。ICD 清单及 VA 驱动链接指向同一文件 |
+| `libgallium_drv_video.so` | 从同一源码树生成的无窗口视频库，适用于无法加载系统图形库的媒体运行环境 |
+| Wayland 和 DXCore 辅助库 | 管理进程内的共享纹理、同步和提交时的映射生命周期 |
+
+`unified` 是普通 Linux 应用使用的构建目标。使用独立 libc 的应用可能需要 `video` 目标。两者使用同一份编解码、缩放、字幕及同步代码。应用自己的运行库、进程内的上下文以及不同设备间的同步仍需分别处理。
 
 详见 [DXG 查询修复与内核模块构建](docs/DXG.zh-CN.md)。全局功能查询通过全局通道发送，特定可选探测的预期失败保留返回码并改用调试日志。
 

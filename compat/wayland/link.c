@@ -13,6 +13,8 @@
 #include <sys/inotify.h>
 #include <errno.h>
 void *take_fence(void*);
+void *retain_texture(void *);
+void release_texture(void *);
 void drop_fence(void*);
 int finish_read(void*,uint64_t);
 static uint64_t serial;
@@ -21,6 +23,7 @@ struct shared {
    uint64_t cookie,values[4];
    unsigned pending,failed,rgb,ten;
    void *fences[4];
+   void *texture, *sampled, *sampler;
    dev_t dev;
    ino_t ino;
    int dmabuf, nt, wd;
@@ -46,6 +49,8 @@ static void retire(int wd){
    if(getenv("BR_AUDIT")&&!live)fprintf(stderr,"BR released all tokens\n");
    pthread_mutex_unlock(&lock);
    for(int i=0;i<4&&s->fences[i];i++)drop_fence(s->fences[i]);
+   if(s->texture) release_texture(s->texture);
+   if(s->sampled) release_texture(s->sampled);
    close(s->nt);free(s);
 }
 static void *collect(void *unused){
@@ -140,6 +145,49 @@ static void *link_420(int nt,unsigned width,unsigned height,int *token,unsigned 
 }
 void *link_nv12(int nt,unsigned w,unsigned h,int *t){return link_420(nt,w,h,t,0);}
 void *link_p010(int nt,unsigned w,unsigned h,int *t){return link_420(nt,w,h,t,1);}
+/* The publisher still owns the PRIME token here. Retire drops our reference
+ * only after the last fd is gone. Each importer gets its own COM reference. */
+void bind_video_texture(void *link, void *texture)
+{
+   struct shared *s = link;
+   pthread_mutex_lock(&lock);
+   if (!broken && !s->rgb && !s->texture)
+      s->texture = retain_texture(texture);
+   pthread_mutex_unlock(&lock);
+}
+
+/* A different D3D12 device must open the shared handle once. Reuse its
+ * validated import for the other plane and subsequent views. Keep at most
+ * one consumer per token. A device mismatch always takes the fd path. */
+void remember_video_import(uint64_t cookie, void *device, void *texture)
+{
+   pthread_mutex_lock(&lock);
+   for (struct shared *s = head; s && !broken; s = s->next) {
+      if (s->cookie == cookie && !s->rgb && !s->sampled) {
+         s->sampled = retain_texture(texture);
+         s->sampler = device; /* kept alive by sampled */
+         break;
+      }
+   }
+   pthread_mutex_unlock(&lock);
+}
+
+void *acquire_video_texture(uint64_t cookie, void *device)
+{
+   void *texture = NULL;
+   pthread_mutex_lock(&lock);
+   for (struct shared *s = head; s && !broken; s = s->next) {
+      if (s->cookie != cookie || s->rgb)
+         continue;
+      void *candidate = s->sampler == device ? s->sampled : s->texture;
+      if (candidate)
+         texture = retain_texture(candidate);
+      break;
+   }
+   pthread_mutex_unlock(&lock);
+   return texture;
+}
+
 void unlink_nv12(void *arg){
    struct shared *s=arg;
    pthread_mutex_lock(&lock);

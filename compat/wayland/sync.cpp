@@ -9,6 +9,16 @@
 #include <dxguids/dxguids.h>
 using Microsoft::WRL::ComPtr;
 
+extern "C" void *retain_texture(void *ptr)
+{
+   static_cast<ID3D12Resource *>(ptr)->AddRef();
+   return ptr;
+}
+extern "C" void release_texture(void *ptr)
+{
+   static_cast<ID3D12Resource *>(ptr)->Release();
+}
+
 extern "C" void *take_fence(void *ptr){
  ((ID3D12Fence *)ptr)->AddRef();return ptr;
 }
