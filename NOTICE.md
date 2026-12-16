@@ -9,6 +9,8 @@
 ## Experimental native driver
 
 - The `kernel/gpup` changes use the pinned Microsoft kernel source listed above. The kernel code is GPL-2.0-only. The UAPI header includes the Linux syscall exception.
-- The native decoder uses Mesa's GFX125 command definitions and is based in part on the H.264 implementation in `src/intel/vulkan/genX_cmd_video.c`. See [Mesa notices](native/gpup/MESA-NOTICES.txt).
+- The native decoder uses Mesa's GFX125 command definitions and is based in part on the H.264 and HEVC implementations in `src/intel/vulkan/genX_cmd_video.c`. See [Mesa notices](native/gpup/MESA-NOTICES.txt).
 - The 3D bring-up code uses [IGT GPU Tools 2.0](https://gitlab.freedesktop.org/drm/igt-gpu-tools/-/tree/v2.0) render state and shader code at build time. See [IGT notices](native/gpup/IGT-NOTICES.txt). The Xe2 header is copyright © 2024 Intel Corporation, MIT.
 - The build uses headers from [compute-runtime](https://github.com/intel/compute-runtime/tree/26.44.40734.8) and [gmmlib](https://github.com/intel/gmmlib/tree/intel-gmmlib-22.10.2). The runtime requires the guest vendor's separate `libwsl_compute_helper.so`. No Windows driver or vendor runtime binaries are included.
+- The experimental transfer probe builds against the [Khronos Vulkan headers](https://github.com/KhronosGroup/Vulkan-Headers) in Mesa and uses the [Vulkan loader ICD interface](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md). The system loader is supplied separately.
+- The [Intel media-driver HEVC slice code](https://github.com/intel/media-driver/blob/intel-media-25.2.3/media_softlet/agnostic/common/codec/hal/dec/hevc/packet/decode_hevc_slice_packet.cpp) was consulted for reference. The native path does not load iHD.

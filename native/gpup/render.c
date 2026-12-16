@@ -3,7 +3,8 @@
 // our driver supplies memory, queues, completion and the DRM transport.
 #include "device.h"
 #include "shared.h"
-#include "render.h"
+#include "transfer.h"
+#include <sys/stat.h>
 #include <i915_drm.h>
 #include "gen9_render.h"
 #include "xe2_render.h"
@@ -80,10 +81,63 @@ static void intel_bb_emit_reloc(struct intel_bb *b,unsigned h,unsigned r,unsigne
 #include "igt-state.inc"
 
 
+// Only the dedicated render context imports external images. Keep one
+// open PRIME fd per cached binding, so the identity cannot be recycled.
+enum { CACHE_SLOTS = 8, FIRST_STATE = 8192, SECOND_STATE = 12288 };
+struct imported {
+   struct gpup_frame frame;
+   dev_t device;
+   ino_t inode;
+   uint64_t used;
+};
+struct render_context {
+   struct gpu gpu;
+   struct imported images[CACHE_SLOTS];
+   struct gpup_3d_stats stats;
+   uint64_t serial;
+};
+
+static struct gpup_frame *get_image(struct render_context *ctx, int prime, uint32_t size) {
+   struct stat st;
+   if (fstat(prime, &st) || st.st_size != size)
+      return NULL;
+   struct imported *slot = &ctx->images[0];
+   for (unsigned i = 0; i < CACHE_SLOTS; i++) {
+      struct imported *image = &ctx->images[i];
+      if (image->frame.size && image->device == st.st_dev && image->inode == st.st_ino) {
+         if (image->frame.size != size)
+            return NULL;
+         image->used = ++ctx->serial;
+         ctx->stats.reuse++;
+         return &image->frame;
+      }
+      if (image->used < slot->used)
+         slot = image;
+   }
+   struct gpup_frame fresh = {0};
+   if (acquire_frame(&ctx->gpu, &fresh, size, prime))
+      return NULL;
+   if (slot->frame.size) {
+      if (release_frame(&ctx->gpu, &slot->frame)) {
+         release_frame(&ctx->gpu, &fresh);
+         return NULL;
+      }
+      ctx->stats.evictions++;
+   }
+   *slot = (struct imported){.frame = fresh, .device = st.st_dev, .inode = st.st_ino,
+                             .used = ++ctx->serial};
+   ctx->stats.imports++;
+   return &slot->frame;
+}
+
+void gpup_3d_counters(struct gpu *g, struct gpup_3d_stats *out) {
+   *out = ((struct render_context *)g)->stats;
+}
+
 struct gpu *gpup_3d_open(int fd, uint32_t output_bytes) {
    if (output_bytes > 32 * 1024 * 1024)
       return NULL;
-   struct gpu *g = calloc(1, sizeof *g);
+   struct gpu *g = calloc(1, sizeof(struct render_context));
    if (!g)
       return NULL;
    g->fd = -1;
@@ -95,58 +149,123 @@ struct gpu *gpup_3d_open(int fd, uint32_t output_bytes) {
    return g;
 }
 int gpup_3d_close(struct gpu *g) {
-   int rc = shutdown_hw(g);
+   struct render_context *ctx = (struct render_context *)g;
+   int rc = g->pending ? complete_hw(g) : 0;
+   for (unsigned i = 0; i < CACHE_SLOTS; i++)
+      rc |= release_frame(g, &ctx->images[i].frame);
+   rc |= shutdown_hw(g);
    free(g);
    return rc;
 }
 int gpup_3d_queue(struct gpu *g) {
    return g->failed ? -1 : run_hw(g, 0);
 }
-static int blit(struct gpu *g, uintptr_t src, uintptr_t dst, unsigned pitch, unsigned bpp,
-                unsigned w, unsigned h, bool shape, bool triangle) {
-   memset(g->mem, 0, 4096);
-   struct intel_bb b = {.handle=1, .devid=0x7d67, .batch_offset=(uintptr_t)g->mem,
-                         .source=src, .dest=dst, .mem=g->mem, .triangle=triangle};
+enum source_layout { SHAPE, TILE_INPUT, LINEAR_INPUT };
+static unsigned emit_blit(uint8_t *state, uintptr_t src, uintptr_t dst, unsigned pitch, unsigned bpp,
+                unsigned w, unsigned h, enum source_layout layout, bool triangle) {
+   bool shape = layout == SHAPE;
+   memset(state, 0, 4096);
+   struct intel_bb b = {.handle=1, .devid=0x7d67, .batch_offset=(uintptr_t)state,
+                         .source=src, .dest=dst, .mem=state, .triangle=triangle};
    struct intel_buf in = {.width=w, .height=h, .handle=2, .bpp=bpp, .depth=bpp, .mocs_index=5,
                           .addr.offset=src, .surface[0].stride=pitch};
    struct intel_buf out = in;
-   if (!shape)
+   if (layout == TILE_INPUT)
       in.tiling = I915_TILING_Y; // On this platform IGT selects Tile4 for tiled mode 3.
    out.handle = 3;
    out.addr.offset = dst;
    unsigned from = shape ? 8 : 0, to = shape ? 16 : 0;
    _gen9_render_op(&b, &in, from, from, shape ? 96 : w, shape ? 64 : h, &out, to, to,
                    NULL, NULL, gen12p71_render_copy, sizeof(gen12p71_render_copy));
-   return run_hw(g, b.pos / 4);
+   return b.pos;
 }
 const uint32_t *gpup_3d_shape(struct gpu *g, const uint32_t *texture, uint32_t bg, bool triangle) {
-   if (!texture || g->failed || g->span < DEST + HEIGHT * ROW)
+   if (!texture || g->failed || g->pending || g->span < DEST + HEIGHT * ROW)
       return NULL;
    uint32_t *src = (void *)(g->mem + SOURCE), *dst = (void *)(g->mem + DEST);
    memcpy(src, texture, HEIGHT * ROW);
    for (unsigned i = 0; i < WIDTH * HEIGHT; i++)
       dst[i] = bg;
-   return blit(g, (uintptr_t)src, (uintptr_t)dst, ROW, 32, WIDTH, HEIGHT, true, triangle) ? NULL : dst;
+   unsigned bytes = emit_blit(g->mem, (uintptr_t)src, (uintptr_t)dst,
+                              ROW, 32, WIDTH, HEIGHT, SHAPE, triangle);
+   return run_hw(g, bytes / 4) ? NULL : dst;
 }
 
 // Sample the same Tile4 GEM object from both planes. Only the separate
 // 3D render target is read by the CPU for verification, never the input.
-const uint8_t *gpup_3d_sample(struct gpu *g, int prime, unsigned size, unsigned pitch,
+int gpup_3d_begin(struct gpu *g, int prime, unsigned size, unsigned pitch,
                                unsigned uv, unsigned width, unsigned height, bool p010) {
    // For P010 each 16-bit component is sampled as two UNORM bytes.
    // No color conversion or interpolation, so all ten bits survive.
    unsigned bytes = p010 ? 2 : 1;
-   if (prime < 0 || !width || !height || width > 3840 || height > 2160 || (width | height) & 1 ||
+   if (g->failed || g->pending || prime < 0 || !width || !height || width > 3840 || height > 2160 || (width | height) & 1 ||
        pitch != ((width * bytes + 127) & ~127u) || uv != pitch * ((height + 31) & ~31u) ||
        size < uv + pitch * ((height / 2 + 31) & ~31u) || size > g->span - DEST)
-      return NULL;
-   struct gpup_frame frame = {0};
-   if (acquire_frame(g, &frame, size, prime))
-      return NULL;
+      return -1;
+   struct render_context *ctx = (struct render_context *)g;
+   struct gpup_frame *frame = get_image(ctx, prime, size);
+   if (!frame)
+      return -1;
+
+   // Two independent state heaps. IGT encodes the heap base into SBA,
+   // binding table and vertex addresses. Copy command words only, never
+   // image bytes. Stall and flush the render target before the SBA change.
+   uint8_t *luma = g->mem + FIRST_STATE, *chroma = g->mem + SECOND_STATE;
    uintptr_t dst = (uintptr_t)g->mem + DEST;
-   int rc = blit(g, frame.addr, dst, pitch, 8 * bytes, width, height, false, false);
-   if (!rc)
-      rc = blit(g, frame.addr + uv, dst + uv, pitch, 16 * bytes, width / 2, height / 2, false, false);
-   rc |= release_frame(g, &frame);
-   return rc ? NULL : (void *)dst;
+   unsigned y = emit_blit(luma, frame->addr, dst, pitch, 8 * bytes, width, height, TILE_INPUT, false);
+   unsigned c = emit_blit(chroma, frame->addr + uv, dst + uv, pitch, 16 * bytes,
+                          width / 2, height / 2, TILE_INPUT, false);
+   const uint32_t stall[] = {0x7a000004u, (1u << 20) | (1u << 12), 0, 0, 0, 0};
+   unsigned len = y + sizeof stall + c;
+   if (len > 4000 || len % 4)
+      return -1;
+   memset(g->mem, 0, 4096);
+   memcpy(g->mem, luma, y);
+   memcpy(g->mem + y, stall, sizeof stall);
+   memcpy(g->mem + y + sizeof stall, chroma, c);
+   if (submit_hw(g, len / 4))
+      return -1;
+   ctx->stats.submitted++;
+   return 0;
+}
+
+const uint8_t *gpup_3d_finish(struct gpu *g) {
+   if (complete_hw(g))
+      return NULL;
+   ((struct render_context *)g)->stats.completions++;
+   return g->mem + DEST;
+}
+
+const uint8_t *gpup_3d_sample(struct gpu *g, int prime, unsigned size, unsigned pitch,
+                               unsigned uv, unsigned width, unsigned height, bool p010) {
+   if (gpup_3d_begin(g, prime, size, pitch, uv, width, height, p010))
+      return NULL;
+   return gpup_3d_finish(g);
+}
+
+// Use only the allocation after the batch, states, marker and scratch.
+uint8_t *gpup_transfer_base(struct gpu *g) { return g->mem + DEST; }
+uint64_t gpup_transfer_completed(struct gpu *g) { return g->done; }
+
+// A linear BGRA sample followed by the same BGRA store preserves the bytes.
+// Bound each dispatch to a 1024-pixel row and at most 256 rows.
+int gpup_transfer(struct gpu *g, uint32_t from, uint32_t to, uint32_t size) {
+   uint32_t capacity = g->span - DEST;
+   if (g->failed || g->pending || !size || (from | to | size) & 63 ||
+       size > capacity || from > capacity - size || to > capacity - size ||
+       (from < to + size && to < from + size))
+      return -1;
+   uintptr_t base = (uintptr_t)gpup_transfer_base(g);
+   while (size) {
+      unsigned pitch = size < 4096 ? size : 4096;
+      unsigned rows = size / pitch < 256 ? size / pitch : 256;
+      unsigned bytes = emit_blit(g->mem, base + from, base + to, pitch, 32,
+                                 pitch / 4, rows, LINEAR_INPUT, false);
+      if (run_hw(g, bytes / 4))
+         return -1;
+      size -= pitch * rows;
+      from += pitch * rows;
+      to += pitch * rows;
+   }
+   return 0;
 }

@@ -8,7 +8,7 @@ struct bounds {
 };
 static inline uint64_t combine_media_address(struct bounds *b, void *location, uint64_t a,
                                              uint32_t delta) {
-   assert((uintptr_t)location >= b->base && (uintptr_t)location < b->base + 4096);
+   assert((uintptr_t)location >= b->base && (uintptr_t)location < b->base + VIDEO_MARKER);
    bool ok = !a || (a >= b->base + UNIT && a < b->base + b->span);
    for (unsigned id = 1; !ok && id <= MAX_SURFACES; id++)
       ok = a == b->frames[id].addr;
@@ -21,7 +21,7 @@ static inline uint64_t combine_media_address(struct bounds *b, void *location, u
    do {                                                                                                 \
       struct GFX125_##cmd v = {GFX125_##cmd##_header};                                                  \
       __VA_ARGS__;                                                                                      \
-      assert(dw + GFX125_##cmd##_length <= storage + 1000);                                             \
+      assert(dw + GFX125_##cmd##_length <= storage + VIDEO_WORDS);                                             \
       GFX125_##cmd##_pack(&bounds, dw, &v);                                                             \
       dw += GFX125_##cmd##_length;                                                                      \
    } while (0)

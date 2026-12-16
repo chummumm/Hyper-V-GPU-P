@@ -27,10 +27,10 @@ extern int make_context(struct Converter *, void *, size_t, uint32_t *);
 extern int make_header(struct Converter *, void *, size_t, uint64_t, uint64_t);
 // One resident allocation: batch and completion marker, four row stores,
 // a bounded slice buffer and direct-MV storage. Pictures use separate GEM objects.
-enum { UNIT = 65536, INPUT = 5 * UNIT, POOL = INPUT + 32 * UNIT, MAX_SURFACES = 32 };
+enum { VIDEO_MARKER = 16384, VIDEO_WORDS = VIDEO_MARKER / 4 - 16, UNIT = 65536, INPUT = 5 * UNIT, POOL = INPUT + 32 * UNIT, MAX_SURFACES = 32 };
 struct gpu {
    struct Converter *converter;
-   bool failed;
+   bool failed, pending;
    unsigned node;
    int fd;
    struct d3dkmthandle adapter, dev, context, queue, alloc;
@@ -183,12 +183,14 @@ fail:
    shutdown_hw(g);
    return -1;
 }
-static int run_hw(struct gpu *g, unsigned words) {
-   uint64_t base = (uintptr_t)g->mem, target = base + 4096, value = g->done + 1;
+static int submit_hw(struct gpu *g, unsigned words) {
+   if (g->failed || g->pending)
+      return -1;
+   uint64_t base = (uintptr_t)g->mem, target = base + (g->node ? VIDEO_MARKER : 4096), value = g->done + 1;
    uint64_t header[128] = {};
    int cb = make_header(g->converter, header, sizeof header,
                         g->fence.info.monitored_fence.fence_gpu_virtual_address, value);
-   if (cb < 1 || words > 1000)
+   if (cb < 1 || words > (g->node ? VIDEO_WORDS : 1000))
       return -1;
    const uint32_t flush[8] = {0x13004003u,
                               (uint32_t)target,
@@ -216,15 +218,31 @@ static int run_hw(struct gpu *g, unsigned words) {
       perror("submit");
       return -1;
    }
+   g->pending = true;
+   return 0;
+}
+
+// The queue owns the batch and all its references until this fence passes.
+static int complete_hw(struct gpu *g) {
+   if (!g->pending || g->failed)
+      return -1;
+   uint64_t value = g->done + 1;
    if (!wait_for(g->fence.info.monitored_fence.fence_cpu_virtual_address, value)) {
       fputs("native-video fence failed\n", stderr);
       g->failed = true;
       return -1;
    }
    __sync_synchronize();
-   volatile uint32_t *r = (void *)(g->mem + 4096);
-   if (r[-1] || r[0] != flush[3] || r[1] != flush[4] || r[2])
+   volatile uint32_t *r = (void *)(g->mem + (g->node ? VIDEO_MARKER : 4096));
+   g->pending = false;
+   if (r[-1] || r[0] != (uint32_t)value || r[1] != 0x13579bdfu || r[2]) {
+      g->failed = true;
       return -1;
+   }
    g->done = value;
    return 0;
+}
+
+static int run_hw(struct gpu *g, unsigned words) {
+   return submit_hw(g, words) ? -1 : complete_hw(g);
 }

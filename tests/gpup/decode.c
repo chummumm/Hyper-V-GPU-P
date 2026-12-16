@@ -66,3 +66,12 @@ void end_decode(void) {
     avformat_close_input(&format);
     av_buffer_unref(&dev);
 }
+
+// Keep the current surface alive until the consumer acknowledges its fence.
+static AVFrame *held;
+int hold_frame(void) {
+    if (held || !frame || !frame->hw_frames_ctx) return -1;
+    held=av_frame_clone(frame);
+    return held ? 0 : -1;
+}
+void release_frame(void) { av_frame_free(&held); }

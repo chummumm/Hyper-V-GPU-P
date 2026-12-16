@@ -11,3 +11,13 @@ int gpup_3d_queue(struct gpu *g);
 const uint32_t *gpup_3d_shape(struct gpu *g, const uint32_t *texture, uint32_t bg, bool triangle);
 const uint8_t *gpup_3d_sample(struct gpu *g, int prime, unsigned size, unsigned pitch,
                                unsigned uv, unsigned width, unsigned height, bool p010);
+
+// At most one batch per context may be outstanding. The producer must
+// not reuse or overwrite a surface before gpup_3d_finish returns.
+int gpup_3d_begin(struct gpu *g, int prime, unsigned size, unsigned pitch,
+                  unsigned uv, unsigned width, unsigned height, bool p010);
+const uint8_t *gpup_3d_finish(struct gpu *g);
+struct gpup_3d_stats {
+   uint64_t imports, reuse, evictions, submitted, completions;
+};
+void gpup_3d_counters(struct gpu *g, struct gpup_3d_stats *out);

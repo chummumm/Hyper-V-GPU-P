@@ -4,7 +4,7 @@
 
 [English overview](docs/README.en.md) · [中文构建与使用说明](docs/BUILD.zh-CN.md) · [验证范围](docs/VALIDATION.zh-CN.md) · [许可证与上游来源](NOTICE.md)
 
-**原生实验驱动**　[单模块、视频与 3D 的实测范围及构建说明](docs/NATIVE.zh-CN.md)。该构建目标独立于下图的默认 Mesa 路径，尚未接入桌面图形 API。
+**原生实验驱动**　[单模块、H.264 与 HEVC Main 10 硬解、跨进程共享、离屏 3D 和 Vulkan 传输测试](docs/NATIVE.zh-CN.md)。该构建目标独立于下图的默认 Mesa 路径。Vulkan 目前仅供缓冲区复制测试，桌面应用请继续使用默认路径。
 
 ```mermaid
 flowchart LR

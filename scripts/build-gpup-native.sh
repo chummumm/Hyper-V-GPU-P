@@ -26,7 +26,8 @@ build va.o: cc $src/driver.c
 build context.o: cxx $src/context.cpp
 build gfx.o: cc $src/render.c
   extra = -Wno-unused-variable -Wno-unused-but-set-variable
-build gpup.so: link va.o context.o gfx.o | $src/exports.map
+build vk_probe.o: cc $src/vk_probe.c
+build gpup.so: link va.o context.o gfx.o vk_probe.o | $src/exports.map
 NINJA
 ninja -f build.ninja
 if [[ -e gpup_drv_video.so || -L gpup_drv_video.so ]]; then

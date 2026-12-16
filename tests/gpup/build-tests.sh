@@ -8,3 +8,5 @@ cd "$1"
 # The tested FFmpeg 7 libraries are loaded by share.py.
 "${CC:-cc}" -O2 -Wall -Werror -shared -fPIC -I"${AVINC:-/usr/include}" \
  -I"${VA:-/usr/include}" "$root/tests/gpup/decode.c" -o decode.so
+"${CC:-cc}" -O2 -Wall -Werror -isystem "$MESA/include" "$root/tests/gpup/vk-copy.c" \
+ -l:libvulkan.so.1 -o vk-copy

@@ -30,7 +30,7 @@ def pattern(fd, size, pitch, uv, w, h):
             fcntl.ioctl(fd, 0x40086200, struct.pack('Q', 6))  # DMA_BUF_SYNC_END|WRITE
     return digest.hexdigest()
 
-def main(w, h):
+def allocate(w, h):
     pitch = (w*2 + 127) & ~127
     uv = pitch * ((h+31) & ~31)
     size = (uv + pitch*((h//2+31) & ~31) + 65535) & ~65535
@@ -44,6 +44,10 @@ def main(w, h):
         fd = struct.unpack('IIi', prime)[2]
     finally:
         os.close(device)
+    return fd, size, pitch, uv, w, h
+
+def main(w, h):
+    fd, size, pitch, uv, w, h = allocate(w, h)
     try:
         expected = pattern(fd, size, pitch, uv, w, h)
         actual = render(fd, size, pitch, uv, w, h, 'p010')
