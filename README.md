@@ -4,9 +4,9 @@
 
 [下载发行包](https://github.com/chummumm/Hyper-V-GPU-P/releases/latest) · [安装与内核构建](docs/NATIVE.zh-CN.md) · [用户态构建与应用配置](docs/IRIS.zh-CN.md) · [验证结果和限制](docs/VALIDATION.zh-CN.md) · [English](docs/README.en.md)
 
-v0.6.0 在同一 VA 连接内共享解码、画面处理和编码的 GPU 映射。H.264 和 HEVC 最多可排队解码 4 帧。使用固定量化参数时，两者最多可排队编码 2 帧。重复上传同一张位图字幕时，驱动可以复用纹理。[工作方式](docs/NATIVE.zh-CN.md#视频流水线) · [实测结果与限制](docs/VALIDATION.zh-CN.md#v060-多帧队列与显存复用)
+v0.7.0 让 GPU 队列直接等待上一阶段写完当前帧。解码、画面处理和编码可以交叠执行，每个视频处理上下文最多保留两个任务。应用指定的画质和码率保持不变。[工作方式](docs/NATIVE.zh-CN.md#视频流水线) · [实测与限制](docs/VALIDATION.zh-CN.md#gpu-wait)
 
-从 v0.5.0 升级时，一起更新 `gpup.so` 和它的全部硬链接。保留 `gpup.ko`、应用和启动设置。当前[硬件后端](docs/BACKENDS.zh-CN.md)只支持 Intel `8086:7D67` 单适配器。
+升级时请更新 `gpup.ko`（DKMS 0.2.0）、`gpup.so` 和全部驱动硬链接。旧模块仍在运行时，新版用户态会自动使用 CPU 等待。当前[硬件后端](docs/BACKENDS.zh-CN.md)只支持 Intel `8086:7D67` 单适配器。
 
 驱动在这款核显上提供 Vulkan 1.2。VA-API 可在一次请求中组合裁剪、旋转、镜像、缩放、位深转换、HLG 或 HDR10 转 SDR 和位图字幕。独立工具 `gpup-video dolby-sdr` 还可利用单层 Dolby Vision 的动态元数据，已验证 Profile 8.1。[支持范围](docs/NATIVE.zh-CN.md#gpu-缩放和-hdr10-转-sdr) · [升级方法](docs/NATIVE.zh-CN.md#安装发行包)
 

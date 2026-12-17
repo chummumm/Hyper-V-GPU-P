@@ -8,18 +8,19 @@
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xJpf hyper-v-gpu-p-0.6.0-debian13-amd64.tar.xz
-cd hyper-v-gpu-p-0.6.0-debian13-amd64
+tar -xJpf hyper-v-gpu-p-0.7.0-debian13-amd64.tar.xz
+cd hyper-v-gpu-p-0.7.0-debian13-amd64
+sha256sum -c FILES.sha256
 uname -r
 ls modules
 ```
 
-2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.6.0 发行包里的内核模块仍使用 DKMS 版本 0.1.0，已安装该版本的客机只需更新用户态。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板默认关闭自动安装，更新内核时需为对应版本安装模块。
+2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.7.0 发行包里的内核模块使用 DKMS 版本 0.2.0。升级时也需要安装新版内核模块才能使用 GPU 队列等待。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板默认关闭自动安装，更新内核时需为对应版本安装模块。
 
 ```bash
-sudo cp -a --no-preserve=ownership src/gpup-0.1.0 /usr/src/
-sudo dkms add -m gpup -v 0.1.0
-sudo dkms install -m gpup -v 0.1.0 -k "$(uname -r)"
+sudo cp -a --no-preserve=ownership src/gpup-0.2.0 /usr/src/
+sudo dkms add -m gpup -v 0.2.0
+sudo dkms install -m gpup -v 0.2.0 -k "$(uname -r)"
 ```
 
 仅在内核版本完全匹配且允许加载未签名模块时，才可改用预编译模块。不要同时执行两种安装方法。
@@ -42,11 +43,18 @@ ls -l /dev/dri/
 gpup-video info
 ```
 
-从 v0.5.0 升级时，更新 `gpup.so` 和指向它的全部硬链接，包括使用中的 Plex 入口。内核模块、配套库、启动脚本与 ICD 清单保持原样。硬件支持范围和适配流程见[硬件后端](BACKENDS.zh-CN.md)。
+### 升级已有安装
 
-从 v0.3.0 升级时，只需更新驱动文件、全部硬链接和 `bin/gpup-video`，Vulkan 清单保持原样。
+先按第 2 步更新模块。`modinfo -F version gpup` 显示磁盘上的版本，`cat /sys/module/gpup/version` 显示当前加载的版本。内核仍运行 0.1.0 时，新版用户态继续使用 CPU 等待。等使用该设备的应用退出后再切换。若设备忙，请稍后再试，切勿强制卸载。
 
-从 v0.1.1 或 v0.2.0 升级时，保留已安装的内核模块和配套加载器。同步更新 `bin/gpup-video` 和 `lib/gpup_icd.json`。如果使用系统 ICD 清单，保留其库名，将 `api_version` 改为 `1.2.0`。先在目标文件系统内暂存并校验新 `gpup.so`，再为四个入口创建指向它的硬链接，逐个重命名替换旧入口。若已配置 Plex，同步替换服务库目录下的 `gpup_drv_video.so` 硬链接。不要向正在被映射的库文件原地写入数据。替换后检查各入口的设备号和 inode 一致。已经启动的进程继续使用旧映射，新启动的进程会加载新版。
+```bash
+sudo modprobe -r gpup && sudo modprobe gpup
+cat /sys/module/gpup/version  # 应为 0.2.0
+```
+
+从 v0.6.0 升级时，配套库、启动脚本和 ICD 清单不变。先在目标文件系统内暂存并校验新 `gpup.so`，为四个入口创建指向它的硬链接，再逐个重命名替换旧入口。若已配置 Plex，同步替换服务库目录下的 `gpup_drv_video.so` 硬链接。不要原地写入已被映射的文件。替换后检查各入口的设备号和 inode 一致。已启动的进程继续使用旧映射，新进程加载新版。
+
+更早版本还应核对 `bin/gpup-video`、`bin/gpup-wayland` 和 `lib/gpup_icd.json`。使用系统 ICD 清单时，保留库名，将 `api_version` 设为 `1.2.0`。硬件支持范围见[硬件后端](BACKENDS.zh-CN.md)。
 
 系统 Vulkan 清单、应用搜索路径和渲染验证见[部署与验证](IRIS.zh-CN.md#部署与验证)。发行包的 `musl/` 目录提供 Plex 所需的两份[接口库](#应用如何找到驱动)，其他运行依赖见 [Plex 配置](IRIS.zh-CN.md#plex)。不要将 `musl/` 里的文件复制到系统库目录。发行包不含 Plex、浏览器、FFmpeg 或宿主显卡软件。
 
@@ -57,9 +65,9 @@ gpup-video info
 ```bash
 export WSL_SRC=/path/to/WSL2-Linux-Kernel
 export BUILD="$PWD/build"
-scripts/prepare-gpup.sh "$WSL_SRC" "$BUILD/gpup-0.1.0"
-make -C "/lib/modules/$(uname -r)/build" M="$BUILD/gpup-0.1.0" modules
-modinfo "$BUILD/gpup-0.1.0/gpup.ko"
+scripts/prepare-gpup.sh "$WSL_SRC" "$BUILD/gpup-0.2.0"
+make -C "/lib/modules/$(uname -r)/build" M="$BUILD/gpup-0.2.0" modules
+modinfo "$BUILD/gpup-0.2.0/gpup.ko"
 ```
 
 用户态使用[统一构建入口](IRIS.zh-CN.md#构建)。构建需要 GCC 14 或兼容工具链、Ninja、Python 3、Mesa 生成工具所需的 Python 包、libdrm 与 libva 2.22 头文件。准备 [Mesa 和 IGT 2.0](../NOTICE.md) 源码以及 Intel IGC 2.43.9 中的 `iga64`。另需 [Intel ocloc 26.44.40734.8](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8) 和 IGC 2.43.9+23453 的 OpenCL 编译库。构建时组装像素着色器并编译计算程序。离线生成脚本校验整个计算内核的指令摘要，工具版本不匹配时停止构建。内置操作运行时无需组装器或编译器。应用提交的 OpenCL C 程序另需下文的运行时编译环境。IGT 使用 [Debian 上游归档](https://deb.debian.org/debian/pool/main/i/intel-gpu-tools/intel-gpu-tools_2.0.orig.tar.xz)，SHA-256 为 `ab060a2652509e3bbaeb19d8b227c3b063074c9a905a37508830360435d2bb8f`。状态生成脚本依赖该版本的函数布局。
@@ -89,19 +97,24 @@ modinfo "$BUILD/gpup-0.1.0/gpup.ko"
 | --- | --- | --- |
 | H.264、HEVC 解码 | 4 | 各任务独占命令和输入区，按同一个硬件队列的顺序更新参考画面 |
 | H.264、HEVC 编码 | 2 | 固定 QP，独立保存参数头、计数器和码流。HEVC 64 行补边以及需要逐帧码率反馈的模式保留单任务 |
-| AV1、VP9 编解码和各视频处理上下文 | 各 1 | 可与其他阶段处理不同帧 |
+| 每个视频处理上下文 | 2 | 两份独立的命令和状态区。覆盖仍在读取的字幕纹理前须同步 |
+| AV1、VP9 编解码 | 各 1 | 可与其他阶段处理不同帧 |
 
 队列深度表示允许同时等待完成的任务数。拖动时仍要从可用的随机访问点解码参考帧。驱动保留应用请求的固定 QP，画面复杂时片段可能很大。需要控制码率的应用可以在支持的编码模式下请求 CBR。
 
 同一字幕表面再次上传 BGRA 时，驱动比较有效行范围和像素。内容一致时保留版本号。透明度和预乘方式改变时，合成器仍会更新纹理。
 
-诊断时可设置 `GPUP_DECODE_DEPTH=1` 或 `2` 缩短解码队列，`GPUP_ENCODE_DEPTH=1` 关闭双帧编码，`GPUP_SEPARATE_DEVICES=1` 恢复各上下文独立创建设备。常规使用无需设置。跟踪中的 `depth` 表示待回收任务数峰值，`concurrent` 统计提交后前一任务尚未完成的采样，`resident` 统计编码器直接复用输入映射的次数。
+从 v0.7.0 起，解码到处理、处理到处理、输入到编码均可由 GPU 等待。仅对同一设备组中仍保有映射且未对外共享的内部画面生效。驱动找到最后写入该画面的任务，只等待这个任务的完成值，后续无关帧不会额外阻塞读取。已完成的画面直接检查结果，同一队列依靠执行顺序。旧模块缺少该能力或提交等待被拒绝时，驱动改由 CPU 同步。
+
+`GPUP_TRACE_PIPELINE=1` 输出的 `decode_vpp`、`vpp_vpp`、`to_encode` 统计三类已提交的 GPU 等待。`ready` 表示检查时生产者已完成，`cpu` 统计交接时仍需 CPU 等待的次数，`rejected` 统计被拒绝的等待，`vpp_depth` 是处理队列深度峰值。`cpu=0` 只描述这几类交接。各计数会随时序变化，不能据此推算 GPU 利用率。
+
+诊断时可用 `GPUP_CPU_WAIT=1` 单独改回 CPU 等待，用 `GPUP_VPP_DEPTH=1` 将处理队列限制为一个任务，或用 `GPUP_SERIAL_VIDEO=1` 进行串行对照。测试结束后取消设置。另可设置 `GPUP_DECODE_DEPTH=1` 或 `2` 缩短解码队列，`GPUP_ENCODE_DEPTH=1` 关闭双帧编码，`GPUP_SEPARATE_DEVICES=1` 恢复各上下文独立创建设备。常规使用无需设置。跟踪中的 `depth` 表示待回收任务数峰值，`concurrent` 统计提交后前一任务尚未完成的采样，`resident` 统计编码器直接复用输入映射的次数。
 
 - [驱动](../native/gpup/va_pipeline.h)在使用输入前检查生产者，在覆盖、导出、释放或显式同步表面前也检查仍在读取它的任务。关闭上下文时等待各阶段完成。外部导入或已经导出的画面仍在交接点同步。遇到设备丢失、超时或完成标记错误时，驱动报告失败并丢弃失效的编码参考状态。
 - `vaQuerySurfaceStatus` 可以查询画面是否就绪。`vaSyncBuffer` 和 `vaSyncSurface2` 以零超时轮询时，未就绪返回超时，调用方可稍后重试。应用每帧立即取回输出或复用同一张画面时，重叠机会会减少。
 - `gpup-video` 使用 `-async_depth 2`，让 FFmpeg 同时保留两个编码任务。此前版本的默认值为 1。客户端自行启动 FFmpeg 时需要自行设置队列深度。Plex 和 Chromium 的应用选项维持原样。
 - 临时设置 `GPUP_TRACE_PIPELINE=1`，退出时可见延后取结果的各阶段提交计数。`paired` 和 `triple` 分别统计采样时至少两个和三个阶段的 GPU 完成标记尚未到达的次数。每次延后取结果时采样一次。同一帧可能涉及多次采样，计数不能换算为帧数、引擎占用率或物理执行时间。设置 `GPUP_SERIAL_VIDEO=1` 可在单次测试中切回逐阶段等待，做完对照后取消该环境变量。
-- 依赖检查使用客机可读的 WDDM 完成标记。遇到尚未完成的依赖时，CPU 仍需等待。驱动保留应用分别提交的滤镜边界。
+- 各滤镜仍由应用分别提交。取码流、队列满时回收槽位、资源复用、外部共享、特殊补边和关闭上下文时仍可能需要 CPU 等待。GPU 排序后，驱动仍须校验上游任务的完成标记，校验失败时不交付依赖该帧的码流。
 
 ## 应用如何找到驱动
 
@@ -125,7 +138,7 @@ bash scripts/build-gpup-compat.sh "$PWD/gpup-compat"
 
 当前编码器限定为 128×64 至 3840×2160、偶数宽高、4:2:0、64×64 CTU、单切片、CQP 10–51、AVBR 或 CBR。使用 `-bf 0`，FFmpeg 把预测帧写成低延迟 GPB。两个参考列表都指向上一帧，不依赖未来画面。已测过 QP 15、16、24 和 GOP 1 到 120 的部分组合。尚未实现多参考、分块和帧重排序。CBR 使用逐帧反馈，在允许填充且有足够空间时追加 HEVC FD_NUT。短片平均码率不能保证每个分片都命中目标。
 
-对未导出、由驱动内部视频处理产生的 HEVC CQP 输入，编码队列最多保留一帧正在执行的任务。下一帧的缩放或字幕合成可以同时进行。在读取码流、复用输入、提交下一次编码或释放资源前，驱动会检查完成信号。外部共享表面、64 行补边和依赖码率反馈的编码保持同步。
+对于可直接复用映射的内部 HEVC CQP 输入，编码队列最多保留两个任务。下一帧的缩放或字幕合成可以同时进行。64 行补边使用单独的渲染设备，依赖码率反馈的编码需要先读取前一帧的结果。
 
 ## AV1 硬编码与回读
 
