@@ -6,7 +6,7 @@ Iris 为 GPU-P 着色器指令在分配末尾保留额外的零页，并按映�
 
 ## FFmpeg 与播放测试
 
-Debian 13 的 FFmpeg 7.1.6 可以直接使用原生 VA 驱动。也可以在空目录中用 [精简构建脚本](../scripts/build-gpup-ffmpeg.sh) 指定解开的 FFmpeg 7.1.6 源码目录。需要 GCC 14、make、pkg-config 和 libva 开发文件。把生成的 ffmpeg 与 vainfo 放在 `/opt/gpup/video`，或通过 `GPUP_TOOLS` 指定目录。脚本仅构建工具，不自动安装。
+Debian 13 的 FFmpeg 7.1.6 可以直接使用原生 VA 驱动。也可以在空目录中用 [精简构建脚本](../scripts/build-gpup-ffmpeg.sh) 指定解开的 FFmpeg 7.1.6 源码目录。需要 GCC 14、make、pkg-config 和 libva 开发文件。把生成的 ffmpeg 与 vainfo 放在 `/opt/gpup/video`，或通过 `GPUP_TOOLS` 指定目录。脚本仅构建工具，不自动安装。精简版只提供常规编解码功能。[两种 SDR 转换命令](NATIVE.zh-CN.md#gpu-缩放和-hdr10-转-sdr)使用完整的 FFmpeg 和 ffprobe。
 
 在磁盘上的测试目录中执行 [回读测试](../tests/gpup/media-roundtrip.sh)，传入至少 24 帧的 1280×720 AVC 文件。可用 `FFMPEG` 指定硬件测试程序，用 `REF` 指定有相应软件解码器的 FFmpeg。两者默认使用系统 ffmpeg。程序会比较回读字节和预期长度。
 
@@ -29,7 +29,7 @@ gpup-video decode10 output10.mp4 frame-data.p010
 
 Iris 和 ANV 用同一个 WDDM 后端把 GEM 对象绑定到指定的 GPU 虚拟地址，提交到 GPU-P，等待宿主完成后再更新 DRM 同步对象。内核保留一个渲染节点和 `cardN`。
 
-- 当前 Vulkan 后端提供一条渲染队列，面向 Vulkan 1.1 应用。GPU-P 没有 ANV 需要的稀疏空页映射。驱动给命令缓冲区额外分配已映射的预取空间，向应用报告的可写长度保持不变。稀疏绑定、导入用户指针和性能查询不受支持。单次分配上限 256 MiB。
+- 当前 Vulkan 后端提供一条渲染队列，在目标核显上提供 Vulkan 1.2。ANV 检查时间线信号量、主机重置查询池等功能，检查未通过时仍报告 1.1。具体条件见 [Mesa 补丁](../mesa/iris/mesa-26.3.2.patch)。GPU-P 没有 ANV 需要的稀疏空页映射。驱动给命令缓冲区额外分配已映射的预取空间，向应用报告的可写长度保持不变。稀疏绑定、导入用户指针和性能查询不受支持。单次分配上限 256 MiB。
 - 在 Wayland 下，Vulkan WSI 将线性 DMA-BUF 交给合成器。交换链可能包含 GPU 内部的复制。提交后同步等待限制了并行度。未验证 Vulkan 一致性、任意游戏、X11 呈现或完整桌面。
 - 接口没有提供 i915 的 HWCONFIG 表。当前仅为这款设备指定拓扑和实测可用的 192 KiB URB 预算。768 KiB 离线占位值曾引发浏览器绘制超时。关闭 CCS 压缩和辅助页表。
 - Iris 停用后台预编译、磁盘着色器缓存和线程化上下文。没有编译队列时忽略调整线程数的请求。文件描述符比较使用 Mesa 的 KCMP_FILE 路径，避免 Chromium 沙箱不接受的 F_DUPFD_QUERY。无需修改浏览器或关闭沙箱。
@@ -65,7 +65,7 @@ gpup-wayland tests/gpup/check-stack.sh
 gpup-wayland chromium
 ```
 
-[检查脚本](../tests/gpup/check-stack.sh)验证硬链接、ICD 目标、核显名称和 Mesa 版本，再用 vkcube 绘制多个分辨率。可依次传入库目录、ICD 路径和媒体库目录。[gpup-video](../scripts/gpup-video) 优先从 `/opt/gpup/video` 调用带有 VA-API 支持的 `ffmpeg` 和 `vainfo`，目录不存在时使用 `/usr/bin`。也可将 `GPUP_TOOLS` 指向它们所在的目录。
+[检查脚本](../tests/gpup/check-stack.sh)验证硬链接、ICD 目标、核显名称、Vulkan 1.2 和 Mesa 版本，再用 vkcube 绘制多个分辨率。可依次传入库目录、ICD 路径和媒体库目录。[gpup-video](../scripts/gpup-video) 优先从 `/opt/gpup/video` 调用带有 VA-API 支持的 `ffmpeg` 和 `vainfo`，目录不存在时使用 `/usr/bin`。也可将 `GPUP_TOOLS` 指向它们所在的目录。
 
 ### 系统 Vulkan 清单
 
@@ -78,7 +78,7 @@ Chromium 的 [Linux GPU 进程](https://github.com/chromium/chromium/blob/main/c
   "file_format_version": "1.0.0",
   "ICD": {
     "library_path": "libgallium-26.3.2.so",
-    "api_version": "1.1.0"
+    "api_version": "1.2.0"
   }
 }
 ```
@@ -90,6 +90,8 @@ gpup-wayland tests/gpup/check-stack.sh /opt/gpup/lib /etc/vulkan/icd.d/intel_icd
 ```
 
 ### Plex
+
+自带转码器通过 `scale_vaapi` 显式请求有限范围 BT.709 时，驱动可将 HLG 或 PQ 转为 SDR。实测版本不含 `libplacebo`，处理 Dolby Vision Profile 8.1 时只使用兼容的 HDR10 基础层。它不会自动调用 `gpup-video`。正式点播的处理路径由服务器与客户端协商决定。
 
 Plex 的 musl 服务与系统 glibc 使用同一个 GPU 驱动。按[媒体环境说明](NATIVE.zh-CN.md#应用如何找到驱动)准备服务专用的 libva 和 libdrm。把 `/opt/gpup/lib/gpup.so` 硬链接到服务库目录的 `gpup_drv_video.so`，仅在服务中优先搜索该目录，并启用 `GPUP_MEDIA_ICD=1`。媒体库文件仍按常规方式提供。没有驱动挂载、转码代理或对 Plex 文件的修改。
 

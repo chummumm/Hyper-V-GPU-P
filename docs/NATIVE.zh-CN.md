@@ -8,13 +8,13 @@
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xJpf hyper-v-gpu-p-0.2.0-debian13-amd64.tar.xz
-cd hyper-v-gpu-p-0.2.0-debian13-amd64
+tar -xJpf hyper-v-gpu-p-0.3.0-debian13-amd64.tar.xz
+cd hyper-v-gpu-p-0.3.0-debian13-amd64
 uname -r
 ls modules
 ```
 
-2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.2.0 发行包里的内核模块仍使用 DKMS 版本 0.1.0，已安装该版本的客机只需更新用户态。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板默认关闭自动安装，更新内核时需为对应版本安装模块。
+2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.3.0 发行包里的内核模块仍使用 DKMS 版本 0.1.0，已安装该版本的客机只需更新用户态。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板默认关闭自动安装，更新内核时需为对应版本安装模块。
 
 ```bash
 sudo cp -a --no-preserve=ownership src/gpup-0.1.0 /usr/src/
@@ -42,7 +42,7 @@ ls -l /dev/dri/
 gpup-video info
 ```
 
-从 v0.1.1 升级时，内核、配套加载器和启动方法均未变化。可以只替换用户态驱动。先在目标文件系统内暂存并校验新 `gpup.so`，再为四个入口创建指向它的硬链接，逐个重命名替换旧入口。若已配置 Plex，同步替换服务库目录下的 `gpup_drv_video.so` 硬链接。不要向正在被映射的库文件原地写入数据。替换后检查各入口的设备号和 inode 一致。已经启动的进程继续使用旧映射，新启动的进程会加载新版。
+从 v0.1.1 或 v0.2.0 升级时，保留已安装的内核模块和配套加载器。同步更新 `bin/gpup-video` 和 `lib/gpup_icd.json`。如果使用系统 ICD 清单，保留其库名，将 `api_version` 改为 `1.2.0`。先在目标文件系统内暂存并校验新 `gpup.so`，再为四个入口创建指向它的硬链接，逐个重命名替换旧入口。若已配置 Plex，同步替换服务库目录下的 `gpup_drv_video.so` 硬链接。不要向正在被映射的库文件原地写入数据。替换后检查各入口的设备号和 inode 一致。已经启动的进程继续使用旧映射，新启动的进程会加载新版。
 
 系统 Vulkan 清单、应用搜索路径和渲染验证见[部署与验证](IRIS.zh-CN.md#部署与验证)。发行包的 `musl/` 目录提供 Plex 所需的两份[接口库](#应用如何找到驱动)，其他运行依赖见 [Plex 配置](IRIS.zh-CN.md#plex)。不要将 `musl/` 里的文件复制到系统库目录。发行包不含 Plex、浏览器、FFmpeg 或宿主显卡软件。
 
@@ -120,16 +120,32 @@ bash scripts/build-gpup-compat.sh "$PWD/gpup-compat"
 | NV12 与普通 P010 | 可双向转换，8 位码值 16 对应 10 位码值 64。写回 P010 时低六位为零。普通位深转换不改变传递函数 |
 | BT.601 与 BT.709 矩阵 | 有限范围、相同原色与传递函数。显式提供矩阵系数 5 或 6 与 1，双向转换 |
 | 有限范围 HDR10 转 BT.709 | 输入为显式标记的 P010、BT.2020 非恒定亮度、PQ。显式请求有限范围 BT.709 输出，可选 NV12 或 P010。可同时缩放和叠字幕 |
+| 有限范围 HLG 转 BT.709 | 输入同上，传递函数为 HLG。用 `scale_vaapi` 请求 BT.709，勿传入 HDR10 专用的元数据滤镜 |
 
-[像素着色器](../native/gpup/prepare-pq.py) 按 ST 2084 还原光强，在线性空间转换原色，再以最亮分量为基准压缩高光。目标为 100 尼特、理想黑位、显示伽马 2.4。算法采用固定曲线和居中采样。它没有利用动态元数据、母版峰值或环境光信息。暂不支持 HLG 转 SDR、Dolby Vision 动态映射或全范围 HDR。对声明为 PQ 但未请求转换的 NV12 输出返回错误。缺失色彩信息时无法自动辨认 HDR。
+[像素着色器](../native/gpup/prepare-pq.py)分别按 PQ 或 [BT.2100 HLG](https://www.itu.int/rec/R-REC-BT.2100/en) 还原光强。HLG 使用 1000 尼特参考显示器和 1.2 系统伽马。两者在线性空间转换原色，按最亮分量压缩高光。目标为 100 尼特、理想黑位、显示伽马 2.4。VA 路径采用固定曲线和居中采样，未利用动态元数据、母版峰值或环境光信息。全范围 HDR 尚未支持。未请求转换时，PQ 或 HLG 画面只能保留在 P010，驱动拒绝直接写为 NV12。
+
+### 转成 SDR 视频
+
+在 Debian 13 上安装完整的 `ffmpeg` 软件包和 `vainfo`。下面两条命令默认从 `/usr/bin` 加载 FFmpeg 和 ffprobe。其他安装位置可用 `GPUP_SDR_TOOLS` 指定。输出为有限范围 BT.709 H.264，复制首条音轨，省略宽度时保留原尺寸。输入必须为本地文件，输出须为新的 MKV 或 MP4。
+
+```bash
+gpup-video sdr input-hlg.mkv output-sdr.mkv 1920
+gpup-video dolby-sdr input-dv.mkv output-dv-sdr.mkv 1920
+```
+
+- `sdr` 要求明确的 BT.2020 非恒定亮度、有限范围和 HLG 或 PQ 标记。GPU 完成解码、转色、缩放和硬编码。工具在封装前删除已失效的 HDR 帧元数据。普通 SDR 片源应使用 `gpup-video transcode h264`。
+- `dolby-sdr` 使用 [FFmpeg libplacebo](https://ffmpeg.org/ffmpeg-filters.html#libplacebo) 和 Vulkan。工具先用 ffprobe 检查前 12 个视频包，要求容器声明单层 Profile 5 或 8，含 RPU，且解码器能解析出 Dolby Vision 元数据。只有 [Profile 8.1](https://ott.dolby.com/OnDelKits/Dolby_Vision_Online_Delivery_Kit/v1/Documentation/Specs/Visio_Profiles/help_files/topics/c_dovi_profiles_public.html) 做过实片验证。Profile 5 和 8.4 未验证，含增强层的 Profile 7 会被拒绝。部分片源开头缺少可解析的 RPU，也会被拒绝。
+- 动态路径把 VA 解码面导入派生的 Vulkan 设备。libplacebo 处理后的画面通过一次 GPU 计算写入 VA 编码面，主转码链无需把视频帧下载到 CPU。检测阶段会短暂解码输入。独立工具不改变 Plex 的滤镜选择。
+
+VA 写入导出仅面向独立可写的编码输入池。使用 DRM PRIME 2、`VA_EXPORT_SURFACE_WRITE_ONLY` 和 `VA_EXPORT_SURFACE_SEPARATE_LAYERS`。外部生产者负责在 VA 读取前同步写入。不能将已有解码参考帧、活动的视频处理目标或外部分配的表面改作此类输入池。
 
 ## 位图字幕与 HDR
 
 同一个 VA 连接允许三个视频处理上下文，支持把转色、缩放和字幕叠加分开执行。额外图像槽只在使用时分配像素存储。直接指定 `tonemap_vaapi`、`scale_vaapi` 和可选的 `overlay_vaapi`，四部 HDR10 片源分别开关 PGS 字幕共 768 帧通过独立解码。服务器自动点播仍可能使用 CPU 转色。
 
-`overlay_vaapi` 支持将全画幅 BGRA 字幕叠加到有限范围的 BT.601、BT.709 或 HDR10 P010 视频上。字幕使用输出画面的色彩空间。没有颜色标记的普通 SDR 视频默认按 BT.709 混合。保留 HDR10 时，应用需明确标出 BT.2020 原色、非恒定亮度矩阵、PQ 曲线和有限范围。GPU 按伽马 2.2 和 203 尼特参考白转换字幕颜色，在 PQ 编码值上按透明度混合。驱动上传字幕时跳过上下两端的空白行，并清除上一张字幕留下的像素。主视频帧可留在 GPU 上继续编码。
+`overlay_vaapi` 支持将全画幅 BGRA 字幕叠加到有限范围的 BT.601、BT.709、HDR10 或 HLG P010 视频上。字幕使用输出画面的色彩空间。没有颜色标记的普通 SDR 视频默认按 BT.709 混合。保留 HDR10 或 HLG 时，应用需明确标出 BT.2020 原色、非恒定亮度矩阵、相应的 PQ 或 HLG 曲线和有限范围。GPU 按伽马 2.2 和 203 尼特参考白转换字幕颜色，在相应的 HDR 编码值上按透明度混合。驱动上传字幕时跳过上下两端的空白行，并清除上一张字幕留下的像素。主视频帧可留在 GPU 上继续编码。
 
-画布从左上角铺满目标，暂不支持任意位置的输出矩形、文字排版、HLG 字幕合成或跨设备输入。字幕和视频的显示宽高比不同时，应先按片源准备合适的画布，避免字形变形。
+画布从左上角铺满目标，暂不支持任意位置的输出矩形、文字排版或跨设备输入。字幕和视频的显示宽高比不同时，应先按片源准备合适的画布，避免字形变形。
 
 [字幕回归测试](../tests/gpup/verify-overlay.sh)会检查 NV12 和 P010 的透明区域、字幕移动后旧区域的清除、P010 低六位及 HDR 字幕颜色。它还会比较 HEVC 在 `async_depth` 为 1、2 和 4 时的输出。
 

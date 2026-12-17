@@ -4,7 +4,7 @@
 
 [下载发行包](https://github.com/chummumm/Hyper-V-GPU-P/releases/latest) · [安装与内核构建](docs/NATIVE.zh-CN.md) · [用户态构建与应用配置](docs/IRIS.zh-CN.md) · [验证结果和限制](docs/VALIDATION.zh-CN.md) · [English](docs/README.en.md)
 
-v0.2.0 支持在一次 VA-API 视频处理请求中组合裁剪、旋转、镜像、缩放、位深转换、HDR10 转 SDR 和位图字幕。处理方式由画面参数决定。[支持范围](docs/NATIVE.zh-CN.md#gpu-缩放和-hdr10-转-sdr) · [升级方法](docs/NATIVE.zh-CN.md#安装发行包)
+v0.3.0 在这款核显上提供 Vulkan 1.2。VA-API 可在一次请求中组合裁剪、旋转、镜像、缩放、位深转换、HLG 或 HDR10 转 SDR 和位图字幕。独立工具 `gpup-video dolby-sdr` 还可利用单层 Dolby Vision 的动态元数据，已验证 Profile 8.1。[支持范围](docs/NATIVE.zh-CN.md#gpu-缩放和-hdr10-转-sdr) · [升级方法](docs/NATIVE.zh-CN.md#安装发行包)
 
 ## 驱动结构
 
@@ -24,6 +24,6 @@ v0.2.0 支持在一次 VA-API 视频处理请求中组合裁剪、旋转、镜�
 
 v0.1.1 起支持部分 OpenCL C 程序。升级使用 OpenCL 转色的服务前，请按[编译器配置](docs/NATIVE.zh-CN.md#opencl-与视频帧共享)准备 Intel ocloc 和 IGC。
 
-这是面向特定硬件的实验驱动。宿主显卡驱动变化可能影响命令提交。Vulkan 面向 1.1 应用，未做一致性认证。纯无头 Chromium 的能力取决于浏览器构建，WebGPU Core 已在离屏 Wayland 下验证。
+这是面向特定硬件的实验驱动。宿主显卡驱动变化可能影响命令提交。Vulkan 1.2 未做一致性认证。纯无头 Chromium 的能力取决于浏览器构建，WebGPU Core 已在离屏 Wayland 下验证。
 
 许可证和上游来源见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE.md)。
