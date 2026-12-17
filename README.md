@@ -4,7 +4,9 @@
 
 [下载发行包](https://github.com/chummumm/Hyper-V-GPU-P/releases/latest) · [安装与内核构建](docs/NATIVE.zh-CN.md) · [用户态构建与应用配置](docs/IRIS.zh-CN.md) · [验证结果和限制](docs/VALIDATION.zh-CN.md) · [English](docs/README.en.md)
 
-v0.4.0 允许解码、画面处理和硬件编码同时处理不同帧，覆盖 H.264、HEVC、AV1 和 VP9。驱动在读写依赖、复用显存和取码流时检查完成状态。已安装 v0.3.0 的客机只需升级用户态驱动及 `gpup-video`。[并行方式](docs/NATIVE.zh-CN.md#视频流水线) · [实测数据](docs/VALIDATION.zh-CN.md#v040-视频流水线)
+v0.5.0 将设备识别、引擎选择和命令提交拆分为[硬件后端](docs/BACKENDS.zh-CN.md)。当前只支持 Intel `8086:7D67` 单适配器。升级时保留 `gpup.ko`、应用和启动设置。
+
+驱动允许解码、画面处理和硬件编码同时处理不同帧，覆盖 H.264、HEVC、AV1 和 VP9。驱动在读写依赖、复用显存和取码流时检查完成状态。已安装 v0.3.0 的客机只需升级用户态驱动及 `gpup-video`。[并行方式](docs/NATIVE.zh-CN.md#视频流水线) · [实测数据](docs/VALIDATION.zh-CN.md#v040-视频流水线)
 
 驱动在这款核显上提供 Vulkan 1.2。VA-API 可在一次请求中组合裁剪、旋转、镜像、缩放、位深转换、HLG 或 HDR10 转 SDR 和位图字幕。独立工具 `gpup-video dolby-sdr` 还可利用单层 Dolby Vision 的动态元数据，已验证 Profile 8.1。[支持范围](docs/NATIVE.zh-CN.md#gpu-缩放和-hdr10-转-sdr) · [升级方法](docs/NATIVE.zh-CN.md#安装发行包)
 

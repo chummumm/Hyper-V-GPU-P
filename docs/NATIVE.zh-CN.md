@@ -8,13 +8,13 @@
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xJpf hyper-v-gpu-p-0.4.0-debian13-amd64.tar.xz
-cd hyper-v-gpu-p-0.4.0-debian13-amd64
+tar -xJpf hyper-v-gpu-p-0.5.0-debian13-amd64.tar.xz
+cd hyper-v-gpu-p-0.5.0-debian13-amd64
 uname -r
 ls modules
 ```
 
-2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.4.0 发行包里的内核模块仍使用 DKMS 版本 0.1.0，已安装该版本的客机只需更新用户态。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板默认关闭自动安装，更新内核时需为对应版本安装模块。
+2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.5.0 发行包里的内核模块仍使用 DKMS 版本 0.1.0，已安装该版本的客机只需更新用户态。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板默认关闭自动安装，更新内核时需为对应版本安装模块。
 
 ```bash
 sudo cp -a --no-preserve=ownership src/gpup-0.1.0 /usr/src/
@@ -41,6 +41,8 @@ sudo modprobe gpup
 ls -l /dev/dri/
 gpup-video info
 ```
+
+从 v0.4.0 升级时，更新 `gpup.so` 和指向它的全部硬链接，包括使用中的 Plex 入口。内核模块、配套库、启动脚本与 ICD 清单保持原样。硬件支持范围和适配流程见[硬件后端](BACKENDS.zh-CN.md)。
 
 从 v0.3.0 升级时，只需更新驱动文件、全部硬链接和 `bin/gpup-video`，Vulkan 清单保持原样。
 
