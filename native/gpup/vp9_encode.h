@@ -67,6 +67,8 @@ static Status vp9_enc_end(V c, struct session *s) {
    e->linear_input=s->enc.external && !s->destinations[id].tiled;
    const struct gpup_frame *input=encoder_source(e,&s->frames[id],fd,layout->size);
    REQ(input);
+   Status dependency=order_encoder_input(s,false);
+   if (dependency) return dependency;
    if (key) e->frame=0;
    *(uint32_t *)(e->gpu.mem+ENC_COUNT)=0;
    unsigned words=vp9_batch(e,input->addr,p,ref);

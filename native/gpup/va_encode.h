@@ -148,6 +148,8 @@ static Status encode_end(V c, struct session *s) {
    REQ(layout->size == e->surface && layout->pitch == e->pitch && layout->uv == e->pitch * e->uv);
    const struct gpup_frame *frame = encoder_source(e,input,fd,layout->size);
    REQ(frame);
+   Status dependency=order_encoder_input(s,false);
+   if (dependency) return dependency;
    struct encode_job *job=prepare_packet(s,key,qp);
    if (key) {
       if (a->len) {

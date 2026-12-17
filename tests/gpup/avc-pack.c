@@ -3,6 +3,47 @@
 #include "../../native/gpup/driver.c"
 #include <assert.h>
 
+// A completed consumer cannot make a stale upstream marker valid. The
+// completion shim is only for software tests and never touches a device.
+static int mock_complete(struct gpu *g) {
+   g->done++;
+   return 0;
+}
+static void chain_test(struct session *s, bool stale) {
+   const struct video_ops video={.finish_scale=mock_complete};
+   __u64 a=1,b=0;
+   struct gpu src={.pending=true}, dst={.pending=true};
+   src.fence.info.monitored_fence.fence_cpu_virtual_address=&a;
+   dst.fence.info.monitored_fence.fence_cpu_virtual_address=&b;
+   s->video=&video;
+   s->valid[1]=!stale;
+   s->valid[2]=s->valid[3]=s->valid[4]=true;
+   struct scale_ctx *p=&s->vpp[0], *q=&s->vpp[1];
+   p->hw=&src;
+   p->count=2;
+   p->head=1;
+   p->jobs[1]=(struct scale_job){.src=1,.dst=2,.linked=true};
+   p->jobs[0]=(struct scale_job){.src=1,.dst=3};
+   q->hw=&dst;
+   q->count=1;
+   q->jobs[0]=(struct scale_job){.src=2,.dst=4,.linked=true};
+   assert(ready_picture(s,4,false,0)==VA_STATUS_ERROR_TIMEDOUT);
+   assert(p->count==2 && q->count==1 && scale_dependency(p,1,true)==2);
+   b=1;
+   Status rc=ready_picture(s,4,false,0);
+   assert(!q->count && src.done==1 && dst.done==1);
+   if (stale) {
+      assert(rc==VA_STATUS_ERROR_OPERATION_FAILED && !p->count);
+      assert(src.failed && dst.failed && !s->valid[2] && !s->valid[3] && !s->valid[4]);
+   } else {
+      assert(!rc && p->count==1 && s->valid[4]);
+      assert(ready_picture(s,3,false,0)==VA_STATUS_ERROR_TIMEDOUT);
+      a=2;
+      assert(!ready_picture(s,3,false,0) && !p->count);
+   }
+   memset(s,0,sizeof *s);
+}
+
 int main(void) {
    // A DPB entry can be unused even when it exists in the VA buffer.
    // Reject a missing picture used by either active list of a B slice.
@@ -36,6 +77,8 @@ int main(void) {
 
    struct session *s=calloc(1,sizeof *s);
    assert(s);
+   chain_test(s,false);
+   chain_test(s,true);
    // The second job reads picture 32 and its slot has wrapped around.
    // A read waits for just the producer. An overwrite waits for both.
    s->gpu.hw=&arl_backend;

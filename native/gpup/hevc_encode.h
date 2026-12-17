@@ -110,6 +110,8 @@ static Status hevc_end(V c, struct session *s) {
    const struct gpup_frame *f=&s->frames[s->enc.input];
    const struct video_view *view=&s->views[s->enc.input];
    const struct video_layout *layout=&view->layout;
+   Status dependency=order_encoder_input(s,extend);
+   if (dependency) return dependency;
    struct video_view larger;
    if (extend) {
       // Decoder surfaces can report their 16-pixel allocation. Clamp

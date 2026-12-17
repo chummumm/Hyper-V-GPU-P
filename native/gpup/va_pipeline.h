@@ -14,6 +14,7 @@ static bool private_picture(const struct session *s, unsigned id) {
 static bool timeline_due(const struct gpu *g, unsigned count, uint64_t timeout) {
    if (timeout >= 1500000000ull) return true;
    volatile __u64 *p=g->fence.info.monitored_fence.fence_cpu_virtual_address;
+   if (!timeout) return __atomic_load_n(p,__ATOMIC_ACQUIRE)>=g->done+count;
    uint64_t start=monotonic_us();
    while (__atomic_load_n(p,__ATOMIC_ACQUIRE) < g->done+count) {
       uint64_t elapsed=(monotonic_us()-start)*1000;
@@ -23,8 +24,13 @@ static bool timeline_due(const struct gpu *g, unsigned count, uint64_t timeout) 
    return true;
 }
 
-static bool fence_due(const struct gpu *g, uint64_t timeout) {
-   return timeline_due(g,1,timeout);
+static Status ready_picture(struct session *, unsigned, bool, uint64_t);
+
+// A wait orders GPU accesses, but never substitutes for checking the
+// producer's guard. Readers keep the surface alive and prevent overwrites.
+// At consumer completion every linked producer must already be ready.
+static bool valid_dependency(struct session *s, unsigned src) {
+   return !ready_picture(s,src,false,0) && s->valid[src];
 }
 
 static unsigned encoder_dependency(const struct session *s, unsigned id, bool by_input) {
@@ -43,8 +49,11 @@ static Status retire_encodes(struct session *s, unsigned count, uint64_t timeout
    while (count--) {
       unsigned i=s->enc.head;
       struct buffer *out=&s->b[s->enc.jobs[i].output];
-      Status rc=complete_slot(g,i*ENC_SLOT,s->enc.queued>1) ?
-         VA_STATUS_ERROR_OPERATION_FAILED : s->enc.ops->result(s,out);
+      const struct encode_job *j=&s->enc.jobs[i];
+      Status rc=VA_STATUS_ERROR_OPERATION_FAILED;
+      if (!complete_slot(g,i*ENC_SLOT,s->enc.queued>1) &&
+          (!j->linked || valid_dependency(s,j->input)))
+         rc=s->enc.ops->result(s,out);
       out->error=rc;
       s->enc.queued--;
       if (s->enc.dual) s->enc.head^=1;
@@ -119,16 +128,44 @@ static Status retire_decodes(struct session *s, unsigned count, uint64_t timeout
    return 0;
 }
 
-static Status retire_scale(struct session *s, struct scale_ctx *v, uint64_t timeout) {
-   unsigned dst=v->pending_dst;
-   if (!dst) return 0;
-   if (!fence_due(v->hw,timeout)) return VA_STATUS_ERROR_TIMEDOUT;
-   v->pending_src=v->pending_dst=0;
-   if (s->video->finish_scale(v->hw)) {
-      s->valid[dst]=false;
-      return VA_STATUS_ERROR_OPERATION_FAILED;
+static Status retire_scale(struct session *s, struct scale_ctx *v, unsigned count, uint64_t timeout) {
+   if (!count) return 0;
+   if (!v->hw->failed && !timeline_due(v->hw,count,timeout)) return VA_STATUS_ERROR_TIMEDOUT;
+   while (count--) {
+      struct scale_job job=v->jobs[v->head];
+      v->head^=1;
+      v->count--;
+      if (s->video->finish_scale(v->hw) || (job.linked && !valid_dependency(s,job.src))) {
+         if (!v->hw->failed || v->hw->pending) fail_hw(v->hw);
+         s->valid[job.dst]=false;
+         while (v->count) {
+            s->valid[v->jobs[v->head].dst]=false;
+            v->head^=1;
+            v->count--;
+         }
+         return VA_STATUS_ERROR_OPERATION_FAILED;
+      }
    }
    return 0;
+}
+
+static unsigned decode_dependency(const struct session *s, unsigned id, bool exclusive) {
+   unsigned through=0;
+   for (unsigned i=0;i<s->dec.count;i++) {
+      const struct decode_job *j=&s->dec.jobs[(s->dec.head+i)%s->dec.depth];
+      if (j->output==id || (exclusive && id<=MAX_SURFACES && (j->reads & (UINT32_C(1)<<(id-1)))))
+         through=i+1;
+   }
+   return through;
+}
+
+static unsigned scale_dependency(const struct scale_ctx *v, unsigned id, bool exclusive) {
+   unsigned through=0;
+   for (unsigned i=0;i<v->count;i++) {
+      const struct scale_job *j=&v->jobs[(v->head+i)&1];
+      if (j->dst==id || (exclusive && j->src==id)) through=i+1;
+   }
+   return through;
 }
 
 // Readers only need the producer. Writers, explicit synchronizations and
@@ -136,12 +173,7 @@ static Status retire_scale(struct session *s, struct scale_ctx *v, uint64_t time
 static Status ready_picture(struct session *s, unsigned id, bool exclusive, uint64_t timeout) {
    if (!id || id>VA_SLOTS) return VA_STATUS_ERROR_INVALID_SURFACE;
    uint64_t start=timeout==VA_TIMEOUT_INFINITE ? 0 : monotonic_us();
-   unsigned through=0;
-   for (unsigned i=0;i<s->dec.count;i++) {
-      const struct decode_job *j=&s->dec.jobs[(s->dec.head+i)%s->dec.depth];
-      if (j->output==id || (exclusive && id<=MAX_SURFACES && (j->reads & (UINT32_C(1)<<(id-1)))))
-         through=i+1;
-   }
+   unsigned through=decode_dependency(s,id,exclusive);
    if (through) {
       Status rc=retire_decodes(s,through,timeout);
       if (rc) return rc;
@@ -153,8 +185,9 @@ static Status ready_picture(struct session *s, unsigned id, bool exclusive, uint
    }
    for (unsigned i=0;i<VPP_COUNT;i++) {
       struct scale_ctx *v=&s->vpp[i];
-      if (v->pending_dst==id || (exclusive && v->pending_src==id)) {
-         Status rc=retire_scale(s,v,timeout);
+      through=scale_dependency(v,id,exclusive);
+      if (through) {
+         Status rc=retire_scale(s,v,through,timeout);
          if (rc) return rc;
          if (timeout!=VA_TIMEOUT_INFINITE) {
             uint64_t now=monotonic_us(), elapsed=(now-start)*1000;
@@ -167,11 +200,51 @@ static Status ready_picture(struct session *s, unsigned id, bool exclusive, uint
    return 0;
 }
 
+// Only the outstanding writer is a dependency. Pick its exact timeline
+// value, never the tail of the producer queue. All edges point to older
+// submissions and are added under the VA session lock.
+static Status order_input(struct session *s, unsigned id, struct gpu *consumer, bool *linked) {
+   *linked=false;
+   if (!id || id>YUV_SLOTS) return VA_STATUS_ERROR_INVALID_SURFACE;
+   struct gpu *producer=&s->gpu;
+   unsigned through=decode_dependency(s,id,false);
+   for (unsigned i=0;!through && i<VPP_COUNT;i++) {
+      through=scale_dependency(&s->vpp[i],id,false);
+      if (through) producer=s->vpp[i].hw;
+   }
+   if (!through) return 0;
+   if (timeline_due(producer,through,0)) {
+      s->ready_inputs++;
+   } else {
+      if (!s->cpu_wait && consumer && consumer->can_wait_gpu && private_picture(s,id) &&
+          local_picture(consumer,&s->frames[id]) && producer->group==consumer->group &&
+          !producer->failed && !consumer->failed) {
+         if (producer==consumer || !queue_wait(consumer,producer,producer->done+through)) {
+            *linked=true;
+            if (producer!=consumer)
+               s->gpu_waits[consumer->purpose==GPUP_ENCODE ? 2 : producer==&s->gpu ? 0 : 1]++;
+            return 0;
+         }
+         // Don't repeatedly send rejected operations on this queue.
+         consumer->can_wait_gpu=false;
+         s->wait_errors++;
+      }
+      s->cpu_waits++;
+   }
+   return ready_picture(s,id,false,VA_TIMEOUT_INFINITE);
+}
+
+static Status order_encoder_input(struct session *s, bool padding) {
+   // 64-line HEVC first pads on a separate, synchronous render device.
+   struct gpu *consumer=padding ? NULL : &s->enc.hw->gpu;
+   return order_input(s,s->enc.input,consumer,&s->enc.jobs[enc_slot(s)].linked);
+}
+
 // Always drain every owner, even when a previous completion failed.
 static Status drain_pipeline(struct session *s) {
    Status rc=retire_decodes(s,s->dec.count,VA_TIMEOUT_INFINITE);
    for (unsigned i=0;i<VPP_COUNT;i++) {
-      Status r=retire_scale(s,&s->vpp[i],VA_TIMEOUT_INFINITE);
+      Status r=retire_scale(s,&s->vpp[i],s->vpp[i].count,VA_TIMEOUT_INFINITE);
       if (!rc) rc=r;
    }
    Status r=retire_encodes(s,s->enc.queued,VA_TIMEOUT_INFINITE);
@@ -191,7 +264,7 @@ static void record_submission(struct session *s, unsigned stage) {
    if (!s->trace_pipeline) return;
    bool vpp=false;
    for (unsigned i=0;i<VPP_COUNT;i++)
-      vpp |= s->vpp[i].pending_dst && gpu_busy(s->vpp[i].hw,1);
+      vpp |= s->vpp[i].count && gpu_busy(s->vpp[i].hw,s->vpp[i].count);
    unsigned n=gpu_busy(&s->gpu,s->dec.count) + vpp +
       (s->enc.queued && gpu_busy(&s->enc.hw->gpu,s->enc.queued));
    if (stage==0 && s->dec.count>1 && gpu_busy(&s->gpu,s->dec.count-1))

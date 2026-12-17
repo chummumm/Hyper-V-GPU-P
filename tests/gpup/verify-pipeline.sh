@@ -11,6 +11,7 @@ export TMPDIR="$d" TMP="$d" TEMP="$d"
 export LIBVA_DRIVERS_PATH="$lib" LIBVA_DRIVER_NAME=gpup GPUP_TRACE_PIPELINE=1
 export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 unset GPUP_SERIAL_VIDEO GPUP_DECODE_DEPTH GPUP_ENCODE_DEPTH GPUP_SEPARATE_DEVICES
+unset GPUP_CPU_WAIT GPUP_VPP_DEPTH
 ff=(timeout -k 4 90 "${FFMPEG:-ffmpeg}" -v error -xerror -nostdin -hide_banner -nostats)
 "${ff[@]}" -f lavfi -i testsrc2=size=1280x720:rate=24 -frames:v 72 -pix_fmt yuv420p -c:v libx264 \
   -preset veryfast -x264-params 'keyint=24:min-keyint=24:weightp=0:ref=2:bframes=2:scenecut=0' "$d/in.mkv"
@@ -32,6 +33,7 @@ for codec in h264 hevc av1 vp9; do
         2>"$p.log" || { tail -10 "$p.log"; exit 1; }
       grep -q 'native-video completed=72 .* downloads=0$' "$p.log"
       grep -q 'native-VA .* encoded=72 ' "$p.log"
+      grep -q 'native-VA fences .* rejected=0 ' "$p.log"
       if [[ $depth == 1 ]]; then
         grep -q 'pipeline decode=0 vpp=0 encode=0 ' "$p.log"
       else
@@ -53,7 +55,7 @@ for codec in h264 hevc av1 vp9; do
       if [[ $depth != 1 ]]; then cmp "$d/$codec-$mode-1.sha" "$p.sha"; fi
       "${ff[@]}" -i "$p.mkv" -an -fps_mode passthrough -f framehash "$p.frames"
       test "$(grep -c '^0,' "$p.frames")" -eq 72
-      echo "$codec $mode depth=$depth $(grep 'native-VA pipeline' "$p.log")"
+      echo "$codec $mode depth=$depth $(grep 'native-VA pipeline' "$p.log") $(grep 'native-VA fences' "$p.log")"
     done
   done
 done

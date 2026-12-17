@@ -221,17 +221,18 @@ const uint32_t *gpup_3d_draw(struct gpu *g, unsigned width, unsigned height,
    return dst;
 }
 
-static int submit_planes(struct gpu *g, unsigned y, unsigned c) {
-   const uint8_t *luma = g->mem + FIRST_STATE, *chroma = g->mem + SECOND_STATE;
+static int submit_planes(struct gpu *g, unsigned y, unsigned c, unsigned offset, unsigned ahead) {
+   uint8_t *batch = g->mem + offset;
+   const uint8_t *luma = batch + FIRST_STATE, *chroma = batch + SECOND_STATE;
    const uint32_t stall[] = {0x7a000004u, (1u << 20) | (1u << 12), 0, 0, 0, 0};
    unsigned len = y + sizeof stall + c;
    if (len > 4000 || len % 4)
       return -1;
-   memset(g->mem, 0, 4096);
-   memcpy(g->mem, luma, y);
-   memcpy(g->mem + y, stall, sizeof stall);
-   memcpy(g->mem + y + sizeof stall, chroma, c);
-   if (submit_hw(g, len / 4))
+   memset(batch, 0, 4096);
+   memcpy(batch, luma, y);
+   memcpy(batch + y, stall, sizeof stall);
+   memcpy(batch + y + sizeof stall, chroma, c);
+   if (submit_slot(g, len / 4, GPUP_RENDER, offset, ahead))
       return -1;
    ((struct render_context *)g)->submitted++;
    return 0;
@@ -349,15 +350,18 @@ static void set_coordinates(uint32_t code[][4], const uint8_t *slots,
    }
 }
 
-// Input is a completed decoder or VPP PRIME object. The output is a separate
-// Tile4 allocation on this render context, ready for a subsequent VA consumer.
+// The VA path orders local input dependencies before this batch. The two
+// 64 KiB regions of a scale context have independent state and guard words.
 static int process_planes(struct gpu *g, bool extend, int prime, uintptr_t source,
                           const struct video_view *src, uintptr_t target,
                           const struct video_view *dst, const struct video_plan *plan, const struct caption *overlay) {
-   if (g->failed || g->pending || g->span < SECOND_STATE + PQ_PROGRAM + 4096 ||
+   struct render_context *ctx = (struct render_context *)g;
+   uint64_t ahead = ctx->submitted - ctx->completions;
+   unsigned offset = ((g->done + ahead) & 1) * UNIT;
+   if (g->failed || ahead > 1 || g->pending != !!ahead || (ahead && (!source || extend)) ||
+       g->span < offset + SECOND_STATE + PQ_PROGRAM + 4096 ||
        !target || !valid_view(src) || !valid_view(dst))
       return -1;
-   struct render_context *ctx = (struct render_context *)g;
    if (!source) {
       struct gpup_frame *frame = get_image(g, &ctx->cache, prime, src->layout.size);
       if (!frame) return -1;
@@ -380,7 +384,7 @@ static int process_planes(struct gpu *g, bool extend, int prime, uintptr_t sourc
    for (unsigned i = 0; i < 2; i++) {
       struct intel_buf in = plane(src, source, dual ? 0 : i, 2), out = plane(dst, target, i, 3);
       struct intel_buf uv = plane(src, source, 1, 4);
-      uint8_t *state = g->mem + (i ? SECOND_STATE : FIRST_STATE);
+      uint8_t *state = g->mem + offset + (i ? SECOND_STATE : FIRST_STATE);
       memset(state, 0, 4096);
       struct intel_bb b = {.handle=1, .devid=g->hw->device, .batch_offset=(uintptr_t)state,
                            .source=in.addr.offset, .dest=out.addr.offset, .mem=state,
@@ -408,14 +412,15 @@ static int process_planes(struct gpu *g, bool extend, int prime, uintptr_t sourc
                       NULL, NULL, kernel, bytes);
       len[i] = b.pos;
    }
-   if (submit_planes(g, len[0], len[1])) return -1;
+   if (submit_planes(g, len[0], len[1], offset, ahead)) return -1;
    // The padding scratch image is consumed immediately by the encoder.
    return extend ? gpup_finish_planes(g) : 0;
 }
 
 int gpup_finish_planes(struct gpu *g) {
-   if (complete_hw(g)) return -1;
-   ((struct render_context *)g)->completions++;
+   struct render_context *ctx = (struct render_context *)g;
+   if (complete_slot(g, (g->done & 1) * UNIT, ctx->submitted > ctx->completions + 1)) return -1;
+   ctx->completions++;
    return 0;
 }
 
@@ -431,8 +436,8 @@ int gpup_extend_planes(struct gpu *g, int prime, const struct video_view *src, u
 int gpup_scale_planes(struct gpu *g, const struct gpup_frame *input, bool resident,
                       const struct video_view *src, uintptr_t target,
                       const struct video_view *dst, const struct video_plan *plan, const struct caption *overlay) {
-   // The producer has passed its fence. Reuse addresses within one
-   // device only. Exported frames outliving the binding use PRIME.
+   // Reuse addresses within one device only. Frames outliving their
+   // original mapping use PRIME after a synchronous handoff.
    resident |= local_picture(g,input);
    if (input->size != src->layout.size || (resident && (!input->alloc.v || !input->addr))) return -1;
    return process_planes(g, false, input->prime, resident ? input->addr : 0,
@@ -463,7 +468,7 @@ int gpup_3d_begin(struct gpu *g, int prime, unsigned size, unsigned pitch,
    unsigned y = emit_blit(g, luma, frame->addr, dst, pitch, 8 * bytes, width, height, TILE_INPUT, false);
    unsigned c = emit_blit(g, chroma, frame->addr + uv, dst + uv, pitch, 16 * bytes,
                           width / 2, height / 2, TILE_INPUT, false);
-   return submit_planes(g, y, c);
+   return submit_planes(g, y, c, 0, 0);
 }
 
 const uint8_t *gpup_3d_finish(struct gpu *g) {

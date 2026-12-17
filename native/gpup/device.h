@@ -35,7 +35,7 @@ struct device_group {
 };
 struct gpu {
    struct device_group *group;
-   bool failed, pending, can_query_state;
+   bool failed, pending, can_query_state, can_wait_gpu;
    const struct gpup_backend *hw;
    enum gpup_engine purpose;
    unsigned node, pending_node, blt_node;
@@ -227,14 +227,16 @@ static int init_queue(struct gpu *g, int render_fd, uint32_t span, enum gpup_eng
    g->purpose = purpose;
    struct gpup_info info = {0};
 #define GPUP_REQUIRE(name, id) | (1ull << (id))
-   // GETDEVICESTATE is optional so an older DRM module can still run normal jobs.
+   // Optional operations must never prevent older DRM modules from opening.
    const uint64_t diagnostics = 1ull << GPUP_OP_GETDEVICESTATE;
-   const uint64_t required = (0 GPUP_OPS(GPUP_REQUIRE)) & ~diagnostics;
+   const uint64_t gpu_wait = 1ull << GPUP_OP_WAITFORSYNCHRONIZATIONOBJECTFROMGPU;
+   const uint64_t required = (0 GPUP_OPS(GPUP_REQUIRE)) & ~(diagnostics | gpu_wait);
 #undef GPUP_REQUIRE
    if (ioctl(render_fd, DRM_IOCTL_GPUP_INFO, &info) != 0 || info.abi != GPUP_ABI ||
        !(info.flags & GPUP_CAP_GEM_BIND) || (info.operations & required) != required)
       return -1;
    g->can_query_state = !!(info.operations & diagnostics);
+   g->can_wait_gpu = !!(info.operations & gpu_wait);
    int fd = g->fd = fcntl(render_fd, F_DUPFD_CLOEXEC, 0);
    if (fd < 0)
       return -1;
@@ -308,6 +310,23 @@ static inline int submit_batch(struct gpu *g, struct d3dkmthandle ctx, unsigned 
    return GPUP_CALL(g->fd, SUBMITCOMMAND, &submit);
 }
 
+// The producer has already submitted this value. Only queue waits inside
+// one WDDM device. The caller retains both contexts until retirement.
+static inline int queue_wait(struct gpu *consumer, const struct gpu *producer,
+                             uint64_t value) {
+   if (!consumer->can_wait_gpu || !consumer->group || consumer->group != producer->group ||
+       consumer == producer || consumer->failed || producer->failed || !producer->pending ||
+       !consumer->context.v || !producer->fence.sync_object.v || value <= producer->done ||
+       value == UINT64_MAX)
+      return -1;
+   struct d3dkmt_waitforsynchronizationobjectfromgpu wait = {
+      .context = consumer->context, .object_count = 1,
+      .objects = (uintptr_t)&producer->fence.sync_object,
+      .monitored_fence_values = (uintptr_t)&value,
+   };
+   return GPUP_CALL(consumer->fd, WAITFORSYNCHRONIZATIONOBJECTFROMGPU, &wait);
+}
+
 static inline unsigned marker_offset(const struct gpu *g) {
    return g->purpose == GPUP_RENDER ? 4096 : VIDEO_MARKER;
 }
@@ -317,7 +336,8 @@ static inline unsigned marker_offset(const struct gpu *g) {
 static int submit_slot(struct gpu *g, unsigned words, enum gpup_engine purpose,
                        unsigned offset, unsigned ahead) {
    bool blt = purpose == GPUP_COPY && g->purpose == GPUP_RENDER;
-   if (offset % UNIT || offset >= g->span || (ahead && purpose != GPUP_DECODE && purpose != GPUP_ENCODE) ||
+   if (offset % UNIT || offset >= g->span ||
+       (ahead && purpose != GPUP_DECODE && purpose != GPUP_ENCODE && !(purpose == GPUP_RENDER && ahead == 1)) ||
        g->failed || g->pending != !!ahead || (!blt && g->purpose != purpose) || (blt && !g->blt.v))
       return -1;
    if (words > (g->purpose == GPUP_RENDER ? 1000 : VIDEO_WORDS)) return -1;

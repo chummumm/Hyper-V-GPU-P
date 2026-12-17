@@ -228,6 +228,8 @@ static Status av1_end(V c, struct session *s) {
    e->linear_input = s->enc.external && !s->destinations[s->enc.input].tiled;
    const struct gpup_frame *input=encoder_source(e,f,fd,layout->size);
    REQ(input);
+   Status dependency=order_encoder_input(s,false);
+   if (dependency) return dependency;
    if (key) e->frame=0;
    // Dword 2 of the AVP tile record is its byte count, including inserted headers.
    *((uint32_t *)(e->gpu.mem+8*UNIT)+2)=0;

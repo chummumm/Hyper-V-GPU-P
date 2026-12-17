@@ -144,7 +144,7 @@
  MODULE_LICENSE("GPL");
  MODULE_DESCRIPTION("Microsoft Dxgkrnl virtual compute device Driver");
 -MODULE_VERSION("2.0.3-gpup1");
-+MODULE_VERSION("0.1.0");
++MODULE_VERSION("0.2.0");
 --- a/dxgkrnl.h
 +++ b/dxgkrnl.h
 @@ -23,7 +23,6 @@

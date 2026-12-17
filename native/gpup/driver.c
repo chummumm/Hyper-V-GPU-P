@@ -77,7 +77,14 @@ struct session {
    struct video_view views[VA_SLOTS + 1];
    struct scale_ctx {
       struct gpu *hw;
-      VASurfaceID input, target, layer, pending_src, pending_dst;
+      VASurfaceID input, target, layer;
+      struct scale_job {
+         VASurfaceID src, dst;
+         uint64_t caption_serial;
+         float alpha;
+         bool premultiplied, linked;
+      } jobs[2];
+      unsigned head, count;
       struct video_view src, dst;
       struct caption overlay;
       unsigned blends;
@@ -102,7 +109,8 @@ struct session {
    } dec;
    unsigned decode_peak, decode_busy, encode_peak, encode_busy, caption_hits;
    VADecPictureParameterBufferVP9 vp9_picture;
-   bool serial_video, trace_pipeline;
+   bool serial_video, trace_pipeline, cpu_wait, single_vpp;
+   unsigned gpu_waits[3], ready_inputs, cpu_waits, wait_errors, vpp_peak;
    unsigned deferred[3], pairs, triples;
    struct { bool shown, inter; unsigned parity; } vp9;
    struct av1_ref {
@@ -117,7 +125,7 @@ struct session {
          VABufferID output;
          VASurfaceID input;
          unsigned prefix_len, qp;
-         bool key;
+         bool key, linked;
          uint8_t prefix[4096];
       } jobs[2];
       unsigned head, queued;
@@ -441,6 +449,7 @@ static Status attributes(V c, VAConfigID id, VASurfaceAttrib *a, unsigned *n) {
    return VA_STATUS_SUCCESS;
 }
 #include "vdenc.h"
+static Status order_encoder_input(struct session *s, bool padding);
 #include "va_encode.h"
 #include "hevc_encode.h"
 #include "av1_encode.h"
@@ -628,6 +637,9 @@ static Status drop_surfaces(V c, VASurfaceID *ids, int n) {
       Status r=ready_picture(s,ids[i],true,VA_TIMEOUT_INFINITE);
       if (!pending) pending=r;
    }
+   // A failed producer can still have readers queued on other engines.
+   // Retire or stop them before releasing any of the referenced storage.
+   if (pending) drain_pipeline(s);
    Status rc = drop_locked(s, ids, n);
    if (!rc) rc = pending;
    pthread_mutex_unlock(&s->lock);
@@ -876,8 +888,10 @@ static Status begin_locked(V c, VAContextID ctx, VASurfaceID id) {
       pending=retire_encodes(s,1,VA_TIMEOUT_INFINITE);
    else if (ctx==1 && s->dec.count && s->dec.count==s->dec.depth)
       pending=retire_decodes(s,1,VA_TIMEOUT_INFINITE);
-   else if (ctx>=SCALE_CTX && ctx<SCALE_CTX+VPP_COUNT)
-      pending=retire_scale(s,&s->vpp[ctx-SCALE_CTX],VA_TIMEOUT_INFINITE);
+   else if (ctx>=SCALE_CTX && ctx<SCALE_CTX+VPP_COUNT) {
+      struct scale_ctx *v=&s->vpp[ctx-SCALE_CTX];
+      if (v->count==2) pending=retire_scale(s,v,1,VA_TIMEOUT_INFINITE);
+   }
    if (pending) return pending;
    if (ctx!=ENCODE_CTX) {
       pending=ready_picture(s,id,true,VA_TIMEOUT_INFINITE);
@@ -1016,8 +1030,6 @@ static Status end_locked(V c, VAContextID id) {
       return rc;
    }
    if (id == ENCODE_CTX) {
-      Status rc=ready_picture(s,s->enc.input,false,VA_TIMEOUT_INFINITE);
-      if (rc) return rc;
       return finish_encode(c,s);
    }
    REQ(id == 1 && s->ready && s->par && (s->codec != AVC_CONFIG || s->iq) && s->ns && s->ns == s->nd && s->target && !s->gpu.failed);
@@ -1436,6 +1448,10 @@ static Status terminate(V c) {
    if (s->trace_pipeline)
       fprintf(stderr,"native-VA decode depth=%u concurrent=%u\n",s->decode_peak,s->decode_busy);
    if (s->trace_pipeline)
+      fprintf(stderr,"native-VA fences decode_vpp=%u vpp_vpp=%u to_encode=%u ready=%u cpu=%u rejected=%u vpp_depth=%u\n",
+              s->gpu_waits[0],s->gpu_waits[1],s->gpu_waits[2],s->ready_inputs,
+              s->cpu_waits,s->wait_errors,s->vpp_peak);
+   if (s->trace_pipeline)
       fprintf(stderr,"native-VA pipeline decode=%u vpp=%u encode=%u paired=%u triple=%u\n",
               s->deferred[0],s->deferred[1],s->deferred[2],s->pairs,s->triples);
    if (s->uploads) fprintf(stderr,"native-VA uploads=%u ve=%u\n",s->uploads,s->gpu_uploads);
@@ -1481,6 +1497,9 @@ VAStatus __vaDriverInit_1_22(V c) {
    s->video = video;
    s->shared=getenv("GPUP_SEPARATE_DEVICES") ? NULL : &s->group;
    s->serial_video = getenv("GPUP_SERIAL_VIDEO") != NULL;
+   s->cpu_wait = s->serial_video || !s->shared || getenv("GPUP_CPU_WAIT");
+   const char *depth = getenv("GPUP_VPP_DEPTH");
+   s->single_vpp = s->serial_video || !s->shared || (depth && !strcmp(depth,"1"));
    s->trace_pipeline = getenv("GPUP_TRACE_PIPELINE") != NULL;
    atomic_init(&s->images, 0);
    s->gpu.fd = -1;
