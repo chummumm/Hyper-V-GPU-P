@@ -108,7 +108,7 @@ case "${1:-}" in
       -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi -i "$2" \
       -map 0:v:0 -map '0:a:0?' -c:a copy -vf "$vf" -c:v h264_vaapi -low_power 1 \
       "${tags[@]}" \
-      -qp 21 -g 30 -bf 0 -async_depth 1 "$3" ;;
+      -qp 21 -g 30 -bf 0 -async_depth 2 "$3" ;;
   encode|transcode)
     [ "$#" -eq 4 ] || { usage >&2; exit 2; }
     case "$2" in h264|hevc|vp9|av1) ;; *) usage >&2;exit 2 ;; esac
@@ -121,7 +121,7 @@ case "${1:-}" in
     if [[ "$1" == encode ]]; then cmd+=(-vf format=nv12,hwupload); fi
     quality=(-qp 24)
     if [[ "$2" == vp9 ]]; then quality=(-global_quality 95); fi
-    cmd+=(-c:v "${2}_vaapi" -low_power 1 "${quality[@]}" -bf 0 -g 30 -async_depth 1)
+    cmd+=(-c:v "${2}_vaapi" -low_power 1 "${quality[@]}" -bf 0 -g 30 -async_depth 2)
     [[ ! -e "$4" && ! -L "$4" ]] || { echo "Output already exists" >&2; exit 1; }
     exec "${cmd[@]}" "$4" ;;
   -h|--help|'') usage ;;

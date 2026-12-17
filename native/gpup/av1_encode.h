@@ -162,6 +162,7 @@ static Status av1_end(V c, struct session *s) {
    unsigned w=p->frame_width_minus_1+1, h=p->frame_height_minus_1+1;
    REQ(s->enc.have_slice && !r->pending.bit_length && r->header_len>=3);
    bool combined=r->header[0]==0x32;
+   s->enc.combined=combined;
    if (combined) {
       REQ(av1_frame_obu(r));
    } else REQ(!r->seg_map_size && r->header[0]==0x1a);
@@ -229,15 +230,19 @@ static Status av1_end(V c, struct session *s) {
    REQ(input);
    if (key) e->frame=0;
    // Dword 2 of the AVP tile record is its byte count, including inserted headers.
+   *((uint32_t *)(e->gpu.mem+8*UNIT)+2)=0;
+   unsigned words=av1_batch(e,input->addr,r,s->enc.tenbit);
+   return !words || submit_hw(&e->gpu,words) ? VA_STATUS_ERROR_OPERATION_FAILED : 0;
+}
+
+static Status av1_result(struct session *s, struct buffer *out) {
+   struct av1_enc_request *r=&s->enc.a1;
+   const VAEncPictureParameterBufferAV1 *p=&r->pic;
+   bool key=!p->picture_flags.bits.frame_type;
+   bool combined=s->enc.combined;
+   struct gpup_encoder *e=s->enc.hw;
    uint32_t *count=(uint32_t *)(e->gpu.mem+8*UNIT)+2;
    uint8_t *bytes=e->gpu.mem+e->gpu.span-ENC_OUTPUT;
-   *count=0;
-   unsigned words=av1_batch(e,input->addr,r,s->enc.tenbit);
-   if (!words || run_hw(&e->gpu,words)) {
-      fprintf(stderr,"AV1 incomplete words=%u tile=%u header=%u total=%u group=%u\n",
-              words,*count,!memcmp(bytes,r->header,r->header_len),r->header_len,bytes[r->header_len]==0x22);
-      return VA_STATUS_ERROR_OPERATION_FAILED;
-   }
    unsigned n=*count;
    if (!av1_finish_tile(bytes,n,r)) {
       fprintf(stderr,"AV1 VDEnc invalid n=%u header=%u\n",n,r->header_len);
@@ -251,7 +256,6 @@ static Status av1_end(V c, struct session *s) {
       unsigned len=n-5;
       for (unsigned i=1;i<=4;i++,len>>=7) bytes[i]=(len&127)|(i==4?0:128);
    }
-   struct buffer *out=&s->b[p->coded_buf];
    VACodedBufferSegment *segment=(void *)out->data;
    if (n+r->prefix_len>out->bytes-sizeof *segment) {
       e->gpu.failed=true;

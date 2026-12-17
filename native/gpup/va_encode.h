@@ -4,20 +4,6 @@
 #pragma once
 enum { ENCODE_CTX = 2 };
 
-static Status retire_hevc(struct session *s, uint64_t timeout);
-static Status sync_coded(V c, VABufferID id, uint64_t timeout) {
-   SESSION;
-   // FFmpeg probes the entry point with VA_INVALID_ID before opening a stream.
-   if (!id || id >= SLOTS || s->b[id].type != VAEncCodedBufferType || !s->b[id].data)
-      return VA_STATUS_ERROR_INVALID_BUFFER;
-   pthread_mutex_lock(&s->lock);
-   Status rc = id == s->enc.pending_buffer ? retire_hevc(s, timeout) : s->b[id].error;
-   const VACodedBufferSegment *segment = (void *)s->b[id].data;
-   if (!rc && (!segment->size || !segment->buf)) rc = VA_STATUS_ERROR_TIMEDOUT;
-   pthread_mutex_unlock(&s->lock);
-   return rc;
-}
-
 // The VA sequence buffer used by FFmpeg contains SPS and PPS, optionally
 // preceded by an access unit delimiter. Preserve emulation-prevention bytes.
 static bool avc_parameter_sets(const uint8_t *data, unsigned size) {
@@ -154,13 +140,23 @@ static Status encode_end(V c, struct session *s) {
    e->crop_right = s->enc.crop_right;
    e->bt709 = s->sdr[s->enc.input];
    e->qp = qp;
-   const uint8_t *bytes;
    const struct gpup_frame *input = &s->frames[s->enc.input];
    const struct video_layout *layout = &s->views[s->enc.input].layout;
    int fd = s->enc.external ? s->destinations[s->enc.input].fd : input->prime;
    e->linear_input = s->enc.external && !s->destinations[s->enc.input].tiled;
-   int length = gpup_encode_prime(e, fd, layout->size, layout->pitch, layout->uv, &bytes);
-   s->enc.input = 0;
+   REQ(layout->size == e->surface && layout->pitch == e->pitch && layout->uv == e->pitch * e->uv);
+   struct gpup_frame *frame = get_image(&e->gpu, &e->cache, fd, layout->size);
+   REQ(frame);
+   return avc_submit(e, frame->addr) ? VA_STATUS_ERROR_OPERATION_FAILED : 0;
+}
+
+static Status avc_result(struct session *s, struct buffer *out) {
+   struct gpup_encoder *e = s->enc.hw;
+   const VAEncPictureParameterBufferH264 *p = &s->enc.picture;
+   bool key = e->frame == 0;
+   unsigned qp = e->qp;
+   const uint8_t *bytes;
+   int length = avc_bytes(e, &bytes);
    REQ(length > 0);
    VACodedBufferSegment *segment = (void *)out->data;
    if ((unsigned)length > out->bytes - sizeof *segment) {

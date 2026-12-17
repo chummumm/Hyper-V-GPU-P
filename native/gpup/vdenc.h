@@ -350,12 +350,15 @@ int gpup_encode_framerate(struct gpup_encoder *e, unsigned num, unsigned den) {
    return 0;
 }
 
-static int encode_picture(struct gpup_encoder *e, uintptr_t src, const uint8_t **out) {
+static int avc_submit(struct gpup_encoder *e, uintptr_t src) {
+   *(uint32_t *)(e->gpu.mem+ENC_COUNT)=0;
+   unsigned words=encode_batch(e,src);
+   return words ? submit_hw(&e->gpu,words) : -1;
+}
+
+static int avc_bytes(struct gpup_encoder *e, const uint8_t **out) {
    uint32_t *count=(void *)(e->gpu.mem+ENC_COUNT);
    uint8_t *bytes=e->gpu.mem+e->gpu.span-ENC_OUTPUT;
-   *count=0;
-   unsigned words=encode_batch(e,src);
-   if (!words || run_hw(&e->gpu,words)) return -1;
    unsigned n=*count;
    if (n<6 || n>ENC_OUTPUT-UNIT || memcmp(bytes,"\0\0\0\1",4)) {
       fprintf(stderr,"VDEnc invalid output n=%u prefix=%02x%02x%02x%02x%02x\n",
@@ -373,6 +376,10 @@ static int encode_picture(struct gpup_encoder *e, uintptr_t src, const uint8_t *
    *out=bytes;
    e->frame++;
    return n;
+}
+static int encode_picture(struct gpup_encoder *e, uintptr_t src, const uint8_t **out) {
+   if (avc_submit(e,src) || complete_hw(&e->gpu)) return -1;
+   return avc_bytes(e,out);
 }
 int gpup_encode_nv12(struct gpup_encoder *e, const uint8_t *pixels, unsigned size, const uint8_t **out) {
    if (!e || !pixels || !out || size!=e->w*e->h*3/2 || e->gpu.failed) return -1;

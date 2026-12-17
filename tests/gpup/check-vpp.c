@@ -177,7 +177,15 @@ int main(void) {
             VA(submit(&p,mat && j ? &overlay : NULL));
             if (mat && !j) VA(submit(&overlay,NULL));
             VA(vaEndPicture(display,ctx));
+            VASurfaceStatus state;
+            VA(vaQuerySurfaceStatus(display,dst,&state));
+            if (state!=VASurfaceReady && state!=VASurfaceRendering) return 6;
+            VAStatus poll=vaSyncSurface2(display,dst,0);
+            if (poll && poll!=VA_STATUS_ERROR_TIMEDOUT) return 7;
+            if (state==VASurfaceReady && poll) return 8;
             VA(vaSyncSurface(display,dst));
+            VA(vaQuerySurfaceStatus(display,dst,&state));
+            if (state!=VASurfaceReady) return 9;
             check(dst,ten,r,j,mat,!!mat);
          }
          VA(vaDestroySurfaces(display,&src,1));

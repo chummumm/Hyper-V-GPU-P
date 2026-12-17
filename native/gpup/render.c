@@ -405,9 +405,14 @@ static int process_planes(struct gpu *g, bool extend, int prime, uintptr_t sourc
                       NULL, NULL, kernel, bytes);
       len[i] = b.pos;
    }
-   if (submit_planes(g, len[0], len[1]) || complete_hw(g))
-      return -1;
-   ctx->completions++;
+   if (submit_planes(g, len[0], len[1])) return -1;
+   // The padding scratch image is consumed immediately by the encoder.
+   return extend ? gpup_finish_planes(g) : 0;
+}
+
+int gpup_finish_planes(struct gpu *g) {
+   if (complete_hw(g)) return -1;
+   ((struct render_context *)g)->completions++;
    return 0;
 }
 

@@ -48,14 +48,18 @@ static uint64_t monotonic_us(void) {
 // deadline, without making every small job pay a half-millisecond sleep.
 static bool wait_for(volatile __u64 *p, uint64_t value) {
    if (!p) return false;
-   uint64_t start = monotonic_us();
-   for (;;) {
-      uint64_t current = __atomic_load_n(p, __ATOMIC_ACQUIRE);
-      if (current >= value) return current != UINT64_MAX;
-      uint64_t elapsed = monotonic_us() - start;
-      if (elapsed >= 1500000) return false;
-      usleep(elapsed < 250 ? 20 : elapsed < 2000 ? 100 : 500);
-   }
+   uint64_t current=__atomic_load_n(p,__ATOMIC_ACQUIRE);
+   if (current>=value) return current!=UINT64_MAX;
+   // Pipeline consumers often arrive after completion. Only read the
+   // clock on the slow path. Back off for larger batches to cut wakeups.
+   uint64_t start=monotonic_us(), elapsed=0;
+   do {
+      usleep(elapsed<125 ? 20 : elapsed<600 ? 90 : elapsed<2000 ? 200 : 500);
+      current=__atomic_load_n(p,__ATOMIC_ACQUIRE);
+      if (current>=value) return current!=UINT64_MAX;
+      elapsed=monotonic_us()-start;
+   } while (elapsed<1500000);
+   return false;
 }
 static int drop_context(struct gpu *g, struct d3dkmthandle *handle) {
    if (!handle->v) return 0;

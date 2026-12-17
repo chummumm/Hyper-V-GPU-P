@@ -35,6 +35,8 @@ struct video_view {
 int gpup_extend_planes(struct gpu *g, int prime, const struct video_view *src, uintptr_t target,
                        const struct video_view *dst);
 struct gpu *gpup_scale_open(int fd);
+// A successful scale submission pins both pictures until gpup_finish_planes.
+int gpup_finish_planes(struct gpu *g);
 int gpup_scale_planes(struct gpu *g, const struct gpup_frame *input, bool resident,
                       const struct video_view *src, uintptr_t target,
                       const struct video_view *dst, const struct video_plan *plan, const struct caption *overlay);

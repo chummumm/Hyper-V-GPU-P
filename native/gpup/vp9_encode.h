@@ -68,17 +68,22 @@ static Status vp9_enc_end(V c, struct session *s) {
    struct gpup_frame *input=get_image(&e->gpu,&e->cache,fd,layout->size);
    REQ(input);
    if (key) e->frame=0;
+   *(uint32_t *)(e->gpu.mem+ENC_COUNT)=0;
+   unsigned words=vp9_batch(e,input->addr,p,ref);
+   return !words || submit_hw(&e->gpu,words) ? VA_STATUS_ERROR_OPERATION_FAILED : 0;
+}
+
+static Status vp9_result(struct session *s, struct buffer *out) {
+   struct gpup_encoder *e=s->enc.hw;
+   const VAEncPictureParameterBufferVP9 *p=&s->enc.v9;
+   bool key=!p->pic_flags.bits.frame_type;
    uint32_t *count=(void *)(e->gpu.mem+ENC_COUNT);
    uint8_t *bytes=e->gpu.mem+e->gpu.span-ENC_OUTPUT;
-   *count=0;
-   unsigned words=vp9_batch(e,input->addr,p,ref);
-   if (!words || run_hw(&e->gpu,words)) return VA_STATUS_ERROR_OPERATION_FAILED;
    unsigned len=*count;
    if (len<20 || len>ENC_OUTPUT-UNIT || bytes[0]!=(key?0x82:0x86)) {
       e->gpu.failed=true;
       return VA_STATUS_ERROR_OPERATION_FAILED;
    }
-   struct buffer *out=&s->b[p->coded_buf];
    VACodedBufferSegment *seg=(void *)out->data;
    if (len>out->bytes-sizeof *seg) {
       e->gpu.failed=true;

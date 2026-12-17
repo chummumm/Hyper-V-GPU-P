@@ -139,6 +139,8 @@ static Status scale_end(struct session *s, unsigned ctx) {
       v->overlay.pixels = a->pixels;
    }
    v->input = v->target = 0;
+   Status rc=ready_picture(s,src,false,VA_TIMEOUT_INFINITE);
+   if (rc) return rc;
    struct gpup_frame *out = &s->frames[dst];
    if (bind_picture(v->hw,out,v->dst.layout.size,-1))
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -146,6 +148,14 @@ static Status scale_end(struct session *s, unsigned ctx) {
    REQ(s->scaled[dst] == ctx && out->size == v->dst.layout.size);
    REQ(!gpup_scale_planes(v->hw, &s->frames[src], s->scaled[src] == ctx,
                           &v->src, out->addr, &v->dst, &v->plan, &v->overlay));
+   v->pending_dst=dst;
+   v->pending_src=src;
+   if (s->serial_video || !private_picture(s,src) || !private_picture(s,dst)) {
+      rc=retire_scale(s,v,VA_TIMEOUT_INFINITE);
+      if (rc) return rc;
+   } else {
+      record_submission(s,1);
+   }
    v->blends += !!v->overlay.pixels;
    s->views[dst] = v->dst;
    s->sdr[dst] = v->plan.color == VIDEO_PQ709 || v->plan.color == VIDEO_HLG709 ||
