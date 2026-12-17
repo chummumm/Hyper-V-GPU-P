@@ -8,13 +8,13 @@
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xJpf hyper-v-gpu-p-0.3.0-debian13-amd64.tar.xz
-cd hyper-v-gpu-p-0.3.0-debian13-amd64
+tar -xJpf hyper-v-gpu-p-0.4.0-debian13-amd64.tar.xz
+cd hyper-v-gpu-p-0.4.0-debian13-amd64
 uname -r
 ls modules
 ```
 
-2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.3.0 发行包里的内核模块仍使用 DKMS 版本 0.1.0，已安装该版本的客机只需更新用户态。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板默认关闭自动安装，更新内核时需为对应版本安装模块。
+2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.4.0 发行包里的内核模块仍使用 DKMS 版本 0.1.0，已安装该版本的客机只需更新用户态。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板默认关闭自动安装，更新内核时需为对应版本安装模块。
 
 ```bash
 sudo cp -a --no-preserve=ownership src/gpup-0.1.0 /usr/src/
@@ -41,6 +41,8 @@ sudo modprobe gpup
 ls -l /dev/dri/
 gpup-video info
 ```
+
+从 v0.3.0 升级时，只需更新驱动文件、全部硬链接和 `bin/gpup-video`，Vulkan 清单保持原样。
 
 从 v0.1.1 或 v0.2.0 升级时，保留已安装的内核模块和配套加载器。同步更新 `bin/gpup-video` 和 `lib/gpup_icd.json`。如果使用系统 ICD 清单，保留其库名，将 `api_version` 改为 `1.2.0`。先在目标文件系统内暂存并校验新 `gpup.so`，再为四个入口创建指向它的硬链接，逐个重命名替换旧入口。若已配置 Plex，同步替换服务库目录下的 `gpup_drv_video.so` 硬链接。不要向正在被映射的库文件原地写入数据。替换后检查各入口的设备号和 inode 一致。已经启动的进程继续使用旧映射，新启动的进程会加载新版。
 
@@ -76,6 +78,16 @@ modinfo "$BUILD/gpup-0.1.0/gpup.ko"
 | 7–14 | Other，名称为空 | 均未报告 GPU MMU 或 I/O MMU 支持。创建普通 GPU 虚拟地址上下文时返回 EINVAL |
 
 [微软的引擎说明](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/)指出多个引擎可能共用底层资源。[Intel 枚举](https://github.com/intel/gmmlib/blob/intel-gmmlib-22.10.2/Source/inc/umKmInc/UmKmEnum.h)有虚拟编号，[i915 文档](https://docs.kernel.org/6.9/gpu/i915.html)说明各引擎用途。编号表只适用于实测配置。通用节点 0–5 均通过了 8 次队列信号测试。并发运行两路硬转码、独立视频读回、Vulkan 复制和固定计算，结果与各自对照一致。测试没有测量物理单元占用率。
+
+## 视频流水线
+
+在 VA-API 的一个显示连接内，解码器可处理下一帧，视频处理队列可对上一帧缩放、转色或叠加字幕，编码器可同时读取更早一帧。每个硬件上下文最多保留一份未取回的结果。编码请求、输入表面和输出缓冲区在对应的完成标记返回前不会被复用。下一次编码读取上一帧的码率反馈和重建状态，支持 H.264、HEVC、VP9 和 AV1。
+
+- [驱动](../native/gpup/va_pipeline.h)在使用输入前检查生产者，在覆盖、导出、释放或显式同步表面前也检查仍在读取它的任务。关闭上下文时等待各阶段完成。外部导入或已经导出的画面仍在交接点同步。遇到设备丢失、超时或完成标记错误时，驱动报告失败并丢弃失效的编码参考状态。
+- `vaQuerySurfaceStatus` 可以查询画面是否就绪。`vaSyncBuffer` 和 `vaSyncSurface2` 以零超时轮询时，未就绪返回超时，调用方可稍后重试。应用每帧立即取回输出或复用同一张画面时，重叠机会会减少。
+- `gpup-video` 使用 `-async_depth 2`，让 FFmpeg 同时保留两个编码任务。此前版本的默认值为 1。客户端自行启动 FFmpeg 时需要自行设置队列深度。Plex 和 Chromium 的应用选项维持原样。
+- 临时设置 `GPUP_TRACE_PIPELINE=1`，退出时可见延后取结果的各阶段提交计数。`paired` 和 `triple` 分别统计采样时至少两个和三个阶段的 GPU 完成标记尚未到达的次数。每次延后取结果时采样一次。同一帧可能涉及多次采样，计数不能换算为帧数、引擎占用率或物理执行时间。设置 `GPUP_SERIAL_VIDEO=1` 可在单次测试中切回逐阶段等待，做完对照后取消该环境变量。
+- 依赖检查使用客机可读的 WDDM 完成标记。遇到尚未完成的依赖时，CPU 仍需等待。驱动保留应用分别提交的滤镜边界。
 
 ## 应用如何找到驱动
 
