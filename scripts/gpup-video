@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 root=${GPUP_TOOLS:-${GPUP_PREFIX:-/opt/gpup}/video}
+if [[ -z ${GPUP_TOOLS:-} && ! -d "$root" ]]; then root=/usr/bin; fi
 native=${GPUP_PREFIX:-/opt/gpup}/lib
 export LD_LIBRARY_PATH="$native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 unset GALLIUM_DRIVER

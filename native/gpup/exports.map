@@ -1,5 +1,0 @@
-{
-  global: gbmint_get_backend; __vaDriverInit_1_22; vk_icd*; gpup_3d_*; gpup_encode_*; gpup_compute_square;
-          clGetExtensionFunctionAddress; clGetPlatformInfo; clIcdGetPlatformIDsKHR;
-  local: *;
-};

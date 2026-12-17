@@ -23,11 +23,11 @@ gpup-video decode10 output10.mp4 frame-data.p010
 | OpenGL、OpenGL ES | EGL 或 GLX 加载 Gallium，Iris 编译着色器并提交绘制 |
 | Vulkan | Vulkan Loader 按 ICD 清单加载同一文件，ANV 编译 SPIR-V 并实现图形管线和交换链 |
 | VA-API | libva 按驱动名加载同一文件，支持视频解码、处理和编码 |
-| 媒体 OpenCL | 仅支持已列出的预编译程序和表面共享，详情见[原生媒体测试](NATIVE.zh-CN.md) |
+| 媒体 OpenCL | 仅支持预编译程序和表面共享，详情见[媒体共享](NATIVE.zh-CN.md#opencl-与视频帧共享) |
 
 `gpup.so`、`gpup_drv_video.so`、`gpup_gbm.so`、`libgallium-26.3.2.so` 是同一个文件的硬链接。它们在同一文件系统中共享一个 inode。系统和媒体服务可以使用不同的加载库。各进程仍分别创建 GPU 上下文。合并不会自动把进程间传输变成零拷贝。
 
-Iris 和 ANV 用同一个 WDDM 后端把 GEM 对象绑定到指定的 GPU 虚拟地址，提交到 GPU-P，等待宿主完成后再更新 DRM 同步对象。内核保留一个渲染节点和 `cardN`。原生路径无需 `/dev/dxg`、D3D12 或 DXCore。
+Iris 和 ANV 用同一个 WDDM 后端把 GEM 对象绑定到指定的 GPU 虚拟地址，提交到 GPU-P，等待宿主完成后再更新 DRM 同步对象。内核保留一个渲染节点和 `cardN`。
 
 - 当前 Vulkan 后端提供一条渲染队列，面向 Vulkan 1.1 应用。GPU-P 没有 ANV 需要的稀疏空页映射。驱动给命令缓冲区额外分配已映射的预取空间，向应用报告的可写长度保持不变。稀疏绑定、导入用户指针和性能查询不受支持。单次分配上限 256 MiB。
 - 在 Wayland 下，Vulkan WSI 将线性 DMA-BUF 交给合成器。交换链可能包含 GPU 内部的复制。提交后同步等待限制了并行度。未验证 Vulkan 一致性、任意游戏、X11 呈现或完整桌面。
@@ -48,7 +48,7 @@ export IGA64=/path/to/iga64 OCLOC=/path/to/ocloc
 scripts/build-gpup.sh "$PWD/gpup-build"
 ```
 
-统一入口用同一棵 Mesa 树生成媒体表和图形代码。只链接一次 GPU 驱动。旧的专项离屏探针 `vk_probe.o` 不参与链接。输出在 `gpup-build/lib/`。其中还有匹配的 EGL、GLX、GBM、DRI 和 libdrm 加载库。构建过程不替换系统文件。
+统一入口用同一棵 Mesa 树生成媒体表和图形代码。只链接一次 GPU 驱动。输出在 `gpup-build/lib/`。其中还有匹配的 EGL、GLX、GBM、DRI 和 libdrm 加载库。构建过程不替换系统文件。
 
 ## 部署与验证
 
@@ -65,7 +65,7 @@ gpup-wayland tests/gpup/check-stack.sh
 gpup-wayland chromium
 ```
 
-[检查脚本](../tests/gpup/check-stack.sh)验证硬链接、ICD 目标、核显名称和 Mesa 版本，再用 vkcube 绘制多个分辨率。可依次传入库目录、ICD 路径和媒体库目录。[gpup-video](../scripts/gpup-video) 默认从 `/opt/gpup/video` 调用带有 VA-API 支持的 `ffmpeg` 和 `vainfo`。也可将 `GPUP_TOOLS` 指向它们所在的目录。迁移旧安装时先核实哪些现用启动脚本、服务配置和工具仍在旧包的卸载清单中，保留现用内容，再清理旧包。
+[检查脚本](../tests/gpup/check-stack.sh)验证硬链接、ICD 目标、核显名称和 Mesa 版本，再用 vkcube 绘制多个分辨率。可依次传入库目录、ICD 路径和媒体库目录。[gpup-video](../scripts/gpup-video) 优先从 `/opt/gpup/video` 调用带有 VA-API 支持的 `ffmpeg` 和 `vainfo`，目录不存在时使用 `/usr/bin`。也可将 `GPUP_TOOLS` 指向它们所在的目录。
 
 ### 系统 Vulkan 清单
 
@@ -131,7 +131,7 @@ gpup-wayland env GBM_BACKENDS_PATH=/opt/gpup/lib \
 - 驱动范围 256×128 至 1920×1088，宽为 16 的倍数，高为 8 的倍数。两端尺寸各经 libva 直接编码并独立解码 16 帧。Chromium 156 测过 640×360、1280×720 和 1920×1080。256×128 的 WebCodecs 探测返回不支持。
 - [WebCodecs 页](../tests/webcodecs.html)中 VP9 硬编接硬解 64 帧，另一路硬编接软件解码 180 帧，逐帧检查颜色和标记。配合媒体事件和驱动完成计数判断硬件调用。此次单客机验证中后一路只有 1 个关键帧，另外 179 帧为预测帧。
 
-使用 [build-tests.sh](../tests/gpup/build-tests.sh) 构建后，`vp9-pack` 只离线检查命令边界、概率表输入、前帧运动信息开关和码率反馈。下面的 [vp9-encode](../tests/gpup/vp9-encode.c) 需要实机，输入为可回绕的 640×384 NV12 文件，参数为目标 bit/s，0 表示固定量化。请在空的测试目录运行，避免覆盖同名输出。
+测试构建另需 FFmpeg 7 的 libavformat、libavcodec 和 libavutil 开发文件，以及 libva、libva-drm 和 GBM 库。执行 `tests/gpup/build-tests.sh "$PWD/gpup-build/objects"` 构建测试后，`vp9-pack` 只离线检查命令边界、概率表输入、前帧运动信息开关和码率反馈。下面的 [vp9-encode](../tests/gpup/vp9-encode.c) 需要实机，输入为可回绕的 640×384 NV12 文件，参数为目标 bit/s，0 表示固定量化。请在空的测试目录运行，避免覆盖同名输出。
 
 ```bash
 ffmpeg -v error -f lavfi -i testsrc2=size=640x384:rate=30 -frames:v 12 -pix_fmt nv12 -f rawvideo input.nv12
@@ -170,10 +170,3 @@ env LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 - 将 URL 换成 `/tests/gpup/iris.html` 可测 WebGL 2 和兼容级 WebGPU。使用 GL 合成的纯无头测试得到 Intel 适配器，`core=false`。需要 WebGPU Core 时仍使用上面的离屏 Wayland 命令。Chromium 在 [GPU 初始化](https://github.com/chromium/chromium/blob/main/gpu/ipc/service/gpu_init.cc)时检查 Ozone 的 Vulkan 互操作能力，[WebGPU 后端选择](https://github.com/chromium/chromium/blob/main/gpu/command_buffer/service/webgpu_decoder_impl.cc)还会检查实际上下文。
 
 浏览器可能先用视频处理单元试写一张画面，再将同一张画面交给解码器。驱动在两者之间保留已导出的 PRIME 存储，重新绑定 GPU 地址。硬解完成计数中的 `downloads=0` 表示驱动没有下载解码画面到 CPU。线性输出仍可能需要 GPU 转排，画布验证也会主动读回像素，不能据此推断全链路零拷贝。
-
-## 已验证与限制
-
-- 同一份 Mesa 26.3.2 构建在两台 Debian 13 客机上通过。系统 Mesa 分别为 25.0.7 与 26.1.6。两台均通过 [EGL 像素测试](../tests/gpup/iris.c)，100 次绘制各核对 128×128 个像素。
-- 标准 vkcube 在 Weston 的 Wayland 窗口绘制带纹理的立方体。两台均验证 320×240、800×600、1280×720、1920×1080。另在 1280×720 连续呈现 176 和 179 帧，抓取合成后的两帧核对纹理与转角。使用虚拟输出，未验证物理显示器直出。
-- Chromium 使用 GL 合成和 WebGPU 兼容模式。[Debian 启动片段](../compat/wayland/zz-gpup-iris)在匹配的 Wayland 会话中选择 OpenGL ES 适配器和兼容模式。两台均验证了沙箱、硬件合成、WebGL 2、4× MSAA、32 次模板绘制、非回退 WebGPU 计算和绘制。H.264、HEVC、VP9、AV1 四段 720p 视频的媒体事件均为 VaapiVideoDecoder。以下新增的 Core 与硬编测试仅在一台客机完成。
-- 单机 Plex 复测五段实片各 12 秒，含一段 SDR、四段 4K HDR10 转 SDR，全部使用 VA 硬解和 H.264 硬编码。四段 HDR 使用 GPU 缩放和 OpenCL 转色。独立软件解码合计 1,440 帧。另做 H.264、HEVC、AV1 编码与转码的 MP4 和 MKV 回读，共 12 组 288 帧。未据此推断长时间稳定性、所有客户端表现或全链路零拷贝。

@@ -1,10 +1,27 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Build a stand-alone experimental source tree. No change to the legacy target.
 set -euo pipefail
-[[ $# == 2 ]] || { echo "Usage: $0 WSL2-Linux-Kernel NEW-output-directory" >&2; exit 2; }
-root=$(cd "$(dirname "$0")/.." && pwd)
-kernel="$root/kernel/gpup"
-"$root/scripts/prepare-dxgkrnl.sh" "$1" "$2"
-patch --batch --fuzz=0 --no-backup-if-mismatch -p1 -d "$2" < "$kernel/drm-only.patch"
-install -m 0644 "$kernel"/{Makefile,dkms.conf,gpup_drm.c,gpup_drm.h} "$root/kernel/dxgdrm/dxgdrm.h" "$2/"
+
+if [[ $# != 2 ]]; then
+    echo "Usage: $0 WSL2-Linux-Kernel-source NEW-output-directory" >&2
+    exit 2
+fi
+src=$(realpath -e "$1")
+out=$(realpath -m "$2")
+fixes=$(cd "$(dirname "$0")/../kernel/gpup" && pwd)
+(cd "$src" && sha256sum --check --strict "$fixes/upstream.sha256")
+mkdir -p "$(dirname "$out")"
+mkdir "$out"
+mkdir -p "$out/include/uapi/misc"
+while read -r _ file; do
+    case "$file" in
+        drivers/hv/dxgkrnl/*) dest=${file##*/} ;;
+        include/uapi/misc/d3dkmthk.h) dest=$file ;;
+        *) exit 1 ;;
+    esac
+    install -m 0644 "$src/$file" "$out/$dest"
+done < "$fixes/upstream.sha256"
+install -m 0644 "$fixes"/{Makefile,dkms.conf,dxgquery.h,dxgdrm.h,gpup_drm.c,gpup_drm.h} "$out/"
+for change in "$fixes"/000{1,2}-*.patch "$fixes"/drm-only.patch; do
+    patch --batch --fuzz=0 --no-backup-if-mismatch -d "$out" -p1 < "$change"
+done

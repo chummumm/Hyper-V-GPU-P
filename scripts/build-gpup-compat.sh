@@ -19,7 +19,7 @@ patch --batch --fuzz=0 -s -o va.c "$VA_SRC/va/va.c" <"$root/compat/libva/gpup-lo
 common=(-O2 -fPIC -shared -std=gnu11 -D_GNU_SOURCE -Wl,-z,defs,-z,now,-z,relro)
 "$cc" "${common[@]}" -fvisibility=hidden -DHAVE_VISIBILITY=1 -DMAJOR_IN_SYSMACROS=1 \
    -DHAVE_OPEN_MEMSTREAM=1 -DHAVE_LIBDRM_ATOMIC_PRIMITIVES=1 -I. -I"$DRM_SRC" \
-   -I"$DRM_SRC/include/drm" -isystem uapi -I"$root/kernel/gpup" -I"$root/kernel/dxgdrm" \
+   -I"$DRM_SRC/include/drm" -isystem uapi -I"$root/kernel/gpup" \
    -I"$root/native/gpup" -I"$DXG" "$root/compat/libdrm/gpup-ids.c" xf86drm.c \
    "$DRM_SRC"/xf86drm{Hash,Mode,Random,SL}.c -Wl,-soname,libdrm.so.2 -o libdrm.so.2
 "$cc" "${common[@]}" -pthread -I"$VA" -I"$VA_SRC/va" -I"$VA_SRC" -DHAVE_SECURE_GETENV \

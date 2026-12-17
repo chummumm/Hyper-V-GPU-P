@@ -12,6 +12,6 @@ shift
 }
 case "$out/" in "$(realpath "$MESA")/"*) echo 'Choose an output outside Mesa' >&2; exit 2;; esac
 mkdir "$out"
-bash "$scripts/build-gpup-native.sh" --objects-only "$out/objects"
+bash "$scripts/build-media-objects.sh" "$out/objects"
 bash "$scripts/build-gpup-iris.sh" "$out/objects" "$out/mesa" "$@"
 ln -s mesa/lib "$out/lib"

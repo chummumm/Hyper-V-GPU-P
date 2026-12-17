@@ -14,13 +14,11 @@ cd "$1"
 "${CC:-cc}" -O2 -Wall -Werror -shared -fPIC -isystem "$MESA/src" \
  -isystem "${AVINC:-/usr/include}" -isystem "${VA:-/usr/include}" -isystem "${DRMINC:-/usr/include/libdrm}" \
  "$root/tests/gpup/prime-pool.c" -l:libgbm.so.1 -l:libva.so.2 -o prime-pool.so
-"${CC:-cc}" -O2 -Wall -Werror -isystem "$MESA/include" "$root/tests/gpup/vk-copy.c" \
- -l:libvulkan.so.1 -o vk-copy
 "${CC:-cc}" -O2 -Wall -Werror "$root/tests/gpup/check-scale.c" -lm -o check-scale
 "${CC:-cc}" -O2 -Wall -Werror "$root/tests/gpup/check-pq.c" -lm -o check-pq
 for test in nodes engines state; do
   "${CC:-cc}" -O2 -Wall -Werror -Wno-unused-function -I"$root/native/gpup" \
-    -I"$root/kernel/gpup" -I"$root/kernel/dxgdrm" -isystem "${DRMINC:-/usr/include/libdrm}" -I"$DXG" \
+    -I"$root/kernel/gpup" -isystem "${DRMINC:-/usr/include/libdrm}" -I"$DXG" \
     "$root/tests/gpup/$test.c" -o "$test"
 done
 # Same VA translation unit, compiled only into this white-box test.
