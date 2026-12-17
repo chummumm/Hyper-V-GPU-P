@@ -8,13 +8,13 @@
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xJpf hyper-v-gpu-p-0.1.0-debian13-amd64.tar.xz
-cd hyper-v-gpu-p-0.1.0-debian13-amd64
+tar -xJpf hyper-v-gpu-p-0.1.1-debian13-amd64.tar.xz
+cd hyper-v-gpu-p-0.1.1-debian13-amd64
 uname -r
 ls modules
 ```
 
-2. 选择一种安装方法。推荐使用包内源码和 DKMS。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板默认关闭自动安装，更新内核时需为对应版本安装模块。
+2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.1.1 发行包里的内核模块仍使用 DKMS 版本 0.1.0，已安装该版本的客机只需更新用户态。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板默认关闭自动安装，更新内核时需为对应版本安装模块。
 
 ```bash
 sudo cp -a --no-preserve=ownership src/gpup-0.1.0 /usr/src/
@@ -125,7 +125,7 @@ bash scripts/build-gpup-compat.sh "$PWD/gpup-compat"
 
 ### 用 Intel 编译器运行应用提交的程序
 
-从当前源码构建的驱动支持部分 OpenCL C 1.2 程序。此功能在 v0.1.0 发行包之后加入。升级前请为使用 OpenCL 转色的进程准备 Intel 编译器。图形和普通 VA-API 编解码不需要运行时编译器。
+v0.1.1 起支持部分 OpenCL C 1.2 程序。升级前请为使用 OpenCL 转色的进程准备 Intel 编译器。图形和普通 VA-API 编解码不需要运行时编译器。
 
 应用调用 `clBuildProgram` 时，驱动启动一次 [Intel ocloc](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8)，提交源代码和支持的编译选项。编译完成后，驱动读取 Xe 二进制中的内核、参数布局和资源需求，在应用自己的 GPU 上下文中提交任务。编译器不接收视频帧。驱动不再按源码摘要选择固定的色调映射算法。
 
