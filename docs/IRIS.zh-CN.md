@@ -86,8 +86,39 @@ gpup-wayland env GBM_BACKENDS_PATH=/opt/gpup/lib \
 
 - WebGPU Core 计算、离屏绘图和画布像素回读通过。未做完整一致性测试。测试配置中 Wayland 会记录 Vulkan 窗口实现不兼容的提示，GL 合成和上述 WebGPU 检查仍通过。
 - H.264 High 与 AV1 Main 8 位在 720p、1080p 均通过 64 帧测试，720p 另测 145 帧。独立软件解码的 546 帧颜色和移动标记均正确。H.264 支持帧级码率反馈和可选填充，最长 120 帧自动刷新。AV1 的单 tile 合并帧头路径使用整帧量化值，不保留逐区域质量差异。线性 NV12 的 DMA-BUF 可以直接供编码器读取。画布转 NV12 仍可能产生转换或复制。
-- VP9 Profile 0 和 2 仅开放 VA 解码。离线 `vp9-pack` 只验证静态概率模式的压缩帧头输入，未提交硬件任务。尚缺概率上下文更新、参考帧和编码命令的联调。
-- 纯 `--headless` 下四种样片都没有完成 VA 硬解帧。H.264、VP9、AV1 回退到软件，HEVC 播放失败。强启编码时出现 GPU 进程退出。无桌面环境建议继续使用离屏 Wayland。
+#### VP9 硬件编码
+
+原生 VA 驱动通过 Xe-LPM+ VDEnc 和 HCP 生成 VP9 Profile 0 码流。它与 HEVC 共用输入导入、重建图像和缩小参考图的布局，以及命令提交和等待逻辑。上层应用直接使用标准 VA 接口，无需改浏览器文件。WebCodecs 画布仍需要上传，已导入的兼容 NV12 表面可直接作为编码输入。
+
+- 仅支持 8 位 NV12、单 tile、向前预测和一个历史参考帧。驱动生成帧头，固定概率表，关闭跨帧概率更新和环路滤波。只有前一帧刷新过的参考槽可作为 LAST。多层编码、独立的第二参考帧、分段、无损模式及 10 位 VP9 编码不在支持范围。Profile 2 仍只解码。
+- VA 编码入口为 `VAEntrypointEncSliceLP`。支持 CQP 和按帧反馈的 CBR。CBR 会调节量化值，不向 VP9 帧追加填充数据，低复杂度场景可能低于目标码率。Chromium 的[低功耗入口筛选](https://chromium.googlesource.com/chromium/src/+/main/media/gpu/vaapi/vaapi_wrapper.cc)检查 CBR，[VP9 编码调用](https://chromium.googlesource.com/chromium/src/+/main/media/gpu/vaapi/vaapi_video_encode_accelerator.cc)使用 CQP，由浏览器选择量化值。
+- 驱动范围 256×128 至 1920×1088，宽为 16 的倍数，高为 8 的倍数。两端尺寸各经 libva 直接编码并独立解码 16 帧。Chromium 156 测过 640×360、1280×720 和 1920×1080。256×128 的 WebCodecs 探测返回不支持。
+- [WebCodecs 页](../tests/webcodecs.html)中 VP9 硬编接硬解 64 帧，另一路硬编接软件解码 180 帧，逐帧检查颜色和标记。配合媒体事件和驱动完成计数判断硬件调用。此次单客机验证中后一路只有 1 个关键帧，另外 179 帧为预测帧。
+
+使用 [build-tests.sh](../tests/gpup/build-tests.sh) 构建后，`vp9-pack` 只离线检查命令边界、概率表输入、前帧运动信息开关和码率反馈。下面的 [vp9-encode](../tests/gpup/vp9-encode.c) 需要实机，输入为可回绕的 640×384 NV12 文件，参数为目标 bit/s，0 表示固定量化。请在空的测试目录运行，避免覆盖同名输出。
+
+```bash
+ffmpeg -v error -f lavfi -i testsrc2=size=640x384:rate=30 -frames:v 12 -pix_fmt nv12 -f rawvideo input.nv12
+for rate in 0 800000 2000000; do
+  LIBVA_DRIVER_NAME=gpup LIBVA_DRIVERS_PATH=/opt/gpup/lib \
+    ./vp9-encode "$rate" <input.nv12 >"vp9-$rate.ivf"
+  ffmpeg -v error -xerror -i "vp9-$rate.ivf" -f null -
+done
+```
+
+#### 不启动显示服务器的 Chromium
+
+只需要兼容级 WebGPU 计算与绘制时，可在已安装这套 Mesa 的客机上使用纯无头模式。用独立浏览器进程访问本机测试页面。下面假定在仓库根目录提供的本地 HTTP 服务监听 8000 端口。
+
+```bash
+chromium --headless --enable-gpu --use-angle=gl-egl \
+  --use-webgpu-adapter=opengles --force-webgpu-compat \
+  http://127.0.0.1:8000/tests/gpup/iris.html
+```
+
+在本次测试的 Chromium 156 中，兼容模式拿到非回退的 Intel 适配器，计算、绘制和画布像素检查通过，`core=false`。同一客机纯无头强制开启 Vulkan 与 GL 互操作仍拿不到 Core 适配器。[GPU 初始化](https://github.com/chromium/chromium/blob/main/gpu/ipc/service/gpu_init.cc)还会检查 Ozone 平台能力，[Wayland](https://github.com/chromium/chromium/blob/main/ui/ozone/platform/wayland/ozone_platform_wayland.cc) 和 [Headless](https://github.com/chromium/chromium/blob/main/ui/ozone/platform/headless/ozone_platform_headless.cc) 的声明不同。仅凭 GPU 功能列表中的 enabled 无法确认网页确实获得了适配器。
+
+纯无头视频测试中 H.264、VP9、AV1 回退到软件，HEVC 播放失败，早期强启硬编曾导致 GPU 进程退出。需要 WebGPU Core 或视频硬件加速时请使用上方的离屏 Wayland 方案。该方案保留浏览器沙箱。
 
 ## 已验证与限制
 

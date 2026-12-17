@@ -291,15 +291,10 @@ static unsigned encode_batch(struct gpup_encoder *e, uintptr_t input) {
    return dw-storage;
 }
 
-enum enc_codec { ENC_AVC, ENC_HEVC, ENC_AV1 };
-static struct gpup_encoder *open_encoder(int fd, unsigned w, unsigned h, unsigned qp, unsigned gop, enum enc_codec codec, bool tenbit) {
-   if (w<128 || w>3840 || w%16 || h<64 || h>2160 || h%2 || qp<10 || qp>51 || !gop || gop>120)
-      return NULL;
-   struct gpup_encoder *e=calloc(1,sizeof *e);
-   if (!e) return NULL;
-   e->gpu.fd=-1;
-   e->cache.limit = MAX_SURFACES;
-   e->w=w; e->h=h; e->qp=qp; e->gop=gop;
+enum enc_codec { ENC_AVC, ENC_HEVC, ENC_AV1, ENC_VP9 };
+// The offline batch tests use the same offsets and allocation bounds as hardware.
+static unsigned encoder_layout(struct gpup_encoder *e, enum enc_codec codec, bool tenbit) {
+   unsigned w=e->w, h=e->h;
    e->pitch=align_to(w*(tenbit?2:1),128);
    e->uv=align_to(h,32);
    e->surface=align_to(e->pitch*(e->uv+align_to((h+1)/2,32)),UNIT);
@@ -321,6 +316,18 @@ static struct gpup_encoder *open_encoder(int fd, unsigned w, unsigned h, unsigne
    span+=2*e->mv_size;
    // Keep both LAST and GOLDEN live while reconstructing the next frame.
    if (codec==ENC_AV1) span+=e->surface+e->ds_size+e->ds8_size+e->mv_size;
+   return span;
+}
+
+static struct gpup_encoder *open_encoder(int fd, unsigned w, unsigned h, unsigned qp, unsigned gop, enum enc_codec codec, bool tenbit) {
+   if (w<128 || w>3840 || w%16 || h<64 || h>2160 || h%2 || qp<10 || qp>51 || !gop || gop>120)
+      return NULL;
+   struct gpup_encoder *e=calloc(1,sizeof *e);
+   if (!e) return NULL;
+   e->gpu.fd=-1;
+   e->cache.limit = MAX_SURFACES;
+   e->w=w; e->h=h; e->qp=qp; e->gop=gop;
+   unsigned span=encoder_layout(e,codec,tenbit);
    if (init_hw(&e->gpu,fd,span,1)) { free(e); return NULL; }
    return e;
 }

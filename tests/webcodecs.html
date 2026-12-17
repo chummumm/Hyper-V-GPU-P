@@ -19,7 +19,8 @@ function canvas(readback) {
 }
 
 async function check(codec, format, software) {
-  const frames = software ? 64 : 12;
+  const vp9 = codec.startsWith("vp09");
+  const frames = vp9 ? (software ? 180 : 64) : (software ? 64 : 12);
   const config = {
     codec, width, height, framerate: 30, bitrate: 3000000,
     bitrateMode: "constant", latencyMode: "realtime",
@@ -46,11 +47,21 @@ async function check(codec, format, software) {
     for (let i = 0; i < frames; i++) {
       source.fillStyle = i % 2 ? "#00ff00" : "#ff0000";
       source.fillRect(0, 0, width, height);
+      if (vp9) {
+        // Moving detail exercises temporal prediction beyond the two probe pixels.
+        for (let y = 390; y < height; y += 48) {
+          for (let x = -48; x < width; x += 48) {
+            const l = ((x / 48 + 13) * 71 + y * 53) & 255;
+            source.fillStyle = 'rgb(' + l + ',' + ((l * 17) & 255) + ',' + ((l * 59) & 255) + ')';
+            source.fillRect(x + (i * 3) % 48, y, 42, 42);
+          }
+        }
+      }
       source.fillStyle = "white";
       source.fillRect((i % 12) * 100, 10, 100, 100);
       const frame = new VideoFrame(source.canvas, { timestamp: Math.round(i * 1e6 / 30) });
       try {
-        encoder.encode(frame, { keyFrame: i % 30 === 0 });
+        encoder.encode(frame, { keyFrame: vp9 && software ? i === 0 : i % 30 === 0 });
       } finally {
         frame.close();
       }
@@ -92,7 +103,7 @@ async function check(codec, format, software) {
   return { status: pass ? "pass" : "fail", decoded, badColor, badMarker };
 }
 
-for (const [codec, format, software] of [["avc1.64001f"], ["av01.0.05M.08"],
+for (const [codec, format, software] of [["avc1.64001f"], ["av01.0.05M.08"], ["vp09.00.31.08"],
                                ["avc1.64001f", "avc", true], ["avc1.64001f", "annexb", true],
                                ["av01.0.05M.08", null, true], ["vp09.00.31.08", null, true]]) {
   const key = software ? codec + " software decode" + (format ? " " + format : "") : codec;

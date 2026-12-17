@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Progressive VA decoding, optional 3D video processing and AVC/HEVC/AV1 encoding.
+// Progressive VA decoding, optional 3D video processing and AVC/HEVC/AV1/VP9 encoding.
 #include <va/va_backend.h>
 #include <va/va_backend_vpp.h>
 #include "video_scale.h"
@@ -93,7 +93,9 @@ struct session {
       VASurfaceID input, previous;
       bool external;
       unsigned width, height, count, keys, crop_right;
-      bool active, have_picture, have_slice, hevc, av1, tenbit;
+      bool active, have_picture, have_slice, hevc, av1, vp9, tenbit;
+      VAEncPictureParameterBufferVP9 v9;
+      uint8_t vp9_ref_mask;
       struct av1_enc_request a1;
       struct hevc_request req;
       struct frame_rate rate;
@@ -123,7 +125,7 @@ static const VAImageFormat bgra = {
 };
 static VAImageFormat nv = {.fourcc = VA_FOURCC_NV12, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 12};
 static VAImageFormat ten = {.fourcc = VA_FOURCC_P010, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 24};
-enum { AVC_CONFIG = 1, HEVC8_CONFIG, HEVC_CONFIG, VP9_CONFIG, VP9_10_CONFIG, AV1_CONFIG, ENCODE_CONFIG, HEVC_ENC_CONFIG, HEVC10_ENC_CONFIG, SCALE_CONFIG, AVC_AVBR_CONFIG, HEVC_AVBR_CONFIG, HEVC10_AVBR_CONFIG, AV1_ENC_CONFIG, AV1_AVBR_CONFIG, PROFILES = sizeof supported / sizeof supported[0] };
+enum { AVC_CONFIG = 1, HEVC8_CONFIG, HEVC_CONFIG, VP9_CONFIG, VP9_10_CONFIG, AV1_CONFIG, ENCODE_CONFIG, HEVC_ENC_CONFIG, HEVC10_ENC_CONFIG, SCALE_CONFIG, AVC_AVBR_CONFIG, HEVC_AVBR_CONFIG, HEVC10_AVBR_CONFIG, AV1_ENC_CONFIG, AV1_AVBR_CONFIG, VP9_ENC_CONFIG, PROFILES = sizeof supported / sizeof supported[0] };
 static unsigned config_id(VAProfile p) {
    switch (p) {
    case VAProfileAV1Profile0: return AV1_CONFIG;
@@ -152,7 +154,7 @@ static Status entry(V c, VAProfile p, VAEntrypoint *e, int *n) {
       if (p == supported[k]) {
          e[0] = p == VAProfileNone ? VAEntrypointVideoProc : VAEntrypointVLD;
          *n = 1;
-         if (p == VAProfileAV1Profile0 || p == VAProfileH264High || p == VAProfileHEVCMain || p == VAProfileHEVCMain10)
+         if (p == VAProfileVP9Profile0 || p == VAProfileAV1Profile0 || p == VAProfileH264High || p == VAProfileHEVCMain || p == VAProfileHEVCMain10)
             e[(*n)++] = VAEntrypointEncSliceLP;
          return 0;
       }
@@ -160,6 +162,19 @@ static Status entry(V c, VAProfile p, VAEntrypoint *e, int *n) {
    return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
 }
 static Status attrs(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n) {
+   if (p == VAProfileVP9Profile0 && e == VAEntrypointEncSliceLP) {
+      for (int i=0; i<n; i++) {
+         switch (a[i].type) {
+         case VAConfigAttribRTFormat: a[i].value = VA_RT_FORMAT_YUV420; break;
+         case VAConfigAttribRateControl: a[i].value = VA_RC_CQP | VA_RC_CBR; break;
+         case VAConfigAttribEncMaxRefFrames: case VAConfigAttribEncMaxSlices: a[i].value = 1; break;
+         case VAConfigAttribPredictionDirection: a[i].value = VA_PREDICTION_DIRECTION_PREVIOUS; break;
+         case VAConfigAttribEncPackedHeaders: case VAConfigAttribEncInterlaced: a[i].value = 0; break;
+         default: a[i].value = VA_ATTRIB_NOT_SUPPORTED; break;
+         }
+      }
+      return 0;
+   }
    if (p == VAProfileAV1Profile0 && e == VAEntrypointEncSliceLP) {
       const VAConfigAttribValEncAV1Ext1 filters = {.bits = {.interpolation_filter=1, .min_segid_block_size_accepted=16}};
       const VAConfigAttribValEncAV1Ext2 limits = {.bits = {
@@ -248,9 +263,10 @@ static Status config_kind(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, i
       unsigned mode = 0;
       for (int i = 0; i < n; i++) {
          if (a[i].type == VAConfigAttribRateControl) {
+            REQ(p != VAProfileVP9Profile0 || a[i].value != VA_RC_AVBR);
             REQ(!mode && (a[i].value == VA_RC_CQP ||
                           a[i].value == VA_RC_AVBR || (a[i].value == VA_RC_CBR &&
-                          (p == VAProfileH264High || p == VAProfileAV1Profile0))));
+                          (p == VAProfileH264High || p == VAProfileAV1Profile0 || p == VAProfileVP9Profile0))));
             mode = a[i].value;
             continue;
          }
@@ -263,7 +279,8 @@ static Status config_kind(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, i
              (a[i].value & ~cap.value) == 0 : a[i].value == cap.value));
       }
       bool avbr = mode == VA_RC_AVBR;
-      *id = p == VAProfileAV1Profile0 ? (avbr ? AV1_AVBR_CONFIG : AV1_ENC_CONFIG) :
+      *id = p == VAProfileVP9Profile0 ? VP9_ENC_CONFIG :
+            p == VAProfileAV1Profile0 ? (avbr ? AV1_AVBR_CONFIG : AV1_ENC_CONFIG) :
             p == VAProfileHEVCMain10 ? (avbr ? HEVC10_AVBR_CONFIG : HEVC10_ENC_CONFIG) :
             p == VAProfileHEVCMain ? (avbr ? HEVC_AVBR_CONFIG : HEVC_ENC_CONFIG) :
             avbr ? AVC_AVBR_CONFIG : ENCODE_CONFIG;
@@ -371,10 +388,11 @@ static Status attributes(V c, VAConfigID id, VASurfaceAttrib *a, unsigned *n) {
    // require a 2176-row surface. Match the bounds in create().
    const VASurfaceAttribType limits[] = {VASurfaceAttribMinWidth, VASurfaceAttribMinHeight,
                                          VASurfaceAttribMaxWidth, VASurfaceAttribMaxHeight};
-   const bool enc = hevc_encoder(id) || av1_encoder(id) || id == ENCODE_CONFIG || id == AVC_AVBR_CONFIG;
+   const bool vp9 = id == VP9_ENC_CONFIG;
+   const bool enc = vp9 || hevc_encoder(id) || av1_encoder(id) || id == ENCODE_CONFIG || id == AVC_AVBR_CONFIG;
    const int minimum = id == SCALE_CONFIG ? 2 : 16;
-   const int value[] = {enc ? 128 : minimum, enc ? (av1_encoder(id) ? 128 : 64) : minimum,
-                        3840, av1_encoder(id) ? 2176 : 2160};
+   const int value[] = {vp9 ? 256 : enc ? 128 : minimum, enc ? (av1_encoder(id) || vp9 ? 128 : 64) : minimum,
+                        vp9 ? 1920 : 3840, vp9 ? 1088 : av1_encoder(id) ? 2176 : 2160};
    for (unsigned i = 0; i < 4; i++)
       a[formats+i] = (VASurfaceAttrib){.type = limits[i], .flags = VA_SURFACE_ATTRIB_GETTABLE,
          .value = {.type = VAGenericValueTypeInteger, .value.i = value[i]}};
@@ -384,18 +402,30 @@ static Status attributes(V c, VAConfigID id, VASurfaceAttrib *a, unsigned *n) {
 #include "va_encode.h"
 #include "hevc_encode.h"
 #include "av1_encode.h"
+#include "vp9_encode.h"
 
 // Discard stale output and reconstruction state after a lost queue. Never
 // re-submit the failed batch or reuse previous pictures across an IDR.
 static Status finish_encode(V c, struct session *s) {
    REQ(s->enc.active && s->enc.have_picture && s->enc.input);
-   bool hevc = s->enc.hevc;
-   VABufferID id = s->enc.av1 ? s->enc.a1.pic.coded_buf : hevc ? s->enc.req.pic.coded_buf : s->enc.picture.coded_buf;
+   VABufferID id;
+   bool key;
+   if (s->enc.vp9) {
+      id=s->enc.v9.coded_buf;
+      key=!s->enc.v9.pic_flags.bits.frame_type;
+   } else if (s->enc.av1) {
+      id=s->enc.a1.pic.coded_buf;
+      key=!s->enc.a1.pic.picture_flags.bits.frame_type;
+   } else if (s->enc.hevc) {
+      id=s->enc.req.pic.coded_buf;
+      key=s->enc.req.pic.pic_fields.bits.idr_pic_flag;
+   } else {
+      id=s->enc.picture.coded_buf;
+      key=s->enc.picture.pic_fields.bits.idr_pic_flag;
+   }
    REQ(id && id < SLOTS && s->b[id].data && s->b[id].type == VAEncCodedBufferType &&
        s->b[id].bytes >= sizeof(VACodedBufferSegment));
    memset(s->b[id].data, 0, sizeof(VACodedBufferSegment));
-   bool key = s->enc.av1 ? !s->enc.a1.pic.picture_flags.bits.frame_type : hevc ? s->enc.req.pic.pic_fields.bits.idr_pic_flag :
-                     s->enc.picture.pic_fields.bits.idr_pic_flag;
    struct gpup_encoder *e = s->enc.hw;
    if (e && (e->gpu.failed || (e->pad_hw && e->pad_hw->failed))) {
       s->enc.hw = NULL;
@@ -403,7 +433,11 @@ static Status finish_encode(V c, struct session *s) {
       if (gpup_encode_close(e)) return VA_STATUS_ERROR_OPERATION_FAILED;
    }
    if (!s->enc.hw && !key) return VA_STATUS_ERROR_OPERATION_FAILED;
-   Status rc = s->enc.av1 ? av1_end(c,s) : hevc ? hevc_end(c, s) : encode_end(c, s);
+   Status rc;
+   if (s->enc.vp9) rc=vp9_enc_end(c,s);
+   else if (s->enc.av1) rc=av1_end(c,s);
+   else if (s->enc.hevc) rc=hevc_end(c,s);
+   else rc=encode_end(c,s);
    s->enc.input = 0;
    e = s->enc.hw;
    if (rc && e && (e->gpu.failed || (e->pad_hw && e->pad_hw->failed))) {
@@ -562,16 +596,20 @@ static Status create(V c, VAConfigID id, int w, int h, int flags, VASurfaceID *t
       }
       return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
    }
-   if (av1_encoder(id) || id == ENCODE_CONFIG || id == AVC_AVBR_CONFIG || hevc_encoder(id)) {
+   if (id == VP9_ENC_CONFIG || av1_encoder(id) || id == ENCODE_CONFIG || id == AVC_AVBR_CONFIG || hevc_encoder(id)) {
       if (hevc_encoder(id) && (w < HEVC_MIN_W || h < HEVC_MIN_H))
          return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
       REQ(!s->enc.active && w >= 128 && w <= 3840 && !(w % 2) &&
           h >= (av1_encoder(id) ? 128 : 64) && h <= (av1_encoder(id) ? 2176 : 2160) && !(h % 2));
+      if (id == VP9_ENC_CONFIG && (w < 256 || w > 1920 || h < 128 || h > 1088 || w % 16 || h % 8))
+         return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+      s->enc.vp9 = id == VP9_ENC_CONFIG;
       s->enc.av1 = av1_encoder(id);
       s->enc.hevc = hevc_encoder(id);
       s->enc.tenbit = ten_bit_config(id);
       s->enc.active = true;
       s->enc.rate.av1 = s->enc.av1;
+      s->enc.rate.vp9 = s->enc.vp9;
       for (int i = 0; i < cfg.count; i++)
          if (cfg.attrs[i].type == VAConfigAttribRateControl)
             s->enc.rate.cbr = cfg.attrs[i].value == VA_RC_CBR;
@@ -649,7 +687,7 @@ static Status destroy_locked(V c, VAContextID id) {
       REQ(s->enc.active);
       int rc = s->enc.hw ? gpup_encode_close(s->enc.hw) : 0;
       fprintf(stderr, "native-VA %s encoded=%u IDR=%u %s=%u\n",
-              s->enc.av1 ? "AV1" : s->enc.hevc ? "HEVC" : "AVC", s->enc.count, s->enc.keys, s->enc.hevc ? "GPB" : "P",
+              s->enc.vp9 ? "VP9" : s->enc.av1 ? "AV1" : s->enc.hevc ? "HEVC" : "AVC", s->enc.count, s->enc.keys, s->enc.hevc ? "GPB" : "P",
               s->enc.count - s->enc.keys);
       const struct frame_rate *r = &s->enc.rate;
       if (r->active)
@@ -788,8 +826,12 @@ static Status render(V c, VAContextID id, VABufferID *ids, int n) {
       pthread_mutex_unlock(&s->lock);
       return rc;
    }
-   if (id == ENCODE_CTX)
-      return s->enc.av1 ? av1_enc_params(s,ids,n) : s->enc.hevc ? hevc_params(s, ids, n) : encode_params(s, ids, n);
+   if (id == ENCODE_CTX) {
+      if (s->enc.vp9) return vp9_enc_params(s,ids,n);
+      if (s->enc.av1) return av1_enc_params(s,ids,n);
+      if (s->enc.hevc) return hevc_params(s,ids,n);
+      return encode_params(s,ids,n);
+   }
    s->ready = false;
    REQ(id == 1 && s->target && n > 0);
    for (int i = 0; i < n; i++) {

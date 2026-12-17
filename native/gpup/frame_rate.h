@@ -4,13 +4,15 @@
 #pragma once
 #include <math.h>
 struct frame_rate {
-   bool active, ready, av1, cbr, no_stuffing;
+   bool active, ready, av1, vp9, cbr, no_stuffing;
    unsigned cpb, initial_bits;
    double debt;
    unsigned bps, num, den, window, initial, lo, hi;
    double base_qp, balance;
    unsigned last_qp, lowest, highest;
 };
+
+static bool rate_uses_qindex(const struct frame_rate *r) { return r->av1 || r->vp9; }
 
 static double bounded(double x, double lo, double hi) {
    return x < lo ? lo : x > hi ? hi : x;
@@ -53,7 +55,7 @@ static bool rate_misc(struct frame_rate *r, const struct buffer *b) {
        rc.rc_flags.bits.mb_rate_control == 1 || rc.basic_unit_size ||
        rc.rc_flags.bits.enable_dynamic_scaling || rc.target_frame_size)
       return false;
-   unsigned minimum = r->av1 ? 1 : 10, maximum = r->av1 ? 255 : 51;
+   unsigned minimum = rate_uses_qindex(r) ? 1 : 10, maximum = rate_uses_qindex(r) ? 255 : 51;
    unsigned lo = rc.min_qp < minimum ? minimum : rc.min_qp;
    unsigned hi = rc.max_qp ? rc.max_qp : maximum;
    if (lo > hi || hi > maximum || (rc.initial_qp && (rc.initial_qp < lo || rc.initial_qp > hi)))
@@ -73,13 +75,13 @@ static double frame_budget(const struct frame_rate *r) {
    return (double)r->bps * r->den / r->num;
 }
 // Use the codec's own units throughout, including bounds and feedback.
-// AV1 uses a finer 8-bit qindex in place of a 6-bit QP.
-static double rate_step(const struct frame_rate *r) { return r->av1 ? 22.0 : 5.0; }
+// AV1 and VP9 use a finer 8-bit qindex in place of a 6-bit QP.
+static double rate_step(const struct frame_rate *r) { return rate_uses_qindex(r) ? 22.0 : 5.0; }
 static unsigned rate_target_qp(struct frame_rate *r, unsigned width, unsigned height) {
    if (!r->bps || !r->num || !r->den) return 0;
    if (!r->ready) {
       // A starting estimate only. Learn from coded bytes after each submit.
-      double guess = (r->av1 ? 110.0 : 26.0) + rate_step(r) * log2(0.17 * width * height / frame_budget(r));
+      double guess = (rate_uses_qindex(r) ? 110.0 : 26.0) + rate_step(r) * log2(0.17 * width * height / frame_budget(r));
       r->base_qp = bounded(r->initial ? r->initial : guess, r->lo, r->hi);
       r->debt = r->balance = 0;
       r->last_qp = 0;
@@ -94,7 +96,7 @@ static unsigned rate_target_qp(struct frame_rate *r, unsigned width, unsigned he
    }
    double allowance = bounded(1.0 - r->balance / horizon, 0.40, 1.80);
    double qp = r->base_qp - rate_step(r) * log2(allowance);
-   double jump = r->av1 ? 12 : 3;
+   double jump = rate_uses_qindex(r) ? 12 : 3;
    if (r->last_qp) qp = bounded(qp, r->last_qp - jump, r->last_qp + jump);
    return (unsigned)lround(bounded(qp, r->lo, r->hi));
 }
@@ -122,7 +124,8 @@ static void rate_finish(struct frame_rate *r, unsigned qp, bool key, VACodedBuff
    double budget = frame_budget(r);
    double limit = r->cpb ? r->cpb : (double)r->bps * r->window / 1000.0;
    r->debt = bounded(r->debt + seg->size * 8.0 - budget, -budget, fmax(limit, budget));
-   if (r->no_stuffing || r->debt > -48 || capacity < seg->size) return;
+   // VP9 has no AV1 padding OBU or AVC filler NAL. Only feed back the actual bits.
+   if (r->vp9 || r->no_stuffing || r->debt > -48 || capacity < seg->size) return;
    unsigned n = (unsigned)fmin(-r->debt / 8, capacity - seg->size);
    if (n < 6) return;
    uint8_t *p = (uint8_t *)seg->buf + seg->size;

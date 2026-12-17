@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// VP9 PAK compressed-header input. This is not a complete encoder.
+// VP9 PAK compressed-header input.
 // Layout: Intel media-driver, Vp9EncodeHpu::PutDataForCompressedHdr and
 // encode_vp9_hpu.h (see VP9-NOTICES.txt).
 #pragma once

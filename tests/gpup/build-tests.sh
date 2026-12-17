@@ -8,6 +8,8 @@ cd "$1"
 # The tested FFmpeg 7 libraries are loaded by share.py.
 "${CC:-cc}" -O2 -Wall -Werror -shared -fPIC -I"${AVINC:-/usr/include}" \
  -I"${VA:-/usr/include}" "$root/tests/gpup/decode.c" -o decode.so
+"${CC:-cc}" -O2 -Wall -Werror -I"${VA:-/usr/include}" "$root/tests/gpup/vp9-encode.c" \
+ -l:libva.so.2 -l:libva-drm.so.2 -o vp9-encode
 # External, client-allocated frame pool for the GBM -> VA tests.
 "${CC:-cc}" -O2 -Wall -Werror -shared -fPIC -isystem "$MESA/src" \
  -isystem "${AVINC:-/usr/include}" -isystem "${VA:-/usr/include}" -isystem "${DRMINC:-/usr/include/libdrm}" \
@@ -31,4 +33,4 @@ NINJA
 ninja -f recovery.ninja recovery.o av1-pack.o vp9-pack.o
 "${CC:-cc}" -pthread recovery.o gfx.o -lm -o recovery
 "${CC:-cc}" -pthread av1-pack.o gfx.o -lm -o av1-pack
-"${CC:-cc}" vp9-pack.o -o vp9-pack
+"${CC:-cc}" -pthread vp9-pack.o gfx.o -lm -o vp9-pack
