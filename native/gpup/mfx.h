@@ -41,15 +41,38 @@ static uint64_t mv_addr(struct session *s, unsigned id) {
    assert(id && id <= MAX_SURFACES);
    return (uintptr_t)s->gpu.mem + POOL + (id - 1) * s->stride;
 }
+// After a seek FFmpeg can put a gap picture in the DPB before the first
+// non-IDR I picture. It has a VA surface ID but no decoded pixels or MV data.
+// Drop unused placeholders. Never give MFX an address for a missing reference.
+static bool avc_uses_reference(const VASliceParameterBufferH264 *sl, unsigned id) {
+   if (sl->slice_type==2) return false;
+   if (sl->slice_type>2 || sl->num_ref_idx_l0_active_minus1>15 ||
+       sl->num_ref_idx_l1_active_minus1>15) return true;
+   for (unsigned i=0; i<=sl->num_ref_idx_l0_active_minus1; i++)
+      if (sl->RefPicList0[i].picture_id==id) return true;
+   if (sl->slice_type==1)
+      for (unsigned i=0; i<=sl->num_ref_idx_l1_active_minus1; i++)
+         if (sl->RefPicList1[i].picture_id==id) return true;
+   return false;
+}
 static unsigned decode(struct session *s, const VAPictureParameterBufferH264 *p,
                        const VAIQMatrixBufferH264 *q, const VASliceParameterBufferH264 *sl) {
-   const VAPictureH264 *ref = p->ReferenceFrames;
+   VAPictureH264 ref[16];
    unsigned refs = 0;
-   while (refs < 16 && !(ref[refs].flags & VA_PICTURE_H264_INVALID)) {
-      unsigned id = ref[refs].picture_id;
-      if (!decode_reference(s,id))
-         return 0;
-      ++refs;
+   for (unsigned n=0; n<16; n++) {
+      const VAPictureH264 *pic=&p->ReferenceFrames[n];
+      if (pic->flags & VA_PICTURE_H264_INVALID) break;
+      unsigned id=pic->picture_id;
+      if (!decode_reference(s,id)) {
+         if (!id || id>MAX_SURFACES || id==s->target || !s->used[id] || s->valid[id])
+            return 0;
+         for (unsigned i=0; i<s->ns; i++) {
+            const VASliceParameterBufferH264 *part=(void *)s->b[s->sl[i]].data;
+            if (!part || avc_uses_reference(part,id)) return 0;
+         }
+         continue;
+      }
+      ref[refs++]=*pic;
    }
    if (p->CurrPic.picture_id != s->target || p->bit_depth_luma_minus8 || p->bit_depth_chroma_minus8 ||
        p->seq_fields.bits.chroma_format_idc != 1 || !p->seq_fields.bits.frame_mbs_only_flag ||
@@ -118,8 +141,10 @@ static unsigned decode(struct session *s, const VAPictureParameterBufferH264 *p,
           d.LongTermFrame[n] = !!(ref[n].flags & VA_PICTURE_H264_LONG_TERM_REFERENCE);
           d.LTSTFrameNumberList[n] = ref[n].frame_idx;
        });
+   // Temporal direct B slices use the picture ID stored with earlier MVs.
+   // The DPB is reordered every frame, so its array index is not an ID.
    EMIT(MFD_AVC_PICID_STATE, ids,
-        for (unsigned n = 0; n < 16; n++) ids.PictureID[n] = n < refs ? n : 0xffff);
+        for (unsigned n = 0; n < 16; n++) ids.PictureID[n] = n < refs ? ref[n].picture_id - 1 : 0xffff);
    EMIT(MFX_AVC_IMG_STATE, i, i.FrameWidth = s->width / 16 - 1; i.FrameHeight = s->height / 16 - 1;
         i.FrameSize = (s->width / 16) * (s->height / 16); i.ImageStructure = FramePicture;
         i.FrameMBOnly = 1; i.Direct8x8Inference = p->seq_fields.bits.direct_8x8_inference_flag;

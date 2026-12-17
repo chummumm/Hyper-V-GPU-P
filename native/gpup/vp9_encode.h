@@ -35,7 +35,9 @@ static Status vp9_enc_end(V c, struct session *s) {
    unsigned w=p->frame_width_src,h=p->frame_height_src;
    unsigned id=s->enc.input;
    const struct video_layout *layout=&s->views[id].layout;
-   REQ(w==s->enc.width && h>=128 && h<=1088 && !(h%8) && align_to(h,16)==align_to(s->enc.height,16));
+   REQ(w>=256 && w<=1920 && !(w%16) && h>=128 && h<=1088 && !(h%8));
+   REQ(w==s->enc.width || align_to(w,64)==s->enc.width);
+   REQ(align_to(h,16)==align_to(s->enc.height,16) || align_to(h,64)==s->enc.height);
    REQ(w==p->frame_width_dst && h==p->frame_height_dst && layout->width==w && layout->height==align_to(h,16));
    if (s->enc.rate.active) {
       REQ(s->enc.rate.bps && s->enc.rate.num && s->enc.rate.den);

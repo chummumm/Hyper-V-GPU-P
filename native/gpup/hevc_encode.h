@@ -89,6 +89,7 @@ static Status hevc_end(V c, struct session *s) {
         !sl->num_ref_idx_l1_active_minus1 && sl->ref_pic_list0[0].picture_id==s->enc.previous &&
         sl->ref_pic_list1[0].picture_id==s->enc.previous));
    if (s->enc.rate.active) {
+      REQ(s->enc.rate.bps && s->enc.rate.num && s->enc.rate.den);
       if (key) REQ(rate_pps(r));
       qp=rate_target_qp(&s->enc.rate,w,h);
       REQ(qp>=10 && qp<=51 && rate_slice(r,qp));
@@ -152,7 +153,7 @@ static Status hevc_end(V c, struct session *s) {
    *segment=(VACodedBufferSegment){.size=n+r->prefix_len,.buf=segment+1,.status=qp};
    memcpy(segment->buf,r->prefix,r->prefix_len);
    memcpy((uint8_t *)segment->buf+r->prefix_len,bytes,n);
-   if (s->enc.rate.active) rate_feedback(&s->enc.rate,qp,segment->size,key);
+   rate_finish(&s->enc.rate,qp,key,segment,out->bytes-sizeof *segment);
    e->frame++;
    s->enc.previous=p->decoded_curr_pic.picture_id;
    s->enc.count++;

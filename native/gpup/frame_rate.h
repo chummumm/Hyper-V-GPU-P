@@ -4,7 +4,7 @@
 #pragma once
 #include <math.h>
 struct frame_rate {
-   bool active, ready, av1, vp9, cbr, no_stuffing;
+   bool active, ready, av1, vp9, hevc, cbr, no_stuffing;
    unsigned cpb, initial_bits;
    double debt;
    unsigned bps, num, den, window, initial, lo, hi;
@@ -127,7 +127,7 @@ static void rate_finish(struct frame_rate *r, unsigned qp, bool key, VACodedBuff
    // VP9 has no AV1 padding OBU or AVC filler NAL. Only feed back the actual bits.
    if (r->vp9 || r->no_stuffing || r->debt > -48 || capacity < seg->size) return;
    unsigned n = (unsigned)fmin(-r->debt / 8, capacity - seg->size);
-   if (n < 6) return;
+   if (n < (r->hevc ? 7u : 6u)) return;
    uint8_t *p = (uint8_t *)seg->buf + seg->size;
    if (r->av1) {
       // OBU_PADDING with a four-byte LEB128 length.
@@ -136,8 +136,13 @@ static void rate_finish(struct frame_rate *r, unsigned qp, bool key, VACodedBuff
       for (unsigned i = 1; i <= 4; i++, length >>= 7)
          p[i] = (length & 127) | (i == 4 ? 0 : 128);
       memset(p + 5, 0, n - 5);
+   } else if (r->hevc) {
+      // HEVC FD_NUT (38), layer 0, temporal_id_plus1 = 1.
+      memcpy(p, "\0\0\0\1\x4c\x01", 6);
+      memset(p + 6, 0xff, n - 7);
+      p[n - 1] = 0x80;
    } else {
-      // Annex B filler_data_rbsp.
+      // AVC Annex B filler_data_rbsp.
       memcpy(p, "\0\0\0\1\014", 5);
       memset(p + 5, 0xff, n - 6);
       p[n - 1] = 0x80;

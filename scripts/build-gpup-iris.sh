@@ -68,8 +68,10 @@ for sym in __vaDriverInit_1_22 gbmint_get_backend vk_icdGetInstanceProcAddr clIc
 done
 ln lib/gpup.so "lib/$name"
 ln lib/gpup.so lib/gpup_drv_video.so
-# Keep the media allocator opt-in. Compositors need the DRI backend.
+# The normal backend search uses the gbm subdirectory. Keep the explicit
+# GBM_BACKENDS_PATH entry for existing launchers as well.
 ln lib/gpup.so lib/gpup_gbm.so
+ln -s ../gpup_gbm.so lib/gbm/gpup_gbm.so
 # A relative path keeps the private ICD manifest relocatable.
 cp "$src/gpup_icd.json" lib/
 cd "$out/drm"

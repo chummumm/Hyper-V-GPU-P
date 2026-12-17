@@ -13,8 +13,31 @@ static Status sync_coded(V c, VABufferID id, uint64_t timeout) {
    return segment->size && segment->buf ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_TIMEDOUT;
 }
 
+// The VA sequence buffer used by FFmpeg contains SPS and PPS, optionally
+// preceded by an access unit delimiter. Preserve emulation-prevention bytes.
+static bool avc_parameter_sets(const uint8_t *data, unsigned size) {
+   unsigned mask=0, start=0;
+   while (start<size) {
+      unsigned i=start;
+      while (i<size && !data[i]) i++;
+      if (i-start<2 || size-i<3 || data[i]!=1 || data[i+1]&0x80) return false;
+      unsigned type=data[i+1]&31;
+      if (type==7 && !mask) mask=1;
+      else if (type==8 && mask==1) mask=3;
+      else if (type!=9 || start!=0) return false;
+      i+=2;
+      unsigned end=i;
+      while (size-end>=3 && (data[end] || data[end+1] || data[end+2]!=1)) end++;
+      if (end==i && size-i>=3) return false;
+      if (size-end<3) break;
+      start=end;
+   }
+   return mask==3;
+}
+
 static Status encode_params(struct session *s, const VABufferID *ids, int n) {
    REQ(s->enc.active && s->enc.input && n > 0);
+   struct avc_request *a=&s->enc.avc;
    for (int i = 0; i < n; i++) {
       unsigned k = ids[i];
       REQ(k && k < SLOTS && s->b[k].data);
@@ -26,6 +49,10 @@ static Status encode_params(struct session *s, const VABufferID *ids, int n) {
              seq->picture_height_in_mbs * 16u == align_to(s->enc.height, 16) && !seq->bit_depth_luma_minus8 &&
              !seq->bit_depth_chroma_minus8 && seq->seq_fields.bits.frame_mbs_only_flag &&
              seq->seq_fields.bits.chroma_format_idc == 1 && seq->ip_period <= 1);
+         a->frame_bits=seq->seq_fields.bits.log2_max_frame_num_minus4+4;
+         a->poc_bits=seq->seq_fields.bits.pic_order_cnt_type==2 ? 0 :
+            seq->seq_fields.bits.pic_order_cnt_type==0 ?
+            seq->seq_fields.bits.log2_max_pic_order_cnt_lsb_minus4+4 : 17;
          if (seq->frame_cropping_flag) {
             REQ(!seq->frame_crop_top_offset && !seq->frame_crop_left_offset &&
                 seq->frame_crop_right_offset < 8 && seq->frame_crop_bottom_offset < 8);
@@ -34,6 +61,21 @@ static Status encode_params(struct session *s, const VABufferID *ids, int n) {
          }
          break;
       }
+      case VAEncPackedHeaderParameterBufferType: {
+         const VAEncPackedHeaderParameterBuffer *p=(void *)b->data;
+         REQ(b->bytes==sizeof *p && p->type==VAEncPackedHeaderSequence &&
+             p->has_emulation_bytes && p->bit_length && !(p->bit_length%8) &&
+             p->bit_length/8<=sizeof a->prefix && !a->pending);
+         a->pending=p->bit_length/8;
+         break;
+      }
+      case VAEncPackedHeaderDataBufferType:
+         REQ(a->pending && a->pending<=b->bytes &&
+             avc_parameter_sets(b->data,a->pending));
+         a->len=a->pending;
+         memcpy(a->prefix,b->data,a->len);
+         a->pending=0;
+         break;
       case VAEncPictureParameterBufferType:
          REQ(!s->enc.have_picture && b->bytes == sizeof s->enc.picture);
          memcpy(&s->enc.picture, b->data, b->bytes);
@@ -59,6 +101,16 @@ static Status encode_end(V c, struct session *s) {
    const VAEncPictureParameterBufferH264 *p = &s->enc.picture;
    const VAEncSliceParameterBufferH264 *sl = &s->enc.slice;
    bool key = p->pic_fields.bits.idr_pic_flag;
+   struct avc_request *a=&s->enc.avc;
+   REQ(!a->pending);
+   if (a->len) {
+      REQ(a->frame_bits>=4 && a->frame_bits<=16 && a->poc_bits<=16 &&
+          !p->pic_parameter_set_id && !p->seq_parameter_set_id &&
+          p->pic_init_qp<=51 && !p->pic_fields.bits.pic_order_present_flag &&
+          !p->num_ref_idx_l0_active_minus1 && p->pic_fields.bits.transform_8x8_mode_flag);
+      a->base_qp=p->pic_init_qp;
+      a->deblock=p->pic_fields.bits.deblocking_filter_control_present_flag;
+   }
    unsigned qp = s->enc.rate.active ?
       rate_target_qp(&s->enc.rate, s->enc.width, s->enc.height) :
       (unsigned)((int)p->pic_init_qp + sl->slice_qp_delta);
@@ -80,6 +132,7 @@ static Status encode_end(V c, struct session *s) {
    }
    struct gpup_encoder *e = s->enc.hw;
    REQ(e->h == s->enc.height && e->w == s->enc.width);
+   e->avc=a->len ? a : NULL;
    // WebCodecs permits long gaps between explicit IDR requests. Refresh
    // the self-contained stream before reaching VDEnc's POC limit.
    if (e->frame == e->gop) key = true;

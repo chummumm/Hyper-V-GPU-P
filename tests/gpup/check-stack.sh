@@ -6,22 +6,39 @@ set -euo pipefail
 lib=${1:-/opt/gpup/lib}
 manifest=${2:-$lib/gpup_icd.json}
 [[ -f "$lib/gpup.so" && "$lib/gpup.so" -ef "$lib/gpup_drv_video.so" &&
+   "$lib/gpup.so" -ef "$lib/gpup_gbm.so" &&
+   "$lib/gpup.so" -ef "$lib/gbm/gpup_gbm.so" &&
    "$lib/gpup.so" -ef "$lib/libgallium-26.3.2.so" ]] || {
-   echo 'Inconsistent GL and VA drivers' >&2
+   echo 'Inconsistent GL, GBM and VA drivers' >&2
    exit 1
 }
 if [[ -n "${3:-}" ]]; then
    test "$lib/gpup.so" -ef "$3/gpup_drv_video.so"
 fi
+export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 python3 -B - "$lib/gpup.so" "$manifest" <<'PY'
 from pathlib import Path
 import json, sys
 driver, manifest = map(Path, sys.argv[1:])
-path = manifest.parent / json.loads(manifest.read_text())["ICD"]["library_path"]
+library = json.loads(manifest.read_text())["ICD"]["library_path"]
+if library == "libgallium-26.3.2.so":
+    # An installed ICD can reuse the SONAME of the GL driver. Check
+    # which file the loader actually mapped, including any system Mesa.
+    import ctypes
+    icd = ctypes.CDLL(library)
+    icd.vk_icdGetInstanceProcAddr
+    info = driver.stat()
+    if not any(int(fields[4]) == info.st_ino and Path(fields[5]).is_absolute()
+               and Path(fields[5]).exists() and driver.samefile(fields[5])
+               for line in Path("/proc/self/maps").read_text().splitlines()
+               if len(fields := line.split(None, 5)) == 6):
+        sys.exit("Unexpected Vulkan library")
+    path = driver.parent / library
+else:
+    path = manifest.parent / library
 if not driver.samefile(path):
     sys.exit("Unexpected Vulkan ICD")
 PY
-export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export VK_DRIVER_FILES="$manifest" VK_LOADER_LAYERS_DISABLE='~implicit~'
 info=$(timeout -k 3 20 vulkaninfo --summary)
 grep -Fq 'Intel Graphics (ARL GPU-P experimental)' <<<"$info"

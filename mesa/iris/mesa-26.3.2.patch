@@ -100,10 +100,11 @@
     /**
      * List into the list of bufmgr.
      */
-@@ -234,6 +236,24 @@
+@@ -233,6 +235,24 @@
+    .next = &global_bufmgr_list,
     .prev = &global_bufmgr_list,
  };
- 
++
 +/* Iris and ANV are linked into one driver. Only share an existing,
 + * live GPU-P render file, with an independent lifetime for ANV. */
 +int
@@ -121,10 +122,9 @@
 +   return fd;
 +}
 +
-+
+ 
  static void bo_free(struct iris_bo *bo);
  
- static struct iris_bo *
 @@ -585,7 +605,7 @@
  
     switch (iris_bufmgr_get_device_info(bo->bufmgr)->kmd_type) {
@@ -134,7 +134,26 @@
           busy = iris_i915_bo_busy_gem(bo);
        else
           busy = iris_bo_busy_syncobj(bo);
-@@ -1876,7 +1896,7 @@
+@@ -1270,6 +1290,18 @@
+               enum iris_memory_zone memzone,
+               enum bo_alloc_flags flags)
+ {
++   /* GPU-P has no i915 scratch mapping after an allocation. Instruction
++    * fetch can read the page immediately following the last shader. Keep
++    * a mapped zero tail outside the uploader's logical resource size.
++    */
++   if (bufmgr->pv && memzone == IRIS_MEMZONE_SHADER) {
++      const uint64_t unit = bufmgr->devinfo.mem_alignment;
++      if (size > UINT64_MAX - 4096 - (unit - 1))
++         return NULL;
++      size = align64(size + 4096, unit);
++      flags |= BO_ALLOC_ZEROED;
++   }
++
+    struct iris_bo *bo;
+    unsigned int page_size = getpagesize();
+    enum iris_heap heap = flags_to_heap(bufmgr, flags);
+@@ -1876,7 +1908,7 @@
  
     switch (iris_bufmgr_get_device_info(bo->bufmgr)->kmd_type) {
     case INTEL_KMD_TYPE_I915:
@@ -143,7 +162,7 @@
           ret = iris_i915_bo_wait_gem(bo, timeout_ns);
        else
           ret = iris_bo_wait_syncobj(bo, timeout_ns);
-@@ -1907,6 +1927,10 @@
+@@ -1907,6 +1939,10 @@
  static void
  iris_bufmgr_destroy_global_vm(struct iris_bufmgr *bufmgr)
  {
@@ -154,7 +173,7 @@
     switch (bufmgr->devinfo.kmd_type) {
     case INTEL_KMD_TYPE_I915:
        /* Nothing to do in i915 */
-@@ -2419,6 +2443,7 @@
+@@ -2419,6 +2455,7 @@
     return true;
  }
  
@@ -162,7 +181,7 @@
  static bool
  iris_bufmgr_init_global_vm(struct iris_bufmgr *bufmgr)
  {
-@@ -2484,10 +2509,18 @@
+@@ -2484,10 +2521,18 @@
     iris_bufmgr_get_meminfo(bufmgr, devinfo);
     bufmgr->kmd_backend = iris_kmd_backend_get(devinfo->kmd_type);
  
@@ -185,7 +204,7 @@
  
     bufmgr->enable_efficient_64bit = devinfo->verx10 >= 350 &&
                                      driQueryOptionb(options, "intel_enable_efficient_64bit");
-@@ -2499,13 +2532,18 @@
+@@ -2499,13 +2544,18 @@
     /* The STATE_BASE_ADDRESS size field can only hold 1 page shy of 4GB */
     const uint64_t _4GB_minus_1 = _4GB - PAGE_SIZE;
  
@@ -206,7 +225,7 @@
        },
        [IRIS_MEMZONE_BINDER] = {
           .start = IRIS_MEMZONE_BINDER_START + IRIS_SCRATCH_ZONE_SIZE,
-@@ -2535,12 +2573,12 @@
+@@ -2535,12 +2585,12 @@
                    - IRIS_BORDER_COLOR_POOL_SIZE
        },
        [IRIS_MEMZONE_OTHER] = {
@@ -221,7 +240,7 @@
        },
     };
  
-@@ -2702,7 +2740,10 @@
+@@ -2702,7 +2752,10 @@
        }
     }
  

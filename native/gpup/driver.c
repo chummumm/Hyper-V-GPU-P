@@ -32,6 +32,13 @@ struct buffer {
 // These are handles only. Image storage is allocated on first use.
 enum { SCALE_CTX = 3, VPP_COUNT = 3, YUV_SLOTS = MAX_SURFACES * (VPP_COUNT + 2),
        VA_SLOTS = YUV_SLOTS + MAX_SURFACES, SLOTS = 64, DOWNLOADS = 16, MAX_SLICES = 16 };
+// Some muxers need both AVC parameter sets before the first packet.
+// Store the client's Annex B sequence separately from the raw VDEnc output.
+struct avc_request {
+   uint8_t prefix[4096];
+   unsigned len, pending, frame_bits, poc_bits, base_qp;
+   bool deblock;
+};
 struct hevc_request {
    VAEncSequenceParameterBufferHEVC seq;
    VAEncPictureParameterBufferHEVC pic;
@@ -96,6 +103,7 @@ struct session {
       bool active, have_picture, have_slice, hevc, av1, vp9, tenbit;
       VAEncPictureParameterBufferVP9 v9;
       uint8_t vp9_ref_mask;
+      struct avc_request avc;
       struct av1_enc_request a1;
       struct hevc_request req;
       struct frame_rate rate;
@@ -214,7 +222,7 @@ static Status attrs(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n) 
          case VAConfigAttribRTFormat:
             a[i].value = p == VAProfileHEVCMain10 ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
             break;
-         case VAConfigAttribRateControl: a[i].value = VA_RC_CQP | VA_RC_AVBR; break;
+         case VAConfigAttribRateControl: a[i].value = VA_RC_CQP | VA_RC_AVBR | VA_RC_CBR; break;
          case VAConfigAttribEncMaxRefFrames: a[i].value = 1 | 1u<<16; break;
          case VAConfigAttribPredictionDirection:
             a[i].value = VA_PREDICTION_DIRECTION_PREVIOUS | VA_PREDICTION_DIRECTION_BI_NOT_EMPTY;
@@ -238,7 +246,7 @@ static Status attrs(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n) 
          case VAConfigAttribRateControl: a[i].value = VA_RC_CQP | VA_RC_AVBR | VA_RC_CBR; break;
          case VAConfigAttribEncMaxRefFrames:
          case VAConfigAttribEncMaxSlices: a[i].value = 1; break;
-         case VAConfigAttribEncPackedHeaders:
+         case VAConfigAttribEncPackedHeaders: a[i].value = VA_ENC_PACKED_HEADER_SEQUENCE; break;
          case VAConfigAttribEncInterlaced: a[i].value = 0; break;
          default: a[i].value = VA_ATTRIB_NOT_SUPPORTED; break;
          }
@@ -272,7 +280,8 @@ static Status config_kind(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, i
             REQ(p != VAProfileVP9Profile0 || a[i].value != VA_RC_AVBR);
             REQ(!mode && (a[i].value == VA_RC_CQP ||
                           a[i].value == VA_RC_AVBR || (a[i].value == VA_RC_CBR &&
-                          (p == VAProfileH264High || p == VAProfileAV1Profile0 || p == VAProfileVP9Profile0))));
+                          (p == VAProfileH264High || p == VAProfileHEVCMain || p == VAProfileHEVCMain10 ||
+                           p == VAProfileAV1Profile0 || p == VAProfileVP9Profile0))));
             mode = a[i].value;
             continue;
          }
@@ -636,6 +645,7 @@ static Status create_locked(V c, const struct active_config *cfg, int w, int h, 
       s->enc.hevc = hevc_encoder(id);
       s->enc.tenbit = ten_bit_config(id);
       s->enc.active = true;
+      s->enc.rate.hevc = s->enc.hevc;
       s->enc.rate.av1 = s->enc.av1;
       s->enc.rate.vp9 = s->enc.vp9;
       for (int i = 0; i < cfg->count; i++)
@@ -822,6 +832,10 @@ static Status begin(V c, VAContextID ctx, VASurfaceID id) {
          s->enc.a1.pending.bit_length = 0;
          s->enc.a1.seg_map_size = 0;
          s->enc.a1.prefix_len = s->enc.a1.header_len = 0;
+      } else if (s->enc.vp9) {
+         // FFmpeg aligns the encode context to superblocks. Validate the
+         // actual image against the VP9 picture parameters at EndPicture.
+         REQ(!layout->tenbit);
       } else {
          REQ(layout->width == s->enc.width && layout->height == align_to(s->enc.height,16));
       }
@@ -830,6 +844,7 @@ static Status begin(V c, VAContextID ctx, VASurfaceID id) {
          s->enc.req.pending.bit_length = 0;
          s->enc.req.prefix_len = s->enc.req.slice_bits = 0;
       }
+      s->enc.avc.pending = 0;
       s->enc.input = id;
       s->enc.have_picture = s->enc.have_slice = false;
       return 0;

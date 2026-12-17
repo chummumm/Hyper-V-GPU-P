@@ -127,6 +127,10 @@ VA 导出一个 Tile4 的 NV12 或 P010 对象。支持单层双平面与分层�
 
 ## H.264 硬编码
 
+H.264 编码支持 `VA_ENC_PACKED_HEADER_SEQUENCE`。FFmpeg 可以在写容器头前提供带防竞争字节的 Annex B SPS 和 PPS。驱动保留这组参数，按调用方的帧号、图像顺序、初始 QP 和去块滤波设置生成切片。没有传入这组头时仍由驱动生成。Matroska 和分片输出可以直接写入，无需中间封装。可参考 [FFmpeg VA 编码初始化](https://github.com/FFmpeg/FFmpeg/blob/n6.1.2/libavcodec/vaapi_encode.c) 和 [离线验证](../tests/gpup/avc-pack.c)。
+
+解码时，FFmpeg 在非 IDR 的 I 帧前可能提供没有已解码图像的占位表面。驱动逐片检查活动参考列表，只跳过未被使用的占位项。真正引用了无效表面的请求仍然失败。时间直接预测使用稳定的表面编号，避免参考列表重排后读取错误的运动矢量。
+
 标准入口是 `VAProfileH264High` 和 `VAEntrypointEncSliceLP`。输入为同一连接已完成解码、上传或视频处理的 8 位 NV12 表面。驱动生成 Annex B 头和单切片 CABAC 码流，固定一个参考帧。支持 CQP、AVBR、IDR 和 P 帧。VA 输出宽度 128 至 3840，高度 64 至 2160，均取偶数。驱动按宏块分配，用 SPS 指定右边和底边的裁切量。独立编码测试接口仍要求宽度为 16 的倍数。QP 取 10 至 51，关键帧间隔取 1 至 120。仅测特定参数组合。尚不支持 AVC B 帧编码。
 
 用 H.264、VP9 和 AV1 输入做 7 组转码，覆盖 320×192 至 4K。QP 24、关键帧间隔 6、12 或 24，共 408 帧，其中 26 帧 IDR、382 帧 P。另测 12 帧全 IDR。每组走三条路径，分别为 FFmpeg `h264_vaapi`、原生 PRIME 输入、软件解码后 CPU 上传。三条路径产生的 H.264 码流逐字节一致，软件独立解码成功，最低单帧平均 PSNR 为 46.84 dB。该测试验证画面和帧序，未测音视频同步、实时吞吐或 Plex 客户端兼容性。
@@ -171,7 +175,7 @@ bash scripts/build-gpup-compat.sh "$BUILD/compat"
 
 `VAProfileHEVCMain` 对应 NV12，`VAProfileHEVCMain10` 对应 P010。两个配置都提供 `VAEntrypointVLD` 和 `VAEntrypointEncSliceLP`。主画面从解码或缩放表面经 PRIME 直接送入 VDEnc。VA 客户端提供 VPS、SPS、PPS、可选前缀 SEI 和切片头，HCP 与 VDEnc 生成压缩数据。CPU 仍负责打包命令、同步、处理码流和封装。
 
-当前编码器限定为 128×64 至 3840×2160、偶数宽高、4:2:0、64×64 CTU、单切片、CQP 10–51 或 AVBR。使用 `-bf 0`，FFmpeg 把预测帧写成低延迟 GPB。两个参考列表都指向上一帧，不依赖未来画面。仅测过 QP 24、GOP 1 到 120 的部分组合。尚未实现恒定码率、多参考、分块和帧重排序。
+当前编码器限定为 128×64 至 3840×2160、偶数宽高、4:2:0、64×64 CTU、单切片、CQP 10–51、AVBR 或 CBR。使用 `-bf 0`，FFmpeg 把预测帧写成低延迟 GPB。两个参考列表都指向上一帧，不依赖未来画面。仅测过 QP 24、GOP 1 到 120 的部分组合。尚未实现多参考、分块和帧重排序。CBR 使用逐帧反馈，在允许填充且有足够空间时追加 HEVC FD_NUT。短片平均码率不能保证每个分片都命中目标。
 
 | FFmpeg 7.1.6 硬编码输出 | 帧数 | IDR | GPB | 相对输入的最低单帧平均 PSNR |
 | --- | ---: | ---: | ---: | ---: |

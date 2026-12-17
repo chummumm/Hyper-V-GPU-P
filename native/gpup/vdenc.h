@@ -14,6 +14,7 @@ struct gpup_encoder {
    unsigned qp, gop, frame, idr, crop_right;
    bool bt709, linear_input;
    unsigned fps_num, fps_den;
+   const struct avc_request *avc;
    struct import_cache cache;
    struct gpu *pad_hw;
    struct gpup_frame padded;
@@ -92,14 +93,20 @@ static struct rbsp slice_bits(const struct gpup_encoder *e, unsigned index) {
    bits(&slice,24,1);
    bits(&slice,8,index ? 0x41 : 0x65);
    ue(&slice,0); ue(&slice,index ? 0 : 2); ue(&slice,0);
-   bits(&slice,8,index);
+   // VA clients can supply their own SPS/PPS. Their muxer sees the very
+   // same bytes before encoding begins. Match the signalled slice syntax.
+   const struct avc_request *a=e->avc;
+   bits(&slice,a ? a->frame_bits : 8,index);
    if (!index) ue(&slice,(e->frame/e->gop + e->idr)&1);
-   bits(&slice,8,index*2);
+   if (!a || a->poc_bits) bits(&slice,a ? a->poc_bits : 8,index*2);
    if (index) {
       bits(&slice,3,0); // one L0, default ordering, sliding window
       ue(&slice,0);
    } else bits(&slice,2,0);
-   se(&slice,(int)e->qp-26); ue(&slice,0); se(&slice,0); se(&slice,0);
+   se(&slice,(int)e->qp-(a ? (int)a->base_qp : 26));
+   if (!a || a->deblock) {
+      ue(&slice,0); se(&slice,0); se(&slice,0);
+   }
    return slice;
 }
 
@@ -358,9 +365,9 @@ static int encode_picture(struct gpup_encoder *e, uintptr_t src, const uint8_t *
    }
    if (!(e->frame%e->gop)) {
       uint8_t h[512];
-      unsigned extra=headers(e,h);
+      unsigned extra=e->avc ? e->avc->len : headers(e,h);
       bytes-=extra;
-      memcpy(bytes,h,extra);
+      memcpy(bytes,e->avc ? e->avc->prefix : h,extra);
       n+=extra;
    }
    *out=bytes;
