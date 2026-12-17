@@ -63,7 +63,11 @@ export LIBVA_DRIVERS_PATH="$base/lib"
 export LD_LIBRARY_PATH="$base/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # Avoid the kiosk shell's view teardown race across successive xdg clients.
 # Windowed desktop shell with no lock screen, wallpaper or panel.
-printf '%s\n' '[shell]' 'locking=false' 'panel-position=none' 'background-color=0xff000000' 'background-image=' 'animation=none' 'startup-animation=none' >"$d/shell.ini"
+# Start repainting early in the headless backend's 60 Hz refresh cycle.
+# The default 7 ms window adds a second wait after its frame timer.
+printf '%s\n' '[core]' 'repaint-window=16' \
+    '[shell]' 'locking=false' 'panel-position=none' 'background-color=0xff000000' \
+    'background-image=' 'animation=none' 'startup-animation=none' >"$d/shell.ini"
 GBM_BACKEND=dri weston --backend=headless-backend.so --renderer=gl --idle-time=0 --config="$d/shell.ini" --shell=desktop-shell.so --width=1440 --height=900 --socket=gpup-wl > "$d/compositor.log" 2>&1 &
 pid=$!
 for ((i=0;i<100;i++));do

@@ -112,6 +112,8 @@ Environment="GPUP_CL_CACHE_DIR=/var/cache/gpup-ocloc"
 
 Debian 的 Chromium 启动器可以读取 [/etc/chromium.d/zz-intel-gpup](../compat/wayland/zz-gpup-iris)。将该片段安装为管理员所有、权限 0644 的文件即可。它只在原生驱动和 Wayland 会话中自动选择 OpenGL ES 和 WebGPU 兼容模式。显式指定图形后端或无头模式时不会追加这两个选项。
 
+使用 `gpup-wayland chromium` 启动新会话即可。脚本在临时 Weston 配置的 `[core]` 段设置 `repaint-window=16`。在 Weston 14.0.2 的 60 Hz 虚拟输出上，这会让合成器更早准备下一帧，减少连续动画的等待时间。该值以毫秒计，刷新率保持不变。已运行的会话沿用原设置。比较动画流畅度时，应使用相同的启动脚本和显示后端。
+
 #### 用原版 Chromium 试用 WebGPU Core 和视频硬编
 
 以下说明适用于测试过的 Debian Chromium 156 和此版本驱动。启动参数只影响本次启动。保留现有配置，使用独立的浏览器进程。已有 Chromium 实例可能直接接收新窗口，忽略新进程的 GPU 参数。
