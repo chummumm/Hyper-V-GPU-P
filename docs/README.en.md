@@ -11,7 +11,9 @@ This experimental Linux guest driver targets a Hyper-V GPU partition on an Intel
 
 Install the Debian package with matching kernel headers. Use `gpup-run` for per-process selection or `gpup-rusticl` with the optional Rusticl package. The optional compiler package supplies the media ICD. Only a subset of VA sharing is implemented. See the [deployment guide](PRODUCTION.zh-CN.md) and [ABI](UAPI.zh-CN.md).
 
-Version v0.8.0 supports one Intel `8086:7D67` adapter. Upgrade the module to DKMS 0.3.0 and replace `gpup.so` and all its hard links together, including the optional Plex alias. Stage files and rename them into place. Existing processes keep their old mappings. Wait for the module to become idle before reloading it. Verify the loaded version in `/sys/module/gpup/version`. See the [backend guide in Chinese](BACKENDS.zh-CN.md).
+[Monitoring](MONITORING.zh-CN.md) uses the stock htop 3.4.1 GPU columns and the procps top inspect menu. Per-client engine times come from WDDM process-node statistics on fdinfo reads. They may sum to more than 100% when engines overlap. The separate gpup-top command has been retired.
+
+Version v0.9.0 supports one Intel `8086:7D67` adapter. Upgrade the module to DKMS 0.4.0 and replace `gpup.so` and all its hard links together, including the optional Plex alias. Stage files and rename them into place. Existing processes keep their old mappings. Wait for the module to become idle before reloading it. Verify the loaded version in `/sys/module/gpup/version`. See the [backend guide in Chinese](BACKENDS.zh-CN.md).
 
 GPU queues can wait for the exact producer fence of a private resident surface. Each processing context can have two jobs in flight. Old modules without the required capabilities fail initialization. On a rejected GPU wait with a healthy device, the driver uses CPU synchronization. Reading results, reusing storage and handling external images can still block.
 

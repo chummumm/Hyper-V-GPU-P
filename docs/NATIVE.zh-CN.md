@@ -9,20 +9,20 @@
 1. 从 [Releases](https://github.com/chummumm/Hyper-V-GPU-P/releases/latest) 下载压缩包和 `SHA256SUMS`，在下载目录执行以下命令。核对客机的完整内核版本与模块的 `vermagic`。
 
 ```bash
-grep "  hyper-v-gpu-p-0.8.0-debian13-amd64.tar.xz$" SHA256SUMS | sha256sum -c -
-tar -xJpf hyper-v-gpu-p-0.8.0-debian13-amd64.tar.xz
-cd hyper-v-gpu-p-0.8.0-debian13-amd64
+grep "  hyper-v-gpu-p-0.9.0-debian13-amd64.tar.xz$" SHA256SUMS | sha256sum -c -
+tar -xJpf hyper-v-gpu-p-0.9.0-debian13-amd64.tar.xz
+cd hyper-v-gpu-p-0.9.0-debian13-amd64
 sha256sum -c FILES.sha256
 uname -r
 ls modules
 ```
 
-2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.8.0 发行包里的内核模块使用 DKMS 版本 0.3.0。升级时也需要安装新版内核模块才能使用 GPU 队列等待。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板启用 DKMS 自动安装，更新内核后仍需核对构建和签名结果。
+2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.9.0 发行包里的内核模块使用 DKMS 版本 0.4.0。使用标准 GPU 引擎时间统计需要加载此版本的模块。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板启用 DKMS 自动安装，更新内核后仍需核对构建和签名结果。
 
 ```bash
-sudo cp -a --no-preserve=ownership src/gpup-0.3.0 /usr/src/
-sudo dkms add -m gpup -v 0.3.0
-sudo dkms install -m gpup -v 0.3.0 -k "$(uname -r)"
+sudo cp -a --no-preserve=ownership src/gpup-0.4.0 /usr/src/
+sudo dkms add -m gpup -v 0.4.0
+sudo dkms install -m gpup -v 0.4.0 -k "$(uname -r)"
 ```
 
 仅在内核版本完全匹配且允许加载未签名模块时，才可改用预编译模块。不要同时执行两种安装方法。
@@ -52,7 +52,7 @@ gpup-video info
 
 ```bash
 sudo modprobe -r gpup && sudo modprobe gpup
-cat /sys/module/gpup/version  # 应为 0.3.0
+cat /sys/module/gpup/version  # 应为 0.4.0
 ```
 
 手动升级时同步更新启动脚本、配置和 ICD 清单。先在目标文件系统内暂存并校验新 `gpup.so`，为四个入口创建指向它的硬链接，再逐个重命名替换旧入口。若已配置 Plex，同步替换服务库目录下的 `gpup_drv_video.so` 硬链接。不要原地写入已被映射的文件。替换后检查各入口的设备号和 inode 一致。已启动的进程继续使用旧映射，新进程加载新版。
@@ -68,9 +68,9 @@ cat /sys/module/gpup/version  # 应为 0.3.0
 ```bash
 export WSL_SRC=/path/to/WSL2-Linux-Kernel
 export BUILD="$PWD/build"
-scripts/prepare-gpup.sh "$WSL_SRC" "$BUILD/gpup-0.3.0"
-make -C "/lib/modules/$(uname -r)/build" M="$BUILD/gpup-0.3.0" modules
-modinfo "$BUILD/gpup-0.3.0/gpup.ko"
+scripts/prepare-gpup.sh "$WSL_SRC" "$BUILD/gpup-0.4.0"
+make -C "/lib/modules/$(uname -r)/build" M="$BUILD/gpup-0.4.0" modules
+modinfo "$BUILD/gpup-0.4.0/gpup.ko"
 ```
 
 用户态使用[统一构建入口](IRIS.zh-CN.md#构建)。构建需要 GCC 14 或兼容工具链、Ninja、Python 3、Mesa 生成工具所需的 Python 包、libdrm 与 libva 2.22 头文件。准备 [Mesa 和 IGT 2.0](../NOTICE.md) 源码以及 Intel IGC 2.43.9 中的 `iga64`。另需 [Intel ocloc 26.44.40734.8](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8) 和 IGC 2.43.9+23453 的 OpenCL 编译库。构建时组装像素着色器并编译计算程序。离线生成脚本校验整个计算内核的指令摘要，工具版本不匹配时停止构建。内置操作运行时无需组装器或编译器。应用提交的 OpenCL C 程序另需下文的运行时编译环境。IGT 使用 [Debian 上游归档](https://deb.debian.org/debian/pool/main/i/intel-gpu-tools/intel-gpu-tools_2.0.orig.tar.xz)，SHA-256 为 `ab060a2652509e3bbaeb19d8b227c3b063074c9a905a37508830360435d2bb8f`。状态生成脚本依赖该版本的函数布局。

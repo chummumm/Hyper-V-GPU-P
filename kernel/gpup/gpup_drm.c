@@ -14,6 +14,7 @@
 #include <drm/drm_print.h>
 
 static atomic64_t generation = ATOMIC64_INIT(1);
+static atomic64_t stats_queries, stats_errors;
 static atomic64_t cookies, bound, clients, losses, refused;
 atomic64_t gpup_host_reads;
 static unsigned int bound_limit_mb = 2048, total_limit_mb = 3072;
@@ -28,6 +29,8 @@ static int read_count(char *buf, const struct kernel_param *kp)
 }
 
 static const struct kernel_param_ops count_ops = { .get = read_count };
+module_param_cb(stats_queries, &count_ops, &stats_queries, 0444);
+module_param_cb(stats_errors, &count_ops, &stats_errors, 0444);
 module_param_cb(host_probes, &count_ops, &gpup_host_reads, 0444);
 module_param_cb(bound_bytes, &count_ops, &bound, 0444);
 module_param_cb(open_files, &count_ops, &clients, 0444);
@@ -114,14 +117,123 @@ static int gpup_health_ioctl(struct drm_device *dev, void *data, struct drm_file
 	return 0;
 }
 
+/* QUERYSTATISTICS returns the client's cumulative engine time, not the
+ * elapsed time between a submission and a CPU fence wait. The WSL header
+ * represents the node selector and result union as opaque byte arrays. */
+static int gpup_running_ns(struct dxgprocess *p, struct dxgadapter *a,
+			   u32 node, u64 *ns)
+{
+	struct d3dkmt_querystatistics q = {};
+	s64 ticks;
+	int ret;
+
+	static_assert(offsetof(struct d3dkmt_querystatistics, result) == 0x18);
+	static_assert(sizeof(q.result) == 0x308 && sizeof(q) == 0x328);
+	q.type = _D3DKMT_QUERYSTATISTICS_PROCESS_NODE;
+	q.adapter_luid = a->host_adapter_luid;
+	/* QueryProcessNode.NodeId follows QueryResult. Process stays null,
+	 * the VMBus header selects the owner, never the task reading /proc. */
+	memcpy(q.size + offsetofend(struct d3dkmt_querystatistics, result),
+	       &node, sizeof(node));
+	atomic64_inc(&stats_queries);
+	ret = dxgvmb_send_query_statistics(p->host_handle, a, &q);
+	if (ret)
+		return ret;
+	memcpy(&ticks, &q.result, sizeof(ticks));
+	if (ticks < 0 || check_mul_overflow((u64)ticks, 100ULL, ns))
+		return -ERANGE;
+	return 0;
+}
+
+/* Take only a matching live adapter. Avoid queueing behind a reset. */
+static struct dxgadapter *gpup_stats_adapter(struct drm_device *dev)
+{
+	struct dxgglobal *g = dxggbl();
+	struct dxgadapter *a, *match = NULL;
+
+	if (!g || !down_read_trylock(&g->adapter_list_lock))
+		return NULL;
+	list_for_each_entry(a, &g->adapter_list_head, adapter_list_entry) {
+		if (!a->pci_dev || &a->pci_dev->dev != dev->dev)
+			continue;
+		if (down_read_trylock(&a->core_lock)) {
+			if (dxgadapter_is_active(a))
+				match = a;
+			else
+				up_read(&a->core_lock);
+		}
+		break;
+	}
+	up_read(&g->adapter_list_lock);
+	return match;
+}
+
+static void gpup_sample(struct dxgprocess *p, struct drm_device *dev)
+{
+	struct dxgadapter *a;
+	unsigned long now = jiffies;
+	int idx, i;
+
+	if (!atomic64_read(&p->gpup_submits) || !mutex_trylock(&p->gpup_stats_lock))
+		return;
+	if (time_before(now, p->gpup_stats_next) || atomic_read(&p->gpup_error) ||
+	    p->gpup_epoch != atomic64_read(&generation) || !drm_dev_enter(dev, &idx))
+		goto out;
+	a = gpup_stats_adapter(dev);
+	if (!a)
+		goto leave;
+	/* A dup() or another monitor shares the snapshot. Poll only used nodes.
+	 * After a quiet interval keep the last value until a new submission. */
+	for (i = 0; i < ARRAY_SIZE(p->gpup_stats); ++i) {
+		u64 jobs = atomic64_read(&p->gpup_jobs[i]);
+		u64 ns;
+
+		if (!jobs || (jobs == p->gpup_stats[i].jobs && p->gpup_stats[i].settled))
+			continue;
+		if (gpup_running_ns(p, a, i, &ns)) {
+			/* Telemetry failure must never retire this client. */
+			atomic64_inc(&stats_errors);
+			p->gpup_stats_next = jiffies + 5 * HZ;
+			goto release;
+		}
+		if (jobs != p->gpup_stats[i].jobs || ns > p->gpup_stats[i].ns)
+			p->gpup_stats[i].last_active = now;
+		p->gpup_stats[i].settled =
+			time_after(now, p->gpup_stats[i].last_active + 2 * HZ);
+		p->gpup_stats[i].jobs = jobs;
+		if (ns >= p->gpup_stats[i].ns)
+			WRITE_ONCE(p->gpup_stats[i].ns, ns);
+		smp_store_release(&p->gpup_stats_valid, p->gpup_stats_valid | BIT(i));
+	}
+	p->gpup_stats_next = jiffies + msecs_to_jiffies(100);
+release:
+	dxgadapter_release_lock_shared(a);
+leave:
+	drm_dev_exit(idx);
+out:
+	mutex_unlock(&p->gpup_stats_lock);
+}
+
+
 static void gpup_fdinfo(struct drm_printer *pr, struct drm_file *file)
 {
+	static const char * const engines[] = {
+		"render", "video0", "copy", "video-enhance", "video1", "compute",
+	};
 	struct dxgprocess *p = file->driver_priv;
+	unsigned long valid;
 	int i;
 
+	static_assert(ARRAY_SIZE(engines) == ARRAY_SIZE(p->gpup_jobs));
+	static_assert(ARRAY_SIZE(engines) == ARRAY_SIZE(p->gpup_stats));
 	drm_show_memory_stats(pr, file);
 	if (!p)
 		return;
+	gpup_sample(p, file->minor->dev);
+	valid = smp_load_acquire(&p->gpup_stats_valid);
+	for_each_set_bit(i, &valid, ARRAY_SIZE(engines))
+		drm_printf(pr, "drm-engine-%s:\t%llu ns\n", engines[i],
+			   READ_ONCE(p->gpup_stats[i].ns));
 	drm_printf(pr, "gpup-bound-bytes:\t%lld\n", atomic64_read(&p->gpup_bound));
 	drm_printf(pr, "gpup-error:\t%d\n", atomic_read(&p->gpup_error));
 	for (i = 0; i < ARRAY_SIZE(p->gpup_jobs); i++)
@@ -141,6 +253,8 @@ static int gpup_open(struct drm_device *dev, struct drm_file *file)
 	drm_dev_exit(idx);
 	if (!p)
 		return -ENODEV;
+	mutex_init(&p->gpup_stats_lock);
+	p->gpup_stats_next = jiffies;
 	p->gpup_epoch = atomic64_read(&generation);
 	p->gpup_cookie = atomic64_inc_return(&cookies);
 	atomic64_inc(&clients);
@@ -310,7 +424,7 @@ static const struct drm_driver gpup_driver = {
 	.name = "gpup",
 	.desc = "Hyper-V GPU-P render driver",
 	.major = 0,
-	.minor = 3,
+	.minor = 4,
 };
 
 int gpup_register(struct pci_dev *pci)

@@ -8,8 +8,8 @@ dest=$(realpath -m "${2:?new package directory}")
 mkdir "$dest"
 scratch=$(mktemp -d "$dest/.deb.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
-version=0.8.0
-module=0.3.0
+version=0.9.0
+module=0.4.0
 start() {
     name=$1
     pkg=$scratch/$name
@@ -39,7 +39,8 @@ cp -a "$inputs/src/gpup-$module" "$pkg/usr/src/"
 cp -a "$inputs/lib" "$base/"
 cp -a "$inputs/licenses" "$doc/"
 test "$base/lib/gpup.so" -ef "$base/lib/gpup_drv_video.so"
-install -m755 "$root/scripts"/gpup-{run,top,video} "$root/compat/wayland/gpup-wayland" "$pkg/usr/bin/"
+install -m644 "$root/scripts/configure-monitors.py" "$doc/"
+install -m755 "$root/scripts"/gpup-{run,video} "$root/compat/wayland/gpup-wayland" "$pkg/usr/bin/"
 echo gpup >"$pkg/usr/lib/modules-load.d/gpup.conf"
 echo /opt/gpup/lib/gpup.so >"$base/config/media/gpup.icd"
 echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}' >"$base/config/egl.json"
@@ -52,14 +53,21 @@ if test -e "$p" && ! test "$p" -ef /opt/gpup/lib/gpup.so; then
     echo 'Existing media alias is managed independently. Check it before installation.' >&2
     exit 1
 fi
+# 0.8.0 did not unregister its DKMS tree on upgrade. Do it before
+# dpkg removes the package-owned sources and leaves a dangling entry.
+if [ "$1" = upgrade ] && [ "$2" = 0.8.0 ] &&
+   [ "$(readlink -f /var/lib/dkms/gpup/0.3.0/source)" = /usr/src/gpup-0.3.0 ] &&
+   [ -f /usr/src/gpup-0.3.0/dkms.conf ]; then
+    dkms remove gpup/0.3.0 --all
+fi
 SH
 cat >"$pkg/DEBIAN/postinst" <<'SH'
 #!/bin/sh
 set -eu
 [ "$1" = configure ] || exit 0
 k=$(uname -r)
-if [ ! -e /var/lib/dkms/gpup/0.3.0/source ]; then dkms add gpup/0.3.0; fi
-dkms install gpup/0.3.0 -k "$k"
+if [ ! -e /var/lib/dkms/gpup/0.4.0/source ]; then dkms add gpup/0.4.0; fi
+dkms install gpup/0.4.0 -k "$k"
 p=/opt/gpup/musl/gpup_drv_video.so
 if test -e "$p"; then
     ln /opt/gpup/lib/gpup.so "$p.new-$$"
@@ -73,7 +81,7 @@ set -eu
 if [ "$1" = remove ]; then
     p=/opt/gpup/musl/gpup_drv_video.so
     if test "$p" -ef /opt/gpup/lib/gpup.so; then rm "$p"; fi
-    if [ -e /var/lib/dkms/gpup/0.3.0/source ]; then dkms remove gpup/0.3.0 --all; fi
+    if [ -e /var/lib/dkms/gpup/0.4.0/source ]; then dkms remove gpup/0.4.0 --all; fi
 fi
 SH
 chmod +x "$pkg"/DEBIAN/{preinst,postinst,prerm}

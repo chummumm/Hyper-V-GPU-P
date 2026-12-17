@@ -1,0 +1,46 @@
+--- a/dxgkrnl.h
++++ b/dxgkrnl.h
+@@ -402,0 +403,8 @@
++	/* fdinfo readers only. Submission never takes this lock. */
++	struct mutex gpup_stats_lock;
++	unsigned long gpup_stats_next, gpup_stats_valid;
++	struct {
++		u64 ns, jobs;
++		unsigned long last_active;
++		bool settled;
++	} gpup_stats[6];
+--- a/dxgvmbus.c
++++ b/dxgvmbus.c
+@@ -430 +430 @@
+-int dxgvmb_send_sync_msg(struct dxgvmbuschannel *channel,
++static int send_sync_msg(struct dxgvmbuschannel *channel,
+@@ -434 +434 @@
+-			 u32 result_size)
++			 u32 result_size, bool telemetry)
+@@ -481,0 +482,2 @@
++		if (telemetry)
++			break;
+@@ -488 +490,2 @@
+-		DXG_ERR("vmbus_sendpacket failed: %x", ret);
++		if (!telemetry)
++			DXG_ERR("vmbus_sendpacket failed: %x", ret);
+@@ -497 +500 @@
+-						  msecs_to_jiffies(5000));
++						  msecs_to_jiffies(telemetry ? 25 : 5000));
+@@ -501 +504,2 @@
+-		DXG_ERR("wait_for_completion failed: %x", ret);
++		if (!telemetry)
++			DXG_ERR("wait_for_completion failed: %x", ret);
+@@ -519,0 +524,7 @@
++
++int dxgvmb_send_sync_msg(struct dxgvmbuschannel *channel, void *command,
++			 u32 cmd_size, void *result, u32 result_size)
++{
++	return send_sync_msg(channel, command, cmd_size, result, result_size, false);
++}
++
+@@ -4520,2 +4531,2 @@
+-	ret = dxgvmb_send_sync_msg(msg.channel, msg.hdr, msg.size,
+-				   result, msg.res_size);
++	ret = send_sync_msg(msg.channel, msg.hdr, msg.size,
++			    result, msg.res_size, true);

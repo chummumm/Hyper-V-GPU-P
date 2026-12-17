@@ -15,7 +15,7 @@ bash scripts/prepare-gpup.sh "$WSL_SRC" "$tmp/module"
 "$tmp/contract" --offline
 if [[ -n ${KERNEL_BUILD:-} ]]; then
     make -C "$KERNEL_BUILD" M="$tmp/module" modules
-    modinfo -F version "$tmp/module/gpup.ko" | grep -Fx 0.3.0
+    modinfo -F version "$tmp/module/gpup.ko" | grep -Fx 0.4.0
 fi
 if [[ -n ${MESA:-} ]]; then
     test "$(cat "$MESA/VERSION")" = 26.3.2

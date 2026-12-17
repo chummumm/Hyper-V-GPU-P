@@ -13,6 +13,9 @@ out=$(mktemp -d "$TMPDIR/gpup-smoke.XXXXXXXX")
 trap 'rm -rf -- "$out"' EXIT
 cd "$objects"
 ./contract --offline
+if [[ ${GPUP_TEST_FDINFO:-0} == 1 ]]; then
+    python3 "$here/fdinfo.py"
+fi
 ./identity || { rc=$?; [[ $rc == 77 ]] || exit "$rc"; echo 'Version metadata unavailable'; }
 ./contract
 ./fences

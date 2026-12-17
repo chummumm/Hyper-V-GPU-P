@@ -4,14 +4,14 @@
 
 ## 安装 Debian 包
 
-选择[同一发行版](https://github.com/chummumm/Hyper-V-GPU-P/releases/tag/v0.8.0)的 SHA256SUMS 和需要的 deb 文件。在专用下载目录中校验。仅安装图形和视频时只需主包。使用需要运行时编译的轻量媒体 OpenCL 时加装 compiler，使用 Rusticl 时加装 rusticl。后两者均依赖同版本主包。
+选择[同一发行版](https://github.com/chummumm/Hyper-V-GPU-P/releases/tag/v0.9.0)的 SHA256SUMS 和需要的 deb 文件。在专用下载目录中校验。仅安装图形和视频时只需主包。使用需要运行时编译的轻量媒体 OpenCL 时加装 compiler，使用 Rusticl 时加装 rusticl。后两者均依赖同版本主包。
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS
 sudo apt install "linux-headers-$(uname -r)" dkms vainfo vulkan-tools
-sudo apt install ./hyperv-gpup_0.8.0_amd64.deb
+sudo apt install ./hyperv-gpup_0.9.0_amd64.deb
 # 需要时安装
-sudo apt install ./hyperv-gpup-compiler_0.8.0_amd64.deb ./hyperv-gpup-rusticl_0.8.0_amd64.deb
+sudo apt install ./hyperv-gpup-compiler_0.9.0_amd64.deb ./hyperv-gpup-rusticl_0.9.0_amd64.deb
 dkms status gpup
 modinfo -F signer gpup
 modinfo -F version gpup
@@ -19,14 +19,14 @@ modinfo -F version gpup
 
 - 安装前核对运行内核、头文件、GPU-P 分配、设备占用及模块冲突。升级时先排空工作，确保客户端不会在切换过程中自动启动。默认安装脚本不会卸载正在使用的驱动。切勿强制卸载。
 - 启用 Secure Boot 时，用本机 DKMS 的签名密钥。在需要注册公钥的客机上，核对本地证书指纹，通过客机的 MOK 流程注册并验证受信任状态。私钥只保存在客机。签名者非空还需确认内核接受加载。
-- 主包将 DKMS 源码放在 `/usr/src/gpup-0.3.0`，设置 modules-load，配置与驱动放在 `/opt/gpup`。新内核启用前核查对应模块和签名。首次安装使用 `sudo modprobe gpup`。热切换仅在空闲时执行 `sudo modprobe -r gpup && sudo modprobe gpup`。确认磁盘和运行版本均为 0.3.0。
+- 主包将 DKMS 源码放在 `/usr/src/gpup-0.4.0`，设置 modules-load，配置与驱动放在 `/opt/gpup`。新内核启用前核查对应模块和签名。首次安装使用 `sudo modprobe gpup`。热切换仅在空闲时执行 `sudo modprobe -r gpup && sudo modprobe gpup`。确认磁盘和运行版本均为 0.4.0。
 - 选择 Debian 包或[手动安装](NATIVE.zh-CN.md)，不要在同一前缀混装。已有手动安装应先核对别名和加载器配置。包仅重建已有且原来与主驱动同 inode 的 musl 别名。Plex 的其他运行库和服务配置需单独准备，见 [Plex](IRIS.zh-CN.md#plex)。
 
 ```bash
 cat /sys/module/gpup/version
 gpup-run vainfo --display drm --device /dev/dri/renderD128
 gpup-run vulkaninfo --summary
-gpup-top --once
+cat /sys/module/gpup/parameters/stats_queries
 dpkg --verify hyperv-gpup
 ```
 
@@ -41,7 +41,7 @@ cd /sys/module/gpup/parameters
 grep . generation open_files bound_bytes bound_limit_mb total_limit_mb quota_refusals device_losses host_probes
 ```
 
-默认单个打开文件的堆绑定上限 2048 MiB，客机合计 3072 MiB。可在加载时设置 `bound_limit_mb` 和 `total_limit_mb`。按部署预算留出余量。这两个限制只计算驱动跟踪的绑定字节，无法代替宿主实时分区预算。`gpup-top` 读取 fdinfo 中的绑定量和节点提交计数。任务数每秒不能换算成硬件忙碌百分比，未向 nvtop 虚构引擎时间。
+默认单个打开文件的堆绑定上限 2048 MiB，客机合计 3072 MiB。可在加载时设置 `bound_limit_mb` 和 `total_limit_mb`。按部署预算留出余量。这两个限制只计算驱动跟踪的绑定字节，无法代替宿主实时分区预算。原版 htop 和 top 的配置见[监控指南](MONITORING.zh-CN.md)。`stats_queries` 记录实际尝试的引擎统计请求，`stats_errors` 记录失败次数。
 
 ## 构建与打包
 
@@ -50,7 +50,7 @@ grep . generation open_files bound_bytes bound_limit_mb total_limit_mb quota_ref
 ```bash
 GPUP_RUSTICL_ONLY=1 scripts/build-gpup-iris.sh "$PWD/gpup-build/objects" "$PWD/rusticl-build"
 mkdir -p "$STAGE/src"
-scripts/prepare-gpup.sh "$WSL_SRC" "$STAGE/src/gpup-0.3.0"
+scripts/prepare-gpup.sh "$WSL_SRC" "$STAGE/src/gpup-0.4.0"
 scripts/package-gpup.sh "$STAGE" "$NEW_DEST"
 ```
 
@@ -59,7 +59,7 @@ scripts/package-gpup.sh "$STAGE" "$NEW_DEST"
 | STAGE 内的路径 | 输入 |
 | --- | --- |
 | lib/、licenses/ | 保留硬链接的 gpup-build/mesa/lib 及对应第三方许可 |
-| src/gpup-0.3.0/ | 已校验并应用补丁的 DKMS 源码 |
+| src/gpup-0.4.0/ | 已校验并应用补丁的 DKMS 源码 |
 | libRusticlOpenCL.so.1 | rusticl-build/lib 产物 |
 | runtime/、runtime-licenses/ | 按[运行库清单](../packaging/rusticl-runtime.sha256)提供文件及许可 |
 | compiler/usr/、igc-license | [媒体编译器清单](../packaging/compiler.sha256)中的 ocloc、IGC、GMM 文件、配套 SONAME 链接与许可 |

@@ -332,7 +332,7 @@
 +	unregister_pm_notifier(&gpup_pm);
 @@ -943 +990 @@
 -MODULE_VERSION("0.2.0");
-+MODULE_VERSION("0.3.0");
++MODULE_VERSION("0.4.0");
 --- a/dxgadapter.c
 +++ b/dxgadapter.c
 @@ -941,0 +942 @@
