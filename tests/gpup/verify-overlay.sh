@@ -68,9 +68,13 @@ colors = [(0,0,0,0), (1,1,1,255), (0,0,0,255), (1,0,0,255),
           (0,1,0,255), (0,0,1,255), (1,1,1,128), (0,0,1,128)]
 (scratch/'base').write_bytes(src.tobytes() * len(colors))
 with (scratch/'sub').open('wb') as sub:
-    for r,g,b,a in colors:
+    # Move and shrink the caption, including non-overlapping rectangles.
+    rows = [(0,0), (0,192), (36,110), (144,188), (2,34), (16,64), (0,72), (24,192)]
+    for (r,g,b,a), (first,end) in zip(colors, rows):
         pixel = bytes((b*a, g*a, r*a, a))
-        sub.write((bytes(320) + pixel*160 + bytes(320)) * 192)
+        sub.write(bytes(1280 * first))
+        sub.write((bytes(320) + pixel*160 + bytes(320)) * (end-first))
+        sub.write(bytes(1280 * (192-end)))
 
 def pq(x):
     t = (x * .0203)**(2610/16384)
@@ -103,7 +107,8 @@ for primaries, trc, matrix in [('bt709','bt709','bt709'), ('bt2020','smpte2084',
         color = reference(r, g, b, trc == 'smpte2084')
         for j, base in enumerate(src):
             actual = dst[i*stride+j]
-            if not a or not 80 <= j%320 < 240:
+            row = j//320 if j < n else 2*((j-n)//320)
+            if not a or not (80 <= j%320 < 240 and rows[i][0] <= row < rows[i][1]):
                 if actual != base:
                     sys.exit(f'{trc}: transparent mismatch frame={i} index={j}')
                 continue
@@ -113,3 +118,21 @@ for primaries, trc, matrix in [('bt709','bt709','bt709'), ('bt2020','smpte2084',
         sys.exit(f'{trc}: peak={peak}')
     print(f'P010 {trc} frames={len(colors)} transparent=exact peak={peak}')
 PY
+
+# With multiple packet buffers the next VPP frame can run while VDEnc
+# reads the preceding frame. The bitstream and the final packet must agree.
+for depth in 1 2 4; do
+  "${ff[@]}" -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va \
+    -f rawvideo -pix_fmt p010le -s 320x192 -r 24 -color_range tv \
+    -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -i "$scratch/base" \
+    -f rawvideo -pix_fmt bgra -s 320x192 -r 24 -i "$scratch/sub" \
+    -filter_complex '[0:v]hwupload[v];[1:v]hwupload[s];[v][s]overlay_vaapi' \
+    -an -c:v hevc_vaapi -profile:v main10 -low_power 1 -rc_mode CQP -qp 24 \
+    -g 4 -bf 0 -async_depth "$depth" -f hevc "$scratch/out-$depth.hevc" 2>"$scratch/enc.log" ||
+    { tail -10 "$scratch/enc.log"; exit 1; }
+  grep -q 'native-VA HEVC encoded=8 IDR=2 GPB=6$' "$scratch/enc.log"
+  cmp "$scratch/out-1.hevc" "$scratch/out-$depth.hevc"
+done
+"${ff[@]}" -i "$scratch/out-1.hevc" -pix_fmt yuv420p10le -f rawvideo "$scratch/decoded"
+[[ $(stat -c %s "$scratch/decoded") == $((320*192*3*8)) ]]
+echo 'HEVC Main10 async_depth=1,2,4 bitstreams=identical frames=8'

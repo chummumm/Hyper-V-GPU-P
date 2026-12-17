@@ -57,6 +57,7 @@ static Status hevc_params(struct session *s, VABufferID *ids, int n) {
 #include "hevc_crop.h"
 #include "hevc_rate.h"
 #include "hevc_batch.h"
+static Status hevc_result(struct session *s, struct buffer *out);
 static Status hevc_end(V c, struct session *s) {
    struct hevc_request *r=&s->enc.req;
    VAEncSequenceParameterBufferHEVC *q=&r->seq;
@@ -133,13 +134,30 @@ static Status hevc_end(V c, struct session *s) {
    REQ(input);
    if (key) e->frame=0;
    e->qp=qp;
-   uint32_t *count=(void *)(e->gpu.mem+ENC_COUNT);
-   uint8_t *bytes=e->gpu.mem+e->gpu.span-ENC_OUTPUT;
-   *count=0;
+   *(uint32_t *)(e->gpu.mem+ENC_COUNT)=0;
    unsigned words=hevc_batch(e,input->addr,r);
-   s->enc.input=0;
-   REQ(words && !run_hw(&e->gpu,words));
-   unsigned n=*count;
+   REQ(words && !submit_hw(&e->gpu,words));
+   unsigned src=s->enc.input;
+   // Only overlap independent VPP and VDEnc work on private surfaces.
+   bool defer=s->scaled[src] && !s->exported[src] && !s->enc.rate.active && !extend &&
+              (src>MAX_SURFACES || s->destinations[src].fd<0);
+   if (!defer)
+      return hevc_result(s,out);
+   pthread_mutex_lock(&s->lock);
+   s->enc.pending_input=src;
+   s->enc.pending_buffer=p->coded_buf;
+   pthread_mutex_unlock(&s->lock);
+   return 0;
+}
+
+static Status hevc_result(struct session *s, struct buffer *out) {
+   struct gpup_encoder *e=s->enc.hw;
+   struct hevc_request *r=&s->enc.req;
+   VAEncPictureParameterBufferHEVC *p=&r->pic;
+   if (complete_hw(&e->gpu)) return VA_STATUS_ERROR_OPERATION_FAILED;
+   unsigned n=*(uint32_t *)(e->gpu.mem+ENC_COUNT), qp=e->qp;
+   bool key=p->pic_fields.bits.idr_pic_flag;
+   uint8_t *bytes=e->gpu.mem+e->gpu.span-ENC_OUTPUT;
    if (n<6 || n>ENC_OUTPUT-UNIT || memcmp(bytes,"\0\0\0\1",4)) {
       fprintf(stderr,"HEVC VDEnc invalid n=%u prefix=%02x%02x%02x%02x\n",n,bytes[0],bytes[1],bytes[2],bytes[3]);
       e->gpu.failed=true;
@@ -159,4 +177,24 @@ static Status hevc_end(V c, struct session *s) {
    s->enc.count++;
    s->enc.keys+=key;
    return 0;
+}
+
+// Called with the session lock held. There is at most one outstanding
+// encode. Keep its input, packet and request intact until the fence passes.
+static Status retire_hevc(struct session *s, uint64_t timeout) {
+   if (!s->enc.pending_buffer) return 0;
+   struct gpu *g=&s->enc.hw->gpu;
+   if (timeout < 1500000000ull) {
+      uint64_t start=monotonic_us();
+      while (__atomic_load_n(g->fence.info.monitored_fence.fence_cpu_virtual_address,
+                             __ATOMIC_ACQUIRE) < g->done+1) {
+         if ((monotonic_us()-start)*1000 >= timeout) return VA_STATUS_ERROR_TIMEDOUT;
+         usleep(20);
+      }
+   }
+   struct buffer *out=&s->b[s->enc.pending_buffer];
+   out->error=hevc_result(s,out);
+   s->enc.pending_input=s->enc.pending_buffer=0;
+   if (out->error) s->enc.previous=VA_INVALID_ID;
+   return out->error;
 }

@@ -4,13 +4,18 @@
 #pragma once
 enum { ENCODE_CTX = 2 };
 
+static Status retire_hevc(struct session *s, uint64_t timeout);
 static Status sync_coded(V c, VABufferID id, uint64_t timeout) {
    SESSION;
    // FFmpeg probes the entry point with VA_INVALID_ID before opening a stream.
    if (!id || id >= SLOTS || s->b[id].type != VAEncCodedBufferType || !s->b[id].data)
       return VA_STATUS_ERROR_INVALID_BUFFER;
+   pthread_mutex_lock(&s->lock);
+   Status rc = id == s->enc.pending_buffer ? retire_hevc(s, timeout) : s->b[id].error;
    const VACodedBufferSegment *segment = (void *)s->b[id].data;
-   return segment->size && segment->buf ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_TIMEDOUT;
+   if (!rc && (!segment->size || !segment->buf)) rc = VA_STATUS_ERROR_TIMEDOUT;
+   pthread_mutex_unlock(&s->lock);
+   return rc;
 }
 
 // The VA sequence buffer used by FFmpeg contains SPS and PPS, optionally

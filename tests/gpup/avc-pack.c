@@ -41,8 +41,8 @@ int main(void) {
    VAEncPackedHeaderParameterBuffer ph={
       .type=VAEncPackedHeaderSequence,.bit_length=len*8,.has_emulation_bytes=1
    };
-   s->b[1]=(struct buffer){(uint8_t *)&ph,sizeof ph,VAEncPackedHeaderParameterBufferType};
-   s->b[2]=(struct buffer){bytes,len,VAEncPackedHeaderDataBufferType};
+   s->b[1]=(struct buffer){(uint8_t *)&ph,sizeof ph,VAEncPackedHeaderParameterBufferType,0};
+   s->b[2]=(struct buffer){bytes,len,VAEncPackedHeaderDataBufferType,0};
    const VABufferID ids[]={1,2};
    struct avc_request *a=&s->enc.avc;
    assert(encode_params(s,ids+1,1)==VA_STATUS_ERROR_INVALID_PARAMETER);

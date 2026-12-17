@@ -95,6 +95,7 @@ struct render_context {
    uint64_t submitted, completions;
    struct gpup_frame atlas;
    uint64_t serial;
+   unsigned atlas_stride, atlas_height, first, end;
    float alpha;
    bool premultiplied;
 };
@@ -255,6 +256,7 @@ static int caption_texture(struct render_context *ctx, const struct caption *c, 
    struct gpup_frame *f = &ctx->atlas;
    if (f->size != size) {
       ctx->serial = 0;
+      ctx->atlas_stride = 0;
       if (release_frame(&ctx->gpu, f) || acquire_frame(&ctx->gpu, f, size, -1))
          return -1;
    }
@@ -268,7 +270,20 @@ static int caption_texture(struct render_context *ctx, const struct caption *c, 
          return -1;
       }
       ctx->serial = 0;
-      for (unsigned y = 0; y < c->height; y++) {
+      // Clear only rows left behind by the previous caption. A new atlas
+      // or a changed layout has no valid row history.
+      if (ctx->atlas_stride != stride || ctx->atlas_height != c->height) {
+         memset(base, 0, size);
+      } else {
+         unsigned top = c->first < ctx->end ? c->first : ctx->end;
+         unsigned bottom = c->end > ctx->first ? c->end : ctx->first;
+         if (ctx->first < top)
+            memset(base + ctx->first*stride, 0, (top-ctx->first)*stride);
+         if (bottom < ctx->end)
+            memset(base + bottom*stride, 0, (ctx->end-bottom)*stride);
+      }
+      ctx->atlas_stride = 0;
+      for (unsigned y = c->first; y < c->end; y++) {
          const uint8_t *in = c->pixels + y*c->width*4;
          uint8_t *row = base + y*stride;
          if (c->premultiplied && c->alpha == 1.0f) {
@@ -286,6 +301,10 @@ static int caption_texture(struct render_context *ctx, const struct caption *c, 
       int err = ioctl(f->prime, DMA_BUF_IOCTL_SYNC, &sync);
       munmap(base, size);
       if (err) return -1;
+      ctx->atlas_stride = stride;
+      ctx->atlas_height = c->height;
+      ctx->first = c->first;
+      ctx->end = c->end;
       ctx->serial = c->serial;
       ctx->alpha = c->alpha;
       ctx->premultiplied = c->premultiplied;
@@ -310,7 +329,9 @@ static int process_planes(struct gpu *g, bool extend, int prime, const struct vi
    if (!frame || frame->addr == target)
       return -1;
    struct intel_buf layer = {0};
-   bool blend = overlay->pixels != NULL;
+   // Keep the NV12 shader's subpixel offset even for an empty canvas.
+   bool blend = overlay->pixels && (!dst->layout.tenbit ||
+                                    (overlay->first < overlay->end && overlay->alpha > 0.0f));
    if (blend && (pq || src->layout.tenbit != dst->layout.tenbit ||
                  overlay->space == CAPTION_UNSUPPORTED || caption_texture(ctx, overlay, &layer)))
       return -1;

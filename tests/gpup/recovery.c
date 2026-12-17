@@ -36,7 +36,7 @@ int main(void) {
    s.enc.picture.pic_init_qp=24;
    s.enc.picture.coded_buf=1;
    s.enc.slice.num_macroblocks=20*12;
-   s.b[1]=(struct buffer){calloc(1,UNIT),UNIT,VAEncCodedBufferType};
+   s.b[1]=(struct buffer){calloc(1,UNIT),UNIT,VAEncCodedBufferType,0};
    if (!s.b[1].data || encode_one(&c,true,false) || encode_one(&c,false,false)) return 2;
    for (unsigned i=0;i<3;i++) {
       struct gpu *g=&s.enc.hw->gpu;
