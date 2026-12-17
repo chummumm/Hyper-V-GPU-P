@@ -9,9 +9,11 @@ This experimental Linux guest driver targets a Hyper-V GPU partition on an Intel
 - Confirm the exact kernel release and signature policy before loading a module. The archive includes unsigned modules and matching kernel source. Use DKMS with the guest’s own signing setup for Secure Boot.
 - Install the matching library tree under `/opt/gpup/lib`. Run `gpup-video info` with render-node access. The helper uses FFmpeg and vainfo from the guest. For an offscreen Wayland session, install Weston and run `gpup-wayland chromium` as an ordinary user.
 
-Version v0.7.0 supports one Intel `8086:7D67` adapter. Upgrade the module to DKMS 0.2.0 and replace `gpup.so` and all its hard links together, including the optional Plex alias. Stage files and rename them into place. Existing processes keep their old mappings. Wait for the module to become idle before reloading it. Verify the loaded version in `/sys/module/gpup/version`. See the [backend guide in Chinese](BACKENDS.zh-CN.md).
+Install the Debian package with matching kernel headers. Use `gpup-run` for per-process selection or `gpup-rusticl` with the optional Rusticl package. The optional compiler package supplies the media ICD. Only a subset of VA sharing is implemented. See the [deployment guide](PRODUCTION.zh-CN.md) and [ABI](UAPI.zh-CN.md).
 
-GPU queues can wait for the exact producer fence of a private resident surface. Each processing context can have two jobs in flight. On an older module or a rejected GPU wait, the driver uses CPU synchronization. Reading results, reusing storage and handling external images can still block.
+Version v0.8.0 supports one Intel `8086:7D67` adapter. Upgrade the module to DKMS 0.3.0 and replace `gpup.so` and all its hard links together, including the optional Plex alias. Stage files and rename them into place. Existing processes keep their old mappings. Wait for the module to become idle before reloading it. Verify the loaded version in `/sys/module/gpup/version`. See the [backend guide in Chinese](BACKENDS.zh-CN.md).
+
+GPU queues can wait for the exact producer fence of a private resident surface. Each processing context can have two jobs in flight. Old modules without the required capabilities fail initialization. On a rejected GPU wait with a healthy device, the driver uses CPU synchronization. Reading results, reusing storage and handling external images can still block.
 
 One VA display can share a WDDM device and resident picture bindings across decode, video processing and encode. Contexts still have independent timelines. AVC and HEVC queue up to four decode jobs and two fixed-QP encode jobs. Rate feedback, HEVC 64-row padding, VP9 and AV1 retain a single pending job per encoder. External handoffs, dependent reads, memory reuse and shutdown retain synchronization. Repeated uploads of identical subtitle pixels on one surface preserve the texture cache. A seek still needs the required reference pictures. Fixed QP can produce large packets.
 
@@ -32,6 +34,6 @@ When upgrading from releases before v0.6.0, also check the launcher scripts and 
 
 Version v0.1.1 and later use Intel ocloc and IGC for OpenCL C 1.2 programs, including HDR tone mapping. Set `GPUP_OCLOC` to the absolute executable path and `GPUP_OCLOC_LIBDIR` to the compiler library directories. The optional `GPUP_CL_CACHE_DIR` must be a private directory owned by the application user with mode 0700. See [setup and limits](NATIVE.zh-CN.md#opencl-与视频帧共享). Only use this ICD with trusted programs. It supports a subset of buffer operations and VA image sharing.
 
-Hardware encode and decode cover selected H.264, HEVC, VP9 and AV1 profiles. Vulkan targets 1.2, with a single render queue and no conformance claim. WebGPU Core was tested on Wayland. Pure headless browser support varies by build. The package excludes proprietary host drivers and application files.
+Hardware encode and decode cover selected H.264, HEVC, VP9 and AV1 profiles. Vulkan reports 1.3, with two logical queues on one render engine and no conformance claim. WebGPU Core was tested on Wayland. Pure headless browser support varies by build. The package excludes proprietary host drivers and application files.
 
 See [LICENSE](../LICENSE) and [NOTICE](../NOTICE.md).

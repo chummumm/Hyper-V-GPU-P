@@ -144,6 +144,14 @@ static int shutdown_hw(struct gpu *g) {
 // Enumerating adapters creates handles, even for configurations we reject.
 // The current DRM ABI does not bind a render fd to one of several adapters.
 static const struct gpup_backend *open_backend(int fd, struct d3dkmthandle *adapter) {
+   struct gpup_info caps = {0};
+   if (ioctl(fd, DRM_IOCTL_GPUP_INFO, &caps) || caps.abi != GPUP_ABI ||
+       (caps.flags & GPUP_CAP_REQUIRED) != GPUP_CAP_REQUIRED) {
+      fprintf(stderr, "gpup: incompatible DRM interface (ABI %u flags %#x), update gpup.ko\n",
+              caps.abi, caps.flags);
+      errno = EOPNOTSUPP;
+      return NULL;
+   }
    struct d3dkmt_adapterinfo a[16] = {0};
    struct d3dkmt_enumadapters3 list = {.adapter_count = 16, .adapters = (uintptr_t)a};
    if (GPUP_CALL(fd, ENUMADAPTERS3, &list) < 0) return NULL;
@@ -233,7 +241,7 @@ static int init_queue(struct gpu *g, int render_fd, uint32_t span, enum gpup_eng
    const uint64_t required = (0 GPUP_OPS(GPUP_REQUIRE)) & ~(diagnostics | gpu_wait);
 #undef GPUP_REQUIRE
    if (ioctl(render_fd, DRM_IOCTL_GPUP_INFO, &info) != 0 || info.abi != GPUP_ABI ||
-       !(info.flags & GPUP_CAP_GEM_BIND) || (info.operations & required) != required)
+       (info.flags & GPUP_CAP_REQUIRED) != GPUP_CAP_REQUIRED || (info.operations & required) != required)
       return -1;
    g->can_query_state = !!(info.operations & diagnostics);
    g->can_wait_gpu = !!(info.operations & gpu_wait);
@@ -399,6 +407,7 @@ static int complete_slot(struct gpu *g, unsigned offset, bool more) {
               seen == UINT64_MAX ? "removed" : "timeout", g->pending_node,
               (unsigned long long)value, seen);
       report_device_state(g);
+      if (g->fd >= 0) (void)ioctl(g->fd, DRM_IOCTL_GPUP_RETIRE);
       return fail_hw(g);
    }
    __sync_synchronize();

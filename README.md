@@ -4,11 +4,11 @@
 
 [下载发行包](https://github.com/chummumm/Hyper-V-GPU-P/releases/latest) · [安装与内核构建](docs/NATIVE.zh-CN.md) · [用户态构建与应用配置](docs/IRIS.zh-CN.md) · [验证结果和限制](docs/VALIDATION.zh-CN.md) · [English](docs/README.en.md)
 
-v0.7.0 让 GPU 队列直接等待上一阶段写完当前帧。解码、画面处理和编码可以交叠执行，每个视频处理上下文最多保留两个任务。应用指定的画质和码率保持不变。[工作方式](docs/NATIVE.zh-CN.md#视频流水线) · [实测与限制](docs/VALIDATION.zh-CN.md#gpu-wait)
+v0.8.0 面向受控的单机与私有节点。新版在设备初始化和首次使用对应引擎时探测能力，缓存结果。宿主 Intel 驱动和 WDDM 版本仅供诊断。提交时保留本地参数和设备失效检查。详见[部署与恢复](docs/PRODUCTION.zh-CN.md)、[接口契约](docs/UAPI.zh-CN.md)和[验证记录](docs/VALIDATION.zh-CN.md)。
 
-升级时请更新 `gpup.ko`（DKMS 0.2.0）、`gpup.so` 和全部驱动硬链接。旧模块仍在运行时，新版用户态会自动使用 CPU 等待。当前[硬件后端](docs/BACKENDS.zh-CN.md)只支持 Intel `8086:7D67` 单适配器。
+升级请成套更新 DKMS 0.3.0 和用户态。旧模块缺少必需能力时，初始化会失败。可选的 Rusticl 使用独立的 LLVM 运行库。当前[硬件后端](docs/BACKENDS.zh-CN.md)只支持 Intel `8086:7D67` 单适配器。
 
-驱动在这款核显上提供 Vulkan 1.2。VA-API 可在一次请求中组合裁剪、旋转、镜像、缩放、位深转换、HLG 或 HDR10 转 SDR 和位图字幕。独立工具 `gpup-video dolby-sdr` 还可利用单层 Dolby Vision 的动态元数据，已验证 Profile 8.1。[支持范围](docs/NATIVE.zh-CN.md#gpu-缩放和-hdr10-转-sdr) · [升级方法](docs/NATIVE.zh-CN.md#安装发行包)
+驱动在这款核显上提供 Vulkan 1.3。VA-API 可在一次请求中组合裁剪、旋转、镜像、缩放、位深转换、HLG 或 HDR10 转 SDR 和位图字幕。独立工具 `gpup-video dolby-sdr` 还可利用单层 Dolby Vision 的动态元数据，已验证 Profile 8.1。[支持范围](docs/NATIVE.zh-CN.md#gpu-缩放和-hdr10-转-sdr) · [升级方法](docs/NATIVE.zh-CN.md#安装发行包)
 
 ## 驱动结构
 
@@ -23,11 +23,11 @@ v0.7.0 让 GPU 队列直接等待上一阶段写完当前帧。解码、画面�
 ## 从哪里开始
 
 1. 按[安装指南](docs/NATIVE.zh-CN.md#安装发行包)核对内核版本、模块签名和设备权限。预编译模块仅适用于标明的内核。
-2. 用 `gpup-video info` 查看视频能力。H.264、HEVC、VP9 和 AV1 均有硬件解码与编码路径，位深、尺寸和参考帧范围见[验证表](docs/VALIDATION.zh-CN.md#编解码与应用边界)。
+2. 安装 Debian 包后用 `gpup-run gpup-video info` 查看视频能力。H.264、HEVC、VP9 和 AV1 均有硬件解码与编码路径，位深、尺寸和参考帧范围见[验证表](docs/VALIDATION.zh-CN.md#编解码与应用边界)。
 3. 已有 Wayland 会话时可直接启动应用。无桌面的客机可用 `gpup-wayland` 启动临时 Weston 会话。[应用指南](docs/IRIS.zh-CN.md)列出了 Chromium、FFmpeg、Plex 和 Vulkan 的用法。
 
 v0.1.1 起支持部分 OpenCL C 程序。升级使用 OpenCL 转色的服务前，请按[编译器配置](docs/NATIVE.zh-CN.md#opencl-与视频帧共享)准备 Intel ocloc 和 IGC。
 
-这是面向特定硬件的实验驱动。宿主显卡驱动变化可能影响命令提交。Vulkan 1.2 未做一致性认证。纯无头 Chromium 的能力取决于浏览器构建，WebGPU Core 已在离屏 Wayland 下验证。
+这是面向特定硬件的实验驱动。宿主显卡驱动变化可能影响命令提交。Vulkan 1.3 未做一致性认证。纯无头 Chromium 的能力取决于浏览器构建，WebGPU Core 已在离屏 Wayland 下验证。
 
 许可证和上游来源见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE.md)。

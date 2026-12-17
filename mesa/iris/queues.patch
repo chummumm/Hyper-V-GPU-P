@@ -1,0 +1,29 @@
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -2985 +2985,2 @@
+-         .queueCount = 1,
++         /* Two logical WDDM contexts share the one render engine. */
++         .queueCount = pdevice->is_gpup ? 2 : 1,
+--- a/src/intel/vulkan/anv_batch_chain.c
++++ b/src/intel/vulkan/anv_batch_chain.c
+@@ -30,0 +31 @@
++#include "gallium/drivers/iris/gpup/wddm.h"
+@@ -1665,0 +1667,16 @@
++      /* Never block the producer on another queue behind a consumer
++       * holding the per-device submission lock. Preserve the original
++       * list for vk_queue_submit cleanup after the synchronous batch. */
++      const uint32_t waits = submit->wait_count;
++      if (device->gpup && device->queue_count > 1 && waits) {
++         do {
++            result = vk_sync_wait_many(&device->vk, waits, submit->waits, 0,
++                                       os_time_get_absolute_timeout(250000000ull));
++            if (result == VK_TIMEOUT && (vk_device_is_lost(&device->vk) ||
++                                         gpup_device_lost(device->gpup)))
++               return vk_device_set_lost(&device->vk, "GPU-P lost during queue wait");
++         } while (result == VK_TIMEOUT);
++         if (result != VK_SUCCESS)
++            return result;
++         submit->wait_count = 0;
++      }
+@@ -1669,0 +1687 @@
++      submit->wait_count = waits;

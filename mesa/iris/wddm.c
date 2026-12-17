@@ -90,17 +90,26 @@ int gpup_release_bo(struct gpu *g, uint32_t *alloc)
    *alloc = 0;
    return 0;
 }
+bool gpup_device_lost(struct gpu *g)
+{
+   struct gpup_health state = {0};
+   return !g || ioctl(g->fd, DRM_IOCTL_GPUP_HEALTH, &state) || state.error;
+}
+
 int gpup_bind_bo(struct gpu *g, uint32_t handle, uint64_t addr, uint64_t size, uint32_t *alloc)
 {
-   if (!g || g->failed || *alloc || !size || size > DXGDRM_MAX_SIZE) return -1;
+   if (!g || g->failed) return -EIO;
+   if (*alloc || !size || size > DXGDRM_MAX_SIZE) return -EINVAL;
    size = (size + UNIT - 1) & ~(uint64_t)(UNIT - 1);
    struct d3dkmthandle a = {0};
-   if (bind_gem(g, handle, addr, size, &a)) return -1;
+   errno = 0;
+   if (bind_gem(g, handle, addr, size, &a)) return errno ? -errno : -EINVAL;
    *alloc = a.v;
+   errno = 0;
    if (!map_resident(g, a, addr, size)) return 0;
-   fprintf(stderr, "gpup mapping failed errno=%d size=%llu\n", errno, (unsigned long long)size);
-   gpup_release_bo(g, alloc);
-   return -1;
+   int err = errno ? -errno : -EIO;
+   if (gpup_release_bo(g, alloc) || gpup_device_lost(g)) return -EIO;
+   return err;
 }
 
 // Caller serializes the device fence across queues. The batch contains its own
@@ -113,12 +122,14 @@ int gpup_run_batch(struct gpu *g, uint32_t ctx, enum gpup_engine purpose,
    unsigned node = route->ordinal;
    uint64_t value = g->done + 1;
    struct d3dkmthandle handle = {.v = ctx};
-   if (submit_batch(g, handle, node, address, bytes, value) < 0 ||
+   int submitted = submit_batch(g, handle, node, address, bytes, value);
+   if (submitted < 0 ||
        !wait_for(g->fence.info.monitored_fence.fence_cpu_virtual_address, value)) {
       fprintf(stderr, "gpup batch failed node=%u bytes=%u errno=%d\n", node, bytes, errno);
       fprintf(stderr, "fence want=%llu seen=%llu\n", (unsigned long long)value,
               (unsigned long long)*g->fence.info.monitored_fence.fence_cpu_virtual_address);
       report_device_state(g);
+      if (submitted >= 0) (void)ioctl(g->fd, DRM_IOCTL_GPUP_RETIRE);
       g->failed = true;
       return -EIO;
    }

@@ -7,6 +7,7 @@ const struct gpup_intel_info *gpup_intel_device(int fd);
 struct gpu;
 int iris_gpup_dup_render_fd(void);
 bool gpup_drm_fd(int fd);
+bool gpup_device_lost(struct gpu *g);
 struct gpu *gpup_open_device(int fd);
 void gpup_close_device(struct gpu *g);
 uint32_t gpup_new_queue(struct gpu *g, enum gpup_engine purpose);

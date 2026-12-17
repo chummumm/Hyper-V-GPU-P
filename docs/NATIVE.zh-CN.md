@@ -2,25 +2,27 @@
 
 ## 安装发行包
 
+推荐使用[Debian 包与独立加载配置](PRODUCTION.zh-CN.md)。以下为 tar.xz 手动安装方式，两种方式择一。
+
 适用于已经分配 Intel `8086:7D67` GPU 分区的 Debian 13 amd64 客机。准备匹配的内核头文件、DKMS、FFmpeg、vainfo，以及应用所需的 libva、GLVND、Vulkan Loader 和 Wayland 运行库。离屏 Wayland 还需要 Weston。以下为首次安装示例。若已有驱动占用设备，应先安排维护窗口，避免强制卸载使用中的模块或覆盖已加载的库。
 
 1. 从 [Releases](https://github.com/chummumm/Hyper-V-GPU-P/releases/latest) 下载压缩包和 `SHA256SUMS`，在下载目录执行以下命令。核对客机的完整内核版本与模块的 `vermagic`。
 
 ```bash
-sha256sum -c SHA256SUMS
-tar -xJpf hyper-v-gpu-p-0.7.0-debian13-amd64.tar.xz
-cd hyper-v-gpu-p-0.7.0-debian13-amd64
+grep "  hyper-v-gpu-p-0.8.0-debian13-amd64.tar.xz$" SHA256SUMS | sha256sum -c -
+tar -xJpf hyper-v-gpu-p-0.8.0-debian13-amd64.tar.xz
+cd hyper-v-gpu-p-0.8.0-debian13-amd64
 sha256sum -c FILES.sha256
 uname -r
 ls modules
 ```
 
-2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.7.0 发行包里的内核模块使用 DKMS 版本 0.2.0。升级时也需要安装新版内核模块才能使用 GPU 队列等待。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板默认关闭自动安装，更新内核时需为对应版本安装模块。
+2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.8.0 发行包里的内核模块使用 DKMS 版本 0.3.0。升级时也需要安装新版内核模块才能使用 GPU 队列等待。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板启用 DKMS 自动安装，更新内核后仍需核对构建和签名结果。
 
 ```bash
-sudo cp -a --no-preserve=ownership src/gpup-0.2.0 /usr/src/
-sudo dkms add -m gpup -v 0.2.0
-sudo dkms install -m gpup -v 0.2.0 -k "$(uname -r)"
+sudo cp -a --no-preserve=ownership src/gpup-0.3.0 /usr/src/
+sudo dkms add -m gpup -v 0.3.0
+sudo dkms install -m gpup -v 0.3.0 -k "$(uname -r)"
 ```
 
 仅在内核版本完全匹配且允许加载未签名模块时，才可改用预编译模块。不要同时执行两种安装方法。
@@ -37,7 +39,8 @@ sudo depmod -a "$k"
 ```bash
 sudo install -d -m755 /opt/gpup/lib
 sudo cp -a --no-preserve=ownership lib/. /opt/gpup/lib/
-sudo install -m755 bin/gpup-video bin/gpup-wayland /usr/local/bin/
+sudo cp -a --no-preserve=ownership config /opt/gpup/
+sudo install -m755 bin/gpup-* /usr/local/bin/
 sudo modprobe gpup
 ls -l /dev/dri/
 gpup-video info
@@ -45,16 +48,16 @@ gpup-video info
 
 ### 升级已有安装
 
-先按第 2 步更新模块。`modinfo -F version gpup` 显示磁盘上的版本，`cat /sys/module/gpup/version` 显示当前加载的版本。内核仍运行 0.1.0 时，新版用户态继续使用 CPU 等待。等使用该设备的应用退出后再切换。若设备忙，请稍后再试，切勿强制卸载。
+先按第 2 步更新模块。`modinfo -F version gpup` 显示磁盘上的版本，`cat /sys/module/gpup/version` 显示当前加载的版本。缺少必需能力位时新版用户态拒绝启动。等使用该设备的应用退出后再切换。若设备忙，请稍后再试，切勿强制卸载。
 
 ```bash
 sudo modprobe -r gpup && sudo modprobe gpup
-cat /sys/module/gpup/version  # 应为 0.2.0
+cat /sys/module/gpup/version  # 应为 0.3.0
 ```
 
-从 v0.6.0 升级时，配套库、启动脚本和 ICD 清单不变。先在目标文件系统内暂存并校验新 `gpup.so`，为四个入口创建指向它的硬链接，再逐个重命名替换旧入口。若已配置 Plex，同步替换服务库目录下的 `gpup_drv_video.so` 硬链接。不要原地写入已被映射的文件。替换后检查各入口的设备号和 inode 一致。已启动的进程继续使用旧映射，新进程加载新版。
+手动升级时同步更新启动脚本、配置和 ICD 清单。先在目标文件系统内暂存并校验新 `gpup.so`，为四个入口创建指向它的硬链接，再逐个重命名替换旧入口。若已配置 Plex，同步替换服务库目录下的 `gpup_drv_video.so` 硬链接。不要原地写入已被映射的文件。替换后检查各入口的设备号和 inode 一致。已启动的进程继续使用旧映射，新进程加载新版。
 
-更早版本还应核对 `bin/gpup-video`、`bin/gpup-wayland` 和 `lib/gpup_icd.json`。使用系统 ICD 清单时，保留库名，将 `api_version` 设为 `1.2.0`。硬件支持范围见[硬件后端](BACKENDS.zh-CN.md)。
+更早版本还应核对 `bin/gpup-video`、`bin/gpup-wayland` 和 `lib/gpup_icd.json`。使用系统 ICD 清单时，保留库名，将 `api_version` 设为 `1.3.0`。硬件支持范围见[硬件后端](BACKENDS.zh-CN.md)。
 
 系统 Vulkan 清单、应用搜索路径和渲染验证见[部署与验证](IRIS.zh-CN.md#部署与验证)。发行包的 `musl/` 目录提供 Plex 所需的两份[接口库](#应用如何找到驱动)，其他运行依赖见 [Plex 配置](IRIS.zh-CN.md#plex)。不要将 `musl/` 里的文件复制到系统库目录。发行包不含 Plex、浏览器、FFmpeg 或宿主显卡软件。
 
@@ -65,9 +68,9 @@ cat /sys/module/gpup/version  # 应为 0.2.0
 ```bash
 export WSL_SRC=/path/to/WSL2-Linux-Kernel
 export BUILD="$PWD/build"
-scripts/prepare-gpup.sh "$WSL_SRC" "$BUILD/gpup-0.2.0"
-make -C "/lib/modules/$(uname -r)/build" M="$BUILD/gpup-0.2.0" modules
-modinfo "$BUILD/gpup-0.2.0/gpup.ko"
+scripts/prepare-gpup.sh "$WSL_SRC" "$BUILD/gpup-0.3.0"
+make -C "/lib/modules/$(uname -r)/build" M="$BUILD/gpup-0.3.0" modules
+modinfo "$BUILD/gpup-0.3.0/gpup.ko"
 ```
 
 用户态使用[统一构建入口](IRIS.zh-CN.md#构建)。构建需要 GCC 14 或兼容工具链、Ninja、Python 3、Mesa 生成工具所需的 Python 包、libdrm 与 libva 2.22 头文件。准备 [Mesa 和 IGT 2.0](../NOTICE.md) 源码以及 Intel IGC 2.43.9 中的 `iga64`。另需 [Intel ocloc 26.44.40734.8](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8) 和 IGC 2.43.9+23453 的 OpenCL 编译库。构建时组装像素着色器并编译计算程序。离线生成脚本校验整个计算内核的指令摘要，工具版本不匹配时停止构建。内置操作运行时无需组装器或编译器。应用提交的 OpenCL C 程序另需下文的运行时编译环境。IGT 使用 [Debian 上游归档](https://deb.debian.org/debian/pool/main/i/intel-gpu-tools/intel-gpu-tools_2.0.orig.tar.xz)，SHA-256 为 `ab060a2652509e3bbaeb19d8b227c3b063074c9a905a37508830360435d2bb8f`。状态生成脚本依赖该版本的函数布局。
@@ -104,7 +107,7 @@ modinfo "$BUILD/gpup-0.2.0/gpup.ko"
 
 同一字幕表面再次上传 BGRA 时，驱动比较有效行范围和像素。内容一致时保留版本号。透明度和预乘方式改变时，合成器仍会更新纹理。
 
-从 v0.7.0 起，解码到处理、处理到处理、输入到编码均可由 GPU 等待。仅对同一设备组中仍保有映射且未对外共享的内部画面生效。驱动找到最后写入该画面的任务，只等待这个任务的完成值，后续无关帧不会额外阻塞读取。已完成的画面直接检查结果，同一队列依靠执行顺序。旧模块缺少该能力或提交等待被拒绝时，驱动改由 CPU 同步。
+从 v0.7.0 起，解码到处理、处理到处理、输入到编码均可由 GPU 等待。仅对同一设备组中仍保有映射且未对外共享的内部画面生效。驱动找到最后写入该画面的任务，只等待这个任务的完成值，后续无关帧不会额外阻塞读取。已完成的画面直接检查结果，同一队列依靠执行顺序。提交等待被拒绝且设备仍有效时，驱动改由 CPU 同步。
 
 `GPUP_TRACE_PIPELINE=1` 输出的 `decode_vpp`、`vpp_vpp`、`to_encode` 统计三类已提交的 GPU 等待。`ready` 表示检查时生产者已完成，`cpu` 统计交接时仍需 CPU 等待的次数，`rejected` 统计被拒绝的等待，`vpp_depth` 是处理队列深度峰值。`cpu=0` 只描述这几类交接。各计数会随时序变化，不能据此推算 GPU 利用率。
 

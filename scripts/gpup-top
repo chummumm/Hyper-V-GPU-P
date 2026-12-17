@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Report submissions per second (not GPU utilization) from DRM fdinfo."""
+import argparse
+from pathlib import Path
+import time
+
+
+def sample():
+    clients = {}
+    for f in Path('/proc').glob('[0-9]*/fdinfo/[0-9]*'):
+        try:
+            fields = dict(line.split(':', 1) for line in f.read_text().splitlines() if ':' in line)
+            if 'gpup-bound-bytes' not in fields:
+                continue
+            key = (int(f.parts[2]), int(fields['drm-client-id']))
+            clients[key] = (int(fields['gpup-bound-bytes']), int(fields['gpup-error']),
+                            [int(fields[f'gpup-jobs-{i}']) for i in range(6)])
+        except (OSError, KeyError, ValueError):
+            continue
+    return clients
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--once', action='store_true')
+    args = parser.parse_args()
+    last, when = sample(), time.monotonic()
+    while True:
+        time.sleep(1)
+        now, end = sample(), time.monotonic()
+        print(' PID CLIENT  MiB ERR   3D  MEDIA1 COPY VPP MEDIA4 COMPUTE (jobs/s)')
+        for key in sorted(now.keys() & last.keys()):
+            size, status, jobs = now[key]
+            print(*key, round(size / 2**20, 2), status,
+                  *(round((a-b)/(end-when), 1) for a, b in zip(jobs, last[key][2])), flush=True)
+        if args.once:
+            break
+        last, when = now, end

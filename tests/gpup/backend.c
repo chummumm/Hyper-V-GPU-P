@@ -2,14 +2,26 @@
 // CPU-only backend contract checks. All KMT operations are mocked here.
 #include <assert.h>
 #include <sys/ioctl.h>
-static int mock_ioctl(int, unsigned long, void *);
+#include <stdarg.h>
+static int mock_ioctl(int, unsigned long, ...);
 #define ioctl mock_ioctl
 #include "device.h"
 #undef ioctl
 
 static unsigned vendor, device_id, adapters, closed, created, meta;
 static bool reject_preferred, invalid_type;
-static int mock_ioctl(int fd, unsigned long op, void *arg) {
+static int mock_ioctl(int fd, unsigned long op, ...) {
+   assert(op == DRM_IOCTL_GPUP_INFO || op == DRM_IOCTL_GPUP_SUBMIT);
+   va_list args;
+   va_start(args, op);
+   void *arg;
+   if (op == DRM_IOCTL_GPUP_INFO) arg = va_arg(args, struct gpup_info *);
+   else arg = va_arg(args, struct gpup_request *);
+   va_end(args);
+   if (op == DRM_IOCTL_GPUP_INFO) {
+      *(struct gpup_info *)arg = (struct gpup_info){.abi=GPUP_ABI, .flags=GPUP_CAP_REQUIRED};
+      return 0;
+   }
    struct gpup_request *r = arg;
    assert(fd == 33 && op == DRM_IOCTL_GPUP_SUBMIT && r->abi == GPUP_ABI);
    void *p = (void *)(uintptr_t)r->payload;

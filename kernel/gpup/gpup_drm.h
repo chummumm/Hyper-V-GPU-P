@@ -3,7 +3,7 @@
 #define GPUP_DRM_H
 #include "dxgdrm.h"
 
-/* Experimental, native 64-bit ABI. The operation number is independent of
+/* Frozen v1, native 64-bit ABI. The operation number is independent of
  * the DXG ioctl number. Only the specified D3DKMT payload layout is shared.
  * New operations must be explicitly added on both sides. */
 #define GPUP_ABI 1
@@ -57,6 +57,29 @@ struct gpup_bind {
 	__aligned_u64 payload;
 };
 #define GPUP_CAP_GEM_BIND (1U << 0)
+/* Append-only feature bits. Version numbers are diagnostics, not a
+ * substitute for validating an operation or its hardware contract. */
+#define GPUP_CAP_GUARDED   (1U << 1)
+#define GPUP_CAP_HEALTH    (1U << 2)
+#define GPUP_CAP_REQUIRED  (GPUP_CAP_GEM_BIND | GPUP_CAP_GUARDED | GPUP_CAP_HEALTH)
+
+struct gpup_health {
+	__u32 abi;
+	__s32 error;          /* sticky for this open file */
+	__aligned_u64 generation;
+	__aligned_u64 bound_bytes;
+	__aligned_u64 limit_bytes;
+	__aligned_u64 submissions;
+	__aligned_u64 kmd_version;
+	__u32 wddm_version;
+	__u32 profile;
+	__aligned_u64 rejected;
+};
+/* Retire this client only after a userspace fence timeout. No host reset. */
+#define DRM_GPUP_RETIRE 0x05
+#define DRM_IOCTL_GPUP_RETIRE DRM_IO(DRM_COMMAND_BASE + DRM_GPUP_RETIRE)
+#define DRM_GPUP_HEALTH 0x04
+#define DRM_IOCTL_GPUP_HEALTH DRM_IOR(DRM_COMMAND_BASE + DRM_GPUP_HEALTH, struct gpup_health)
 #define DRM_GPUP_BIND 0x03
 #define DRM_IOCTL_GPUP_BIND DRM_IOW(DRM_COMMAND_BASE + DRM_GPUP_BIND, struct gpup_bind)
 #define DRM_GPUP_INFO 0x01

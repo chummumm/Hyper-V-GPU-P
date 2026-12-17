@@ -1,0 +1,232 @@
+--- a/src/gallium/frontends/rusticl/api/context.rs
++++ b/src/gallium/frontends/rusticl/api/context.rs
+@@ -151,0 +152 @@
++            0x4097 if val != 0 => {}
+--- a/src/gallium/frontends/rusticl/api/icd.rs
++++ b/src/gallium/frontends/rusticl/api/icd.rs
+@@ -537,0 +538,4 @@
++        "clGetDeviceIDsFromVA_APIMediaAdapterINTEL" => gpup_va_devices as *mut c_void,
++        "clCreateFromVA_APIMediaSurfaceINTEL" => gpup_va_image as *mut c_void,
++        "clEnqueueAcquireVA_APIMediaSurfacesINTEL" => gpup_va_acquire as *mut c_void,
++        "clEnqueueReleaseVA_APIMediaSurfacesINTEL" => gpup_va_release as *mut c_void,
+--- a/src/gallium/frontends/rusticl/api/memory.rs
++++ b/src/gallium/frontends/rusticl/api/memory.rs
+@@ -302,0 +303 @@
++            0x4098 => v.write::<usize>(mem.va.as_ref().ok_or(CL_INVALID_MEM_OBJECT)?.surface),
+@@ -857,0 +859 @@
++            0x4099 => v.write::<u32>(mem.va.as_ref().ok_or(CL_INVALID_MEM_OBJECT)?.plane),
+@@ -2259,0 +2262,3 @@
++    if let Some(va) = &src.va {
++        if !*va.acquired.lock().unwrap() { return Err(-1101); }
++    }
+@@ -2292,0 +2298,8 @@
++    let bytes = usize::from(src.image_elem_size)
++        .checked_mul(region[0])
++        .and_then(|n| n.checked_mul(region[1]))
++        .and_then(|n| n.checked_mul(region[2]))
++        .ok_or(CL_INVALID_VALUE)?;
++    if dst_offset > dst.size || bytes > dst.size - dst_offset {
++        return Err(CL_INVALID_VALUE);
++    }
+@@ -3431,0 +3445,130 @@
++}
++
++
++// GPU-P: single-device, read-only NV12/P010 sharing. The caller owns the VA
++// surface for the duration of the CL object. No staging image is allocated.
++#[repr(C)]
++#[derive(Default)]
++struct VaObject { fd: i32, size: u32, modifier: u64 }
++#[repr(C)]
++#[derive(Default)]
++struct VaLayer { format: u32, planes: u32, index: [u32;4], offset: [u32;4], pitch: [u32;4] }
++#[repr(C)]
++#[derive(Default)]
++struct VaPrime {
++    fourcc: u32, width: u32, height: u32, count: u32, objs: [VaObject;4],
++    layers: u32, layer: [VaLayer;4],
++}
++unsafe extern "C" {
++    fn vaDisplayIsValid(display: *mut c_void) -> i32;
++    fn vaSyncSurface(display: *mut c_void, surface: u32) -> i32;
++    fn vaExportSurfaceHandle(display: *mut c_void, surface: u32, ty: u32, flags: u32, output: *mut VaPrime) -> i32;
++}
++impl Drop for VaPrime {
++    fn drop(&mut self) {
++        use std::os::fd::{FromRawFd, OwnedFd};
++        for obj in self.objs.iter().take(self.count as usize) {
++            if obj.fd >= 0 {
++                // SAFETY: each exported DRM object transfers one FD to us.
++                drop(unsafe { OwnedFd::from_raw_fd(obj.fd) });
++            }
++        }
++    }
++}
++
++pub unsafe extern "C" fn gpup_va_devices(platform: cl_platform_id, src: u32,
++    display: *mut c_void, set: u32, n: u32, devices: *mut cl_device_id, count: *mut u32) -> i32 {
++    if src != 0x4094 || !matches!(set, 0x4095 | 0x4096) { return CL_INVALID_VALUE; }
++    if display.is_null() || unsafe { vaDisplayIsValid(display) } == 0 { return -1098; }
++    unsafe { crate::api::device::clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU.into(), n, devices, count) }
++}
++
++pub unsafe extern "C" fn gpup_va_image(ctx: cl_context, flags: cl_mem_flags,
++    sid: *const u32, plane: u32, err: *mut i32) -> cl_mem {
++    let result = (|| -> CLResult<cl_mem> {
++        let context = Context::arc_from_raw(ctx)?;
++        if sid.is_null() || plane > 1 || flags != cl_mem_flags::from(CL_MEM_READ_ONLY) {
++            return Err(CL_INVALID_VALUE);
++        }
++        let display = context.properties.iter().find(|&(&k,_)| k == 0x4097)
++            .map(|(_, &v)| v as *mut c_void).ok_or(-1098)?;
++        let id = unsafe { *sid };
++        let mut d = VaPrime::default();
++        if unsafe { vaExportSurfaceHandle(display, id, 0x40000000, 5, &mut d) } != 0 {
++            d.count = 0;
++            return Err(-1099);
++        }
++        let obj = &d.objs[0];
++        let l = &d.layer[plane as usize];
++        let ten = d.fourcc == u32::from_le_bytes(*b"P010");
++        let expected = match (ten, plane) {
++            (false, 0) => *b"R8  ", (false, _) => *b"GR88",
++            (true, 0) => *b"R16 ", (true, _) => *b"GR32",
++        };
++        if (!ten && d.fourcc != u32::from_le_bytes(*b"NV12")) ||
++            d.count != 1 || obj.fd < 0 || d.layers != 2 || l.planes != 1 || l.index[0] != 0 ||
++            l.format != u32::from_le_bytes(expected) || l.offset[0] >= obj.size ||
++            (obj.modifier != 0 && obj.modifier != 0x0100000000000009) {
++            return Err(-1099);
++        }
++        let fmt = cl_image_format {
++            image_channel_order: if plane == 0 { CL_R } else { CL_RG },
++            image_channel_data_type: if ten { CL_UNORM_INT16 } else { CL_UNORM_INT8 },
++        };
++        let width = d.width.div_ceil(1 << plane);
++        let height = d.height.div_ceil(1 << plane);
++        let pitch = l.pitch[0];
++        let row = u64::from(width) << (plane + u32::from(ten));
++        if width == 0 || height == 0 || u64::from(pitch) < row ||
++            u64::from(l.offset[0]) + u64::from(pitch) * u64::from(height - 1) + row > u64::from(obj.size) {
++            return Err(-1099);
++        }
++        let desc = cl_image_desc {
++            image_type: CL_MEM_OBJECT_IMAGE2D, image_width:width as usize,
++            image_height:height as usize, image_row_pitch:pitch as usize, ..Default::default()
++        };
++        let info = VaPlane::register(display as usize, sid as usize, id, plane)?;
++        Ok(MemBase::import_va(context, fmt, desc, obj.fd as u32, obj.modifier, l.offset[0], info)?.into_cl())
++    })();
++    if !err.is_null() { unsafe { *err = result.as_ref().err().copied().unwrap_or(0); } }
++    result.unwrap_or(ptr::null_mut())
++}
++
++fn va_ownership(acquire: bool, queue: cl_command_queue, n: u32, objects: *const cl_mem,
++                ne: u32, events: *const cl_event, out: *mut cl_event) -> CLResult<()> {
++    let q = Queue::arc_from_raw(queue)?;
++    let deps = event_list_from_cl(&q, ne, events)?;
++    if objects.is_null() || n == 0 { return Err(CL_INVALID_VALUE); }
++    let mut planes = Vec::new();
++    for &m in unsafe { std::slice::from_raw_parts(objects, n as usize) } {
++        let image = Image::ref_from_raw(m)?;
++        if image.context != q.context { return Err(CL_INVALID_CONTEXT); }
++        let p = image.va.as_ref().ok_or(-1099)?;
++        if planes.iter().any(|x| Arc::ptr_eq(x, p)) { return Err(CL_INVALID_VALUE); }
++        planes.push(Arc::clone(p));
++    }
++    // Lock in a stable order across overlapping acquire/release lists.
++    planes.sort_by_key(Arc::as_ptr);
++    let mut states = Vec::new();
++    for p in &planes {
++        let state = p.acquired.lock().unwrap();
++        if *state == acquire { return Err(if acquire { -1100 } else { -1101 }); }
++        states.push(state);
++    }
++    if acquire {
++        for p in &planes {
++            if unsafe { vaSyncSurface(p.display as *mut c_void, p.id) } != 0 { return Err(-1099); }
++        }
++    }
++    create_and_queue(q, if acquire { 0x409a } else { 0x409b }, deps, out, true, None)?;
++    for mut s in states { *s = acquire; }
++    Ok(())
++}
++
++pub extern "C" fn gpup_va_acquire(q:cl_command_queue,n:u32,m:*const cl_mem,ne:u32,
++                                  ev:*const cl_event,out:*mut cl_event)->i32 {
++    va_ownership(true,q,n,m,ne,ev,out).err().unwrap_or(0)
++}
++pub extern "C" fn gpup_va_release(q:cl_command_queue,n:u32,m:*const cl_mem,ne:u32,
++                                  ev:*const cl_event,out:*mut cl_event)->i32 {
++    va_ownership(false,q,n,m,ne,ev,out).err().unwrap_or(0)
+--- a/src/gallium/frontends/rusticl/core/context.rs
++++ b/src/gallium/frontends/rusticl/core/context.rs
+@@ -663,0 +664 @@
++                    0,
+--- a/src/gallium/frontends/rusticl/core/memory.rs
++++ b/src/gallium/frontends/rusticl/core/memory.rs
+@@ -634,0 +635 @@
++    pub va: Option<Arc<VaPlane>>,
+@@ -901,0 +903 @@
++                va: None,
+@@ -938,0 +941 @@
++                va: None,
+@@ -1019,0 +1023 @@
++                va: None,
+@@ -1118,0 +1123 @@
++            va: None,
+@@ -2380,0 +2386,44 @@
++    }
++}
++
++pub struct VaPlane {
++    pub display: usize, pub surface: usize, pub id: u32, pub plane: u32,
++    pub acquired: Mutex<bool>,
++}
++
++impl VaPlane {
++    pub fn register(display:usize, surface:usize, id:u32, plane:u32) -> CLResult<Arc<Self>> {
++        static LIVE: Mutex<Vec<std::sync::Weak<VaPlane>>> = Mutex::new(Vec::new());
++        let mut live = LIVE.lock().unwrap();
++        live.retain(|v| v.strong_count() != 0);
++        for v in live.iter().filter_map(|v| v.upgrade()) {
++            if (v.display, v.id, v.plane) == (display, id, plane) { return Err(-1099); }
++        }
++        let p = Arc::new(Self {display, surface, id, plane, acquired:Mutex::new(false)});
++        live.push(Arc::downgrade(&p));
++        Ok(p)
++    }
++}
++
++impl MemBase {
++    pub fn import_va(context: Arc<Context>, fmt: cl_image_format, desc: cl_image_desc,
++                     fd:u32, modifier:u64, offset:u32, info:Arc<VaPlane>) -> CLResult<Arc<Image>> {
++        if context.devs.len() != 1 { return Err(CL_INVALID_CONTEXT); }
++        let dev = context.devs[0];
++        let pipe_format = fmt.to_pipe_format().ok_or(CL_IMAGE_FORMAT_NOT_SUPPORTED)?;
++        let elem = fmt.pixel_size().ok_or(CL_IMAGE_FORMAT_NOT_SUPPORTED)?;
++        let texture = dev.screen().resource_import_dmabuf(
++            fd, modifier, offset, cl_mem_type_to_texture_target(desc.image_type), pipe_format,
++            desc.image_row_pitch as u32, desc.image_width as u32, desc.image_height as u32,
++            1, 1, false).ok_or(CL_OUT_OF_RESOURCES)?;
++        let alloc = Allocation::new(HashMap::from([(dev, texture)]), 0, ptr::null_mut());
++        Ok(Arc::new(Image {
++            base: Self {
++                base:CLObjectBase::new(RusticlTypes::Image), context,
++                mem_type:desc.image_type, flags:CL_MEM_READ_ONLY.into(),
++                size:desc.image_row_pitch * desc.image_height, props:Properties::default(),
++                gl_obj:None, va:Some(info), cbs:Mutex::new(Vec::new()), alloc,
++            },
++            image_format:fmt, pipe_format, image_desc:desc, image_elem_size:elem,
++            maps:Mutex::new(TrackedPointers::new()),
++        }))
+--- a/src/gallium/frontends/rusticl/mesa/pipe/screen.rs
++++ b/src/gallium/frontends/rusticl/mesa/pipe/screen.rs
+@@ -359,0 +360 @@
++        offset: u32,
+@@ -373,0 +375 @@
++            offset: offset,
+--- a/src/gallium/targets/rusticl/meson.build
++++ b/src/gallium/targets/rusticl/meson.build
+@@ -54,0 +55 @@
++    '-l:libva.so.2',

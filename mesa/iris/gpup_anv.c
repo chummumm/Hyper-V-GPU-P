@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* Intel Vulkan on a GPU-P DRM render fd. Only the graphics queue is exposed.
+/* Intel Vulkan on a GPU-P DRM render fd. Graphics queues share one render engine.
  * WDDM's monitored fence is waited before signalling any Vulkan syncobj. */
 #include "anv_private.h"
 #include "anv_kmd_backend.h"
@@ -8,6 +8,7 @@
 #include <xf86drm.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
 
 static uint32_t
 gpu_create(struct anv_device *dev, const struct intel_memory_class_instance **regions,
@@ -39,7 +40,10 @@ gpu_mmap(struct anv_device *dev, struct anv_bo *bo, uint64_t off,
 static VkResult
 gpu_bind(struct anv_device *dev, struct anv_bo *bo)
 {
-   if (gpup_bind_bo(dev->gpup, bo->gem_handle, bo->offset, bo->actual_size, &bo->gpup_alloc))
+   int rc = gpup_bind_bo(dev->gpup, bo->gem_handle, bo->offset, bo->actual_size, &bo->gpup_alloc);
+   if (rc && rc != -ENOMEM && rc != -ENOSPC)
+      return vk_device_set_lost(&dev->vk, "GPU-P bind failed: %d", rc);
+   if (rc)
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "GPU-P bind failed for %s, size=%llu at %llx", bo->name,
                        (unsigned long long)bo->size, (unsigned long long)bo->offset);
@@ -91,9 +95,15 @@ gpu_run(struct anv_queue *q, struct anv_bo *bo, uint32_t bytes,
    struct vk_device *vk = &dev->vk;
    VkResult ret;
    if (nw) {
-      ret = vk_sync_wait_many(vk, nw, waits, 0, os_time_get_absolute_timeout(5000000000ull));
+      /* The producer of an external dependency can legitimately be late.
+       * Poll for device removal without imposing a deadline on the producer. */
+      do {
+         ret = vk_sync_wait_many(vk, nw, waits, 0, os_time_get_absolute_timeout(250000000ull));
+         if (ret == VK_TIMEOUT && (vk_device_is_lost(vk) || gpup_device_lost(dev->gpup)))
+            return vk_device_set_lost(vk, "GPU-P device lost during dependency wait");
+      } while (ret == VK_TIMEOUT);
       if (ret != VK_SUCCESS)
-         return vk_device_set_lost(vk, "GPU-P sync wait failed: %d", ret);
+         return ret;
    }
    if (bo) {
       if (!bo->gpup_alloc || !bytes || bytes > bo->size ||

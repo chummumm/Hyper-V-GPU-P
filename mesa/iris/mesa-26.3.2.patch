@@ -822,7 +822,7 @@
        device->has_local = true;
        device->local_major = major(st.st_rdev);
        device->local_minor = minor(st.st_rdev);
-@@ -3323,12 +3342,30 @@
+@@ -3323,12 +3342,38 @@
                             device->vram_non_mappable.size != 0;
  
     get_device_extensions(device, &device->vk.supported_extensions);
@@ -845,7 +845,15 @@
 +      f->uniformBufferStandardLayout && f->shaderSubgroupExtendedTypes &&
 +      f->separateDepthStencilLayouts && f->hostQueryReset && f->timelineSemaphore &&
 +      f->samplerMirrorClampToEdge && f->drawIndirectCount;
-+   device->vk.properties.apiVersion = core12 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
++   const bool core13 = core12 && f->shaderTerminateInvocation &&
++      f->shaderDemoteToHelperInvocation && f->privateData && f->pipelineCreationCacheControl &&
++      f->synchronization2 && f->shaderZeroInitializeWorkgroupMemory && f->robustImageAccess &&
++      f->subgroupSizeControl && f->computeFullSubgroups && f->dynamicRendering &&
++      f->shaderIntegerDotProduct && f->maintenance4 && f->vulkanMemoryModel &&
++      f->vulkanMemoryModelDeviceScope && f->inlineUniformBlock && f->bufferDeviceAddress &&
++      f->descriptorBindingInlineUniformBlockUpdateAfterBind;
++   device->vk.properties.apiVersion = core13 ? VK_API_VERSION_1_3 :
++      core12 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
 +   device->vk.properties.conformanceVersion = (VkConformanceVersion){0};
 +   device->vk.properties.maxMemoryAllocationSize = 256ull << 20;
 +   snprintf(device->vk.properties.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE,

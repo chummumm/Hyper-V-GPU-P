@@ -21,7 +21,7 @@ while read -r _ file; do
     esac
     install -m 0644 "$src/$file" "$out/$dest"
 done < "$fixes/upstream.sha256"
-install -m 0644 "$fixes"/{Makefile,dkms.conf,dxgquery.h,dxgdrm.h,gpup_drm.c,gpup_drm.h} "$out/"
-for change in "$fixes"/000{1,2}-*.patch "$fixes"/drm-only.patch; do
+install -m 0644 "$fixes"/{Makefile,dkms.conf,dxgquery.h,dxgdrm.h,gpup_drm.c,gpup_drm.h,gpup_policy.h} "$out/"
+for change in "$fixes"/000{1,2}-*.patch "$fixes"/drm-only.patch "$fixes"/0003-runtime.patch; do
     patch --batch --fuzz=0 --no-backup-if-mismatch -d "$out" -p1 < "$change"
 done

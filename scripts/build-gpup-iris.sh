@@ -20,11 +20,28 @@ mkdir -p "$out"/{src,lib,drm}
 cp -a "$mesa/." "$out/src/"
 cd "$out/src"
 patch -s --batch --fuzz=0 -p1 <"$src/mesa-$version.patch"
+patch -s --batch --fuzz=0 -p1 <"$src/queues.patch"
 cp "$src/gpup_anv.c" src/intel/vulkan/
 dest=src/gallium/drivers/iris/gpup
 mkdir "$dest"
 cp "$src"/{wddm.c,wddm.h,iris_gpup.h} "$root/native/gpup"/{device.h,transport.h,nodes.h,hw.h,backend.h,arl_backend.h,arl_abi.h} \
    "$root"/kernel/gpup/{gpup_drm.h,dxgdrm.h} "$dxg/d3dkmthk.h" "$dest/"
+if [[ ${GPUP_RUSTICL_ONLY:-0} == 1 ]]; then
+   patch -s --batch --fuzz=0 -p1 < "$root/mesa/rusticl/va-sharing.patch"
+   cd "$out"
+   meson setup build src --prefix=/opt/gpup --libdir=lib \
+      -Dbuildtype=plain -Ddebug=false -Db_ndebug=true -Dc_args="-O1 -include $src/c23.h" \
+      -Dcpp_args="-O1 -include $src/c23.h" -Dgallium-drivers=iris -Dgallium-rusticl=true \
+      -Dllvm=enabled -Ddraw-use-llvm=false -Dstatic-libclc=all -Dmesa-clc-bundle-headers=enabled \
+      -Dvulkan-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+      -Dgallium-va=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+      -Dlibunwind=disabled -Dzstd=disabled --wrap-mode=nodownload "$@"
+   target=src/gallium/targets/rusticl/libRusticlOpenCL.so.1.0.0
+   ninja -C build "$target"
+   "${STRIP:-strip}" -s -o lib/libRusticlOpenCL.so.1 "build/$target"
+   chrpath -d lib/libRusticlOpenCL.so.1
+   exit 0
+fi
 "${LD:-ld}" -r "$native"/{va,gbm,gfx,cl}.o -o src/gallium/targets/dri/gpup_native.o
 cd "$out"
 # The public GL/VA/Vulkan entry points live in the same ELF. Keep

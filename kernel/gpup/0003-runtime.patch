@@ -1,0 +1,401 @@
+--- a/dxgkrnl.h
++++ b/dxgkrnl.h
+@@ -402,0 +403,4 @@
++	atomic64_t gpup_bound, gpup_submits, gpup_rejected, gpup_jobs[6];
++	atomic_t gpup_error;
++	u64 gpup_epoch, gpup_cookie, gpup_kmd;
++	u32 gpup_wddm, gpup_profile;
+@@ -436,0 +441,7 @@
++int gpup_charge(struct dxgallocation *a, u64 bytes);
++void gpup_uncharge(struct dxgallocation *a);
++extern atomic64_t gpup_host_reads;
++void gpup_reset(void);
++void gpup_abort_fences(u64 cookie, int error);
++int gpup_probe(struct dxgprocess *process, struct dxgadapter *adapter);
++int gpup_route(struct dxgprocess *process, struct dxgadapter *adapter, u32 node);
+@@ -451,0 +463,5 @@
++struct gpup_submit_route { u32 node, engine; };
++struct dxgdevice *gpup_lookup_device(struct dxgprocess *process,
++						     enum hmgrentry_type t,
++						     struct d3dkmthandle h,
++					struct gpup_submit_route *route);
+@@ -477,0 +494,5 @@
++	struct mutex gpup_probe_lock;
++	u64 gpup_probe_epoch;
++	unsigned long gpup_valid;
++	u8 gpup_info[18][78]; /* 15 engine descriptors, ID, KMD, WDDM */
++	int gpup_optional[2];
+@@ -594,0 +616 @@
++	u32 gpup_node, gpup_engine;
+@@ -746,0 +769 @@
++	u64 gpup_bytes;
+@@ -841 +864 @@
+-			   *args);
++			   *args, u32 engine);
+@@ -868 +891,2 @@
+-			       struct d3dkmt_submitcommand *args);
++			       struct d3dkmt_submitcommand *args,
++			       struct gpup_submit_route route);
+--- a/dxgprocess.c
++++ b/dxgprocess.c
+@@ -278,0 +279,8 @@
++	return gpup_lookup_device(process, t, handle, NULL);
++}
++
++struct dxgdevice *gpup_lookup_device(struct dxgprocess *process,
++						     enum hmgrentry_type t,
++						     struct d3dkmthandle handle,
++					struct gpup_submit_route *route)
++{
+@@ -291,0 +300,6 @@
++			if (route) {
++				struct dxgcontext *ctx = obj;
++
++				route->node = ctx->gpup_node;
++				route->engine = ctx->gpup_engine;
++			}
+--- a/dxgvmbus.c
++++ b/dxgvmbus.c
+@@ -23,0 +24 @@
++#include "gpup_policy.h"
+@@ -282,0 +284,2 @@
++	if (ch->channel)
++		gpup_reset();
+@@ -386 +389 @@
+-	spin_unlock_irqrestore(&channel->packet_list_mutex, flags);
++	/* A cancelled waiter must not free a reply being copied. */
+@@ -400,2 +402,0 @@
+-	} else {
+-		DXG_ERR("did not find packet to complete");
+@@ -402,0 +404 @@
++	spin_unlock_irqrestore(&channel->packet_list_mutex, flags);
+@@ -494,2 +496,5 @@
+-	ret = wait_for_completion_killable(&packet->wait);
+-	if (ret) {
++	ret = wait_for_completion_killable_timeout(&packet->wait,
++						  msecs_to_jiffies(5000));
++	if (ret <= 0) {
++		if (!ret)
++			ret = -ETIMEDOUT;
+@@ -1414 +1419 @@
+-			   struct d3dkmt_createcontextvirtual *args)
++			   struct d3dkmt_createcontextvirtual *args, u32 engine)
+@@ -1453,0 +1459,5 @@
++	if (!gpup_context_ok(command->priv_drv_data, args->priv_drv_data_size,
++			     engine, task_tgid_vnr(current))) {
++		ret = -EINVAL;
++		goto cleanup;
++	}
+@@ -2846 +2856,2 @@
+-			       struct d3dkmt_submitcommand *args)
++			       struct d3dkmt_submitcommand *args,
++			       struct gpup_submit_route route)
+@@ -2854,0 +2866,9 @@
++	u32 engine = route.engine, node = route.node;
++
++	if (args->broadcast_context_count != 1 || args->num_history_buffers ||
++	    args->num_primaries || args->priv_drv_data_size != 184 ||
++	    args->flags.null_rendering || args->flags.present_redirected ||
++	    args->flags.reserved || args->reserved || args->reserved1)
++		return -EINVAL;
++	if (!engine || node >= ARRAY_SIZE(process->gpup_jobs))
++		return -EINVAL;
+@@ -2877,0 +2898,5 @@
++	if (!gpup_header_ok(&command[1], args->priv_drv_data_size, engine,
++			    args->command_buffer, args->command_length)) {
++		ret = -EINVAL;
++		goto cleanup;
++	}
+@@ -2890,0 +2916,5 @@
++	if (!ret) {
++		atomic64_inc(&process->gpup_jobs[node]);
++		atomic64_inc(&process->gpup_submits);
++	}
++
+@@ -4234 +4264 @@
+-int dxgvmb_send_query_adapter_info(struct dxgprocess *process,
++static int gpup_query(struct dxgprocess *process,
+@@ -4237 +4267 @@
+-				   bool *probe_miss)
++				   bool *probe_miss, void *kernel)
+@@ -4240 +4270,3 @@
+-	u32 cmd_size = sizeof(*command) + args->private_data_size - 1;
++	/* Preserve the old one-byte trailer's wire padding. */
++	u32 cmd_size = struct_size(command, private_data, args->private_data_size)
++		     + __alignof__(*command) - 1;
+@@ -4253,7 +4285 @@
+-	ret = copy_from_user(command->private_data,
+-			     args->private_data, args->private_data_size);
+-	if (ret) {
+-		DXG_ERR("Faled to copy private data");
+-		ret = -EFAULT;
+-		goto cleanup;
+-	}
++	memcpy(command->private_data, kernel, args->private_data_size);
+@@ -4295,24 +4321,2 @@
+-	switch (args->type) {
+-	case _KMTQAITYPE_ADAPTERTYPE:
+-	case _KMTQAITYPE_ADAPTERTYPE_RENDER:
+-		{
+-			struct d3dkmt_adaptertype *adapter_type =
+-			    (void *)private_data;
+-			adapter_type->paravirtualized = 1;
+-			adapter_type->display_supported = 0;
+-			adapter_type->post_device = 0;
+-			adapter_type->indirect_display_device = 0;
+-			adapter_type->acg_supported = 0;
+-			adapter_type->support_set_timings_from_vidpn = 0;
+-			adapter_type->compute_only = !!adapter->compute_only;
+-			break;
+-		}
+-	default:
+-		break;
+-	}
+-	ret = copy_to_user(args->private_data, private_data,
+-			   args->private_data_size);
+-	if (ret) {
+-		DXG_ERR("Faled to copy private data to user");
+-		ret = -EFAULT;
+-	}
++	memcpy(kernel, private_data, args->private_data_size);
++	ret = 0;
+@@ -4324,0 +4329,110 @@
++}
++
++/* Immutable queries only. One adapter-local snapshot per generation.
++ * Never hold the cache lock across userspace copies. */
++static int gpup_read(struct dxgprocess *p, struct dxgadapter *a, u32 type,
++		     void *data, u32 size)
++{
++	struct d3dkmt_queryadapterinfo q = { .type = type, .private_data_size = size };
++	bool miss = false;
++	u32 slot;
++	int ret = 0;
++
++	if (type == 25 && size == 78) {
++		memcpy(&slot, data, sizeof(slot));
++		if (slot >= 15)
++			return -EOPNOTSUPP;
++	} else if (type == 31 && size == 28)
++		slot = 15;
++	else if (type == 49 && size == 8)
++		slot = 16;
++	else if (type == 13 && size == 4)
++		slot = 17;
++	else
++		return -EOPNOTSUPP;
++	if (mutex_lock_killable(&a->gpup_probe_lock))
++		return -EINTR;
++	if (p->gpup_epoch < a->gpup_probe_epoch) {
++		ret = -ENODEV;
++		goto out;
++	}
++	if (a->gpup_probe_epoch != p->gpup_epoch) {
++		a->gpup_valid = 0;
++		a->gpup_probe_epoch = p->gpup_epoch;
++	}
++	if (!(a->gpup_valid & BIT(slot))) {
++		u8 *buf = a->gpup_info[slot];
++
++		memset(buf, 0, size);
++		if (type == 25)
++			memcpy(buf, &slot, sizeof(slot));
++		atomic64_inc(&gpup_host_reads);
++		ret = gpup_query(p, a, &q, &miss, buf);
++		if (slot >= 16 && (ret == -EINVAL || ret == -EOPNOTSUPP || ret == -ENOENT))
++			a->gpup_optional[slot - 16] = ret;
++		else if (ret)
++			goto out;
++		else if (slot >= 16)
++			a->gpup_optional[slot - 16] = 0;
++		a->gpup_valid |= BIT(slot);
++	}
++	if (slot >= 16)
++		ret = a->gpup_optional[slot - 16];
++	memcpy(data, a->gpup_info[slot], size);
++out:
++	mutex_unlock(&a->gpup_probe_lock);
++	return ret;
++}
++
++int dxgvmb_send_query_adapter_info(struct dxgprocess *p, struct dxgadapter *a,
++				   struct d3dkmt_queryadapterinfo *args, bool *miss)
++{
++	u8 data[78] = {};
++	int ret;
++
++	if (args->private_data_size > sizeof(data))
++		return -EINVAL;
++	if (args->type == 25 && copy_from_user(data, args->private_data, sizeof(u32)))
++		return -EFAULT;
++	ret = gpup_read(p, a, args->type, data, args->private_data_size);
++	if (!ret && copy_to_user(args->private_data, data, args->private_data_size))
++		return -EFAULT;
++	return ret;
++}
++
++int gpup_probe(struct dxgprocess *p, struct dxgadapter *a)
++{
++	u32 ids[7] = {}, version = 0;
++	u64 kmd = 0;
++	int ret = gpup_read(p, a, 31, ids, sizeof(ids));
++	unsigned int profile;
++
++	if (ret)
++		return ret;
++	profile = gpup_profile_for(ids[1], ids[2]);
++	if (!profile)
++		return -EOPNOTSUPP;
++	/* These optional diagnostics do not select a command layout. */
++	ret = gpup_read(p, a, 49, &kmd, sizeof(kmd));
++	if (ret == -ENODEV || ret == -ETIMEDOUT)
++		return ret;
++	WRITE_ONCE(p->gpup_kmd, ret ? 0 : kmd);
++	ret = gpup_read(p, a, 13, &version, sizeof(version));
++	if (ret == -ENODEV || ret == -ETIMEDOUT)
++		return ret;
++	WRITE_ONCE(p->gpup_wddm, ret ? 0 : version);
++	WRITE_ONCE(p->gpup_profile, profile);
++	return 0;
++}
++
++int gpup_route(struct dxgprocess *p, struct dxgadapter *a, u32 node)
++{
++	struct gpup_node_info info = { .ordinal = node };
++	int ret;
++
++	if (node >= 6)
++		return -EOPNOTSUPP;
++	ret = gpup_read(p, a, 25, &info, sizeof(info));
++	if (ret)
++		return ret;
++	return gpup_engine(READ_ONCE(p->gpup_profile), node, &info) ?: -EOPNOTSUPP;
+--- a/dxgvmbus.h
++++ b/dxgvmbus.h
+@@ -336 +336 @@
+-	u8				private_data[1];
++	u8				private_data[];
+--- a/dxgmodule.c
++++ b/dxgmodule.c
+@@ -18,0 +19 @@
++#include <linux/suspend.h>
+@@ -186,0 +188,31 @@
++/* Detach under the same lock as completion and release. Run callbacks
++ * after dropping the list lock. Zero cookie denotes a transport reset. */
++void gpup_abort_fences(u64 cookie, int error)
++{
++	struct dxgglobal *g = dxggbl();
++	struct dxghostevent *hdr, *tmp;
++	struct dxgsyncpoint *pt;
++	unsigned long flags;
++	LIST_HEAD(aborted);
++
++	spin_lock_irqsave(&g->host_event_list_mutex, flags);
++	list_for_each_entry_safe(hdr, tmp, &g->host_event_list_head,
++				 host_event_list_entry) {
++		if (hdr->event_type != dxghostevent_dma_fence)
++			continue;
++		pt = container_of(hdr, struct dxgsyncpoint, hdr);
++		if ((cookie && cookie != pt->gpup_cookie) ||
++		    !kref_get_unless_zero(&pt->base.refcount))
++			continue;
++		list_move_tail(&hdr->host_event_list_entry, &aborted);
++	}
++	spin_unlock_irqrestore(&g->host_event_list_mutex, flags);
++	list_for_each_entry_safe(hdr, tmp, &aborted, host_event_list_entry) {
++		pt = container_of(hdr, struct dxgsyncpoint, hdr);
++		list_del_init(&hdr->host_event_list_entry);
++		dma_fence_set_error(&pt->base, error);
++		dma_fence_signal(&pt->base);
++		dma_fence_put(&pt->base);
++	}
++}
++
+@@ -302,0 +335 @@
++	mutex_init(&adapter->gpup_probe_lock);
+@@ -893,0 +927,10 @@
++static int gpup_pm_event(struct notifier_block *nb, unsigned long event, void *unused)
++{
++	if (event == PM_POST_SUSPEND || event == PM_POST_HIBERNATION ||
++	    event == PM_POST_RESTORE)
++		gpup_reset();
++	return NOTIFY_OK;
++}
++
++static struct notifier_block gpup_pm = { .notifier_call = gpup_pm_event };
++
+@@ -921,0 +965,3 @@
++	ret = register_pm_notifier(&gpup_pm);
++	if (ret)
++		goto error;
+@@ -934,0 +981 @@
++	unregister_pm_notifier(&gpup_pm);
+@@ -943 +990 @@
+-MODULE_VERSION("0.2.0");
++MODULE_VERSION("0.3.0");
+--- a/dxgadapter.c
++++ b/dxgadapter.c
+@@ -941,0 +942 @@
++	gpup_uncharge(alloc);
+--- a/dxgsyncfile.c
++++ b/dxgsyncfile.c
+@@ -103,0 +104,2 @@
++	/* sync_file descriptors may outlive the originating render file. */
++	__module_get(THIS_MODULE);
+@@ -109 +111 @@
+-	dxgglobal_add_host_event(&pt->hdr);
++	pt->gpup_cookie = process->gpup_cookie;
+@@ -113,0 +116 @@
++	dxgglobal_add_host_event(&pt->hdr);
+@@ -452,0 +456 @@
++	module_put(THIS_MODULE);
+--- a/dxgsyncfile.h
++++ b/dxgsyncfile.h
+@@ -25,0 +26 @@
++	u64 gpup_cookie;
+--- a/ioctl.c
++++ b/ioctl.c
+@@ -643,0 +644,5 @@
++	if (!((args.type == 25 && args.private_data_size == 78) ||
++	      (args.type == 31 && args.private_data_size == 28) ||
++	      (args.type == 13 && args.private_data_size == 4) ||
++	      (args.type == 49 && args.private_data_size == 8)))
++		return -EOPNOTSUPP;
+@@ -720,0 +726,3 @@
++	ret = gpup_probe(process, adapter);
++	if (ret)
++		goto cleanup;
+@@ -860,0 +869,6 @@
++	ret = gpup_route(process, adapter, args.node_ordinal);
++	if (ret <= 0)
++		goto cleanup;
++	context->gpup_node = args.node_ordinal;
++	context->gpup_engine = ret;
++	ret = 0;
+@@ -862 +876 @@
+-							 process, &args);
++							 process, &args, context->gpup_engine);
+@@ -1409 +1423 @@
+-	if (gem) {
++	{
+@@ -1479 +1493 @@
+-		if (gem && (standard_alloc.type !=
++		if (standard_alloc.type !=
+@@ -1481 +1495 @@
+-			    standard_alloc.existing_heap_data.size != gem->size)) {
++			    (gem && standard_alloc.existing_heap_data.size != gem->size)) {
+@@ -1723,0 +1738,3 @@
++		ret = gpup_charge(alloc, standard_alloc.existing_heap_data.size);
++		if (ret)
++			goto cleanup;
+@@ -2302,0 +2320 @@
++	struct gpup_submit_route route = {};
+@@ -2338 +2356 @@
+-	device = dxgprocess_device_by_object_handle(process,
++	device = gpup_lookup_device(process,
+@@ -2340 +2358 @@
+-						    args.broadcast_context[0]);
++						    args.broadcast_context[0], &route);
+@@ -2353 +2371 @@
+-	ret = dxgvmb_send_submit_command(process, adapter, &args);
++	ret = dxgvmb_send_submit_command(process, adapter, &args, route);

@@ -200,7 +200,7 @@ static struct gbm_device *open_device(int fd,uint32_t version) {
    struct drm_version v={.name_len=sizeof name-1,.name=name};
    struct gpup_info info={0};
    if (ioctl(fd,DRM_IOCTL_VERSION,&v) || v.name_len!=4 || strcmp(name,"gpup") ||
-       ioctl(fd,DRM_IOCTL_GPUP_INFO,&info) || info.abi!=GPUP_ABI || !(info.flags & GPUP_CAP_GEM_BIND))
+       ioctl(fd,DRM_IOCTL_GPUP_INFO,&info) || info.abi!=GPUP_ABI || (info.flags & GPUP_CAP_REQUIRED) != GPUP_CAP_REQUIRED)
       return NULL;
    struct media_device *d=calloc(1,sizeof *d);
    if (!d) return NULL;

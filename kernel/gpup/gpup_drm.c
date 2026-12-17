@@ -11,6 +11,122 @@
 #include <drm/drm_ioctl.h>
 #include "dxgkrnl.h"
 #include "gpup_drm.h"
+#include <drm/drm_print.h>
+
+static atomic64_t generation = ATOMIC64_INIT(1);
+static atomic64_t cookies, bound, clients, losses, refused;
+atomic64_t gpup_host_reads;
+static unsigned int bound_limit_mb = 2048, total_limit_mb = 3072;
+module_param(bound_limit_mb, uint, 0444);
+module_param(total_limit_mb, uint, 0444);
+MODULE_PARM_DESC(bound_limit_mb, "Per-file mapped heap limit (MiB)");
+MODULE_PARM_DESC(total_limit_mb, "Guest-wide mapped heap limit (MiB)");
+
+static int read_count(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%lld\n", atomic64_read(kp->arg));
+}
+
+static const struct kernel_param_ops count_ops = { .get = read_count };
+module_param_cb(host_probes, &count_ops, &gpup_host_reads, 0444);
+module_param_cb(bound_bytes, &count_ops, &bound, 0444);
+module_param_cb(open_files, &count_ops, &clients, 0444);
+module_param_cb(device_losses, &count_ops, &losses, 0444);
+module_param_cb(quota_refusals, &count_ops, &refused, 0444);
+module_param_cb(generation, &count_ops, &generation, 0444);
+
+int gpup_charge(struct dxgallocation *a, u64 bytes)
+{
+	struct dxgprocess *p = a->process;
+
+	if (!bytes || !PAGE_ALIGNED(bytes))
+		return -EINVAL;
+	if (bytes > (u64)bound_limit_mb << 20)
+		goto fail;
+	if (atomic64_add_return(bytes, &p->gpup_bound) <= (u64)bound_limit_mb << 20) {
+		if (atomic64_add_return(bytes, &bound) <= (u64)total_limit_mb << 20) {
+			a->gpup_bytes = bytes;
+			return 0;
+		}
+		atomic64_sub(bytes, &bound);
+	}
+	atomic64_sub(bytes, &p->gpup_bound);
+fail:
+	atomic64_inc(&refused);
+	return -ENOMEM;
+}
+
+void gpup_uncharge(struct dxgallocation *a)
+{
+	atomic64_sub(a->gpup_bytes, &a->process->gpup_bound);
+	atomic64_sub(a->gpup_bytes, &bound);
+}
+
+void gpup_reset(void)
+{
+	atomic64_inc(&generation);
+	gpup_abort_fences(0, -ENODEV);
+}
+
+static int gpup_status(struct dxgprocess *p, int ret)
+{
+	if (p->gpup_epoch != atomic64_read(&generation))
+		ret = -ENODEV;
+	if (ret == -ENODEV || ret == -EIO || ret == -ETIMEDOUT || ret == -ENXIO) {
+		if (!atomic_cmpxchg(&p->gpup_error, 0, ret)) {
+			atomic64_inc(&losses);
+			pr_warn_ratelimited("gpup: client %llu generation %llu lost (%d)\n",
+					    p->gpup_cookie, p->gpup_epoch, ret);
+		}
+		gpup_abort_fences(p->gpup_cookie, ret);
+	}
+	if (ret < 0)
+		atomic64_inc(&p->gpup_rejected);
+	return atomic_read(&p->gpup_error) ?: ret;
+}
+
+static int gpup_retire_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct dxgprocess *p = file->driver_priv;
+
+	if (!p || p->tgid != current->tgid)
+		return -EACCES;
+	gpup_status(p, -ETIMEDOUT);
+	return 0;
+}
+
+static int gpup_health_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct dxgprocess *p = file->driver_priv;
+	struct gpup_health *h = data;
+
+	if (!p)
+		return -EACCES;
+	*h = (struct gpup_health) {
+		.abi = GPUP_ABI, .error = gpup_status(p, 0), .generation = p->gpup_epoch,
+		.bound_bytes = atomic64_read(&p->gpup_bound),
+		.limit_bytes = (u64)bound_limit_mb << 20,
+		.submissions = atomic64_read(&p->gpup_submits),
+		.kmd_version = READ_ONCE(p->gpup_kmd), .wddm_version = READ_ONCE(p->gpup_wddm),
+		.profile = READ_ONCE(p->gpup_profile),
+		.rejected = atomic64_read(&p->gpup_rejected),
+	};
+	return 0;
+}
+
+static void gpup_fdinfo(struct drm_printer *pr, struct drm_file *file)
+{
+	struct dxgprocess *p = file->driver_priv;
+	int i;
+
+	drm_show_memory_stats(pr, file);
+	if (!p)
+		return;
+	drm_printf(pr, "gpup-bound-bytes:\t%lld\n", atomic64_read(&p->gpup_bound));
+	drm_printf(pr, "gpup-error:\t%d\n", atomic_read(&p->gpup_error));
+	for (i = 0; i < ARRAY_SIZE(p->gpup_jobs); i++)
+		drm_printf(pr, "gpup-jobs-%d:\t%lld\n", i, atomic64_read(&p->gpup_jobs[i]));
+}
 
 static int gpup_open(struct drm_device *dev, struct drm_file *file)
 {
@@ -21,10 +137,13 @@ static int gpup_open(struct drm_device *dev, struct drm_file *file)
 		return 0;
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	p = dxgglobal_get_current_process();
+	p = dxgprocess_create();
 	drm_dev_exit(idx);
 	if (!p)
 		return -ENODEV;
+	p->gpup_epoch = atomic64_read(&generation);
+	p->gpup_cookie = atomic64_inc_return(&cookies);
+	atomic64_inc(&clients);
 	file->driver_priv = p;
 	return 0;
 }
@@ -35,8 +154,10 @@ static void gpup_close(struct drm_device *dev, struct drm_file *file)
 
 	if (p) {
 		file->driver_priv = NULL;
+		gpup_abort_fences(p->gpup_cookie, -ECANCELED);
 		kref_put(&p->process_kref, dxgprocess_release);
 		kref_put(&p->process_mem_kref, dxgprocess_mem_release);
+		atomic64_dec(&clients);
 	}
 }
 
@@ -47,7 +168,7 @@ static int gpup_info_ioctl(struct drm_device *dev, void *data, struct drm_file *
 	if (!file->driver_priv)
 		return -EACCES;
 	info->abi = GPUP_ABI;
-	info->flags = GPUP_CAP_GEM_BIND;
+	info->flags = GPUP_CAP_REQUIRED;
 #define GPUP_BIT(name, id) | BIT_ULL(id)
 	info->operations = 0 GPUP_OPS(GPUP_BIT);
 #undef GPUP_BIT
@@ -78,7 +199,14 @@ static int gpup_submit_ioctl(struct drm_device *dev, void *data, struct drm_file
 		return -EINVAL;
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	ret = gpup_dispatch(p, cmd, u64_to_user_ptr(r->payload));
+	/* Destruction remains available after loss. */
+	if (r->operation >= GPUP_OP_DESTROYALLOCATION2 && r->operation <= GPUP_OP_CLOSEADAPTER)
+		ret = gpup_dispatch(p, cmd, u64_to_user_ptr(r->payload));
+	else {
+		ret = gpup_status(p, 0);
+		if (!ret)
+			ret = gpup_status(p, gpup_dispatch(p, cmd, u64_to_user_ptr(r->payload)));
+	}
 	drm_dev_exit(idx);
 	return ret;
 }
@@ -121,13 +249,18 @@ static int gpup_bind_ioctl(struct drm_device *dev, void *data, struct drm_file *
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
 
+	ret = gpup_status(p, 0);
+	if (ret) {
+		drm_dev_exit(idx);
+		return ret;
+	}
 	obj = drm_gem_object_lookup(file, r->handle);
 	if (!obj)
 		ret = -ENOENT;
 	else if (obj->dev != dev || obj->import_attach)
 		ret = -EXDEV;
 	else
-		ret = gpup_create_allocation(p, u64_to_user_ptr(r->payload), obj);
+		ret = gpup_status(p, gpup_create_allocation(p, u64_to_user_ptr(r->payload), obj));
 	if (obj)
 		drm_gem_object_put(obj);
 	drm_dev_exit(idx);
@@ -153,22 +286,31 @@ static int create_buffer(struct drm_device *dev, void *data, struct drm_file *fi
 static const struct drm_ioctl_desc gpup_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(DXGDRM_CREATE, create_buffer, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(GPUP_BIND, gpup_bind_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(GPUP_RETIRE, gpup_retire_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(GPUP_HEALTH, gpup_health_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(GPUP_INFO, gpup_info_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(GPUP_SUBMIT, gpup_submit_ioctl, DRM_RENDER_ALLOW),
 };
-DEFINE_DRM_GEM_FOPS(gpup_fops);
+static const struct file_operations gpup_fops = {
+	.owner = THIS_MODULE,
+	DRM_GEM_FOPS,
+#ifdef CONFIG_PROC_FS
+	.show_fdinfo = drm_show_fdinfo,
+#endif
+};
 static const struct drm_driver gpup_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
 	.fops = &gpup_fops,
 	.open = gpup_open,
 	.postclose = gpup_close,
+	.show_fdinfo = gpup_fdinfo,
 	.ioctls = gpup_ioctls,
 	.num_ioctls = ARRAY_SIZE(gpup_ioctls),
 	DRM_GEM_SHMEM_DRIVER_OPS,
 	.name = "gpup",
 	.desc = "Hyper-V GPU-P render driver",
 	.major = 0,
-	.minor = 1,
+	.minor = 3,
 };
 
 int gpup_register(struct pci_dev *pci)
