@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Build reviewed Xe-LPG kernels. No JIT or runtime ELF loading."""
+"""Build the fixed Xe-LPG kernels used by the built-in operations."""
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -37,4 +37,3 @@ def prepare(stem, symbol, expected):
 
 prepare('plane', b'gpup_plane_xor', '4e1681e08c7b4b972d91770220b42fb93b02c8ef9851f9d8aa88edc0103806b6')
 prepare('tile', b'gpup_unpack_tile4', 'fd4d2a5315601535f91e6f15bc61f680b244cfb2f401696143d50397fa9b29f5')
-prepare('hable', b'gpup_hable', '76b918bb0ae12786efbe2380dd8a06ae3fe348626912d642087210ddc8487e1b')

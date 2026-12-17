@@ -9,7 +9,7 @@
 | 组件 | 作用 |
 | --- | --- |
 | `gpup.ko` | 管理 Hyper-V 通信、GPU 内存和同步，提供 DRM 设备 `cardN` 与 `renderD*` |
-| `gpup.so` | 集成 Mesa 26.3.2 的 Iris、ANV、GBM 后端、VA-API 和受限的媒体 OpenCL 接口 |
+| `gpup.so` | 集成 Mesa 26.3.2 的 Iris、ANV、GBM 后端、VA-API 和[OpenCL C 编译与媒体共享](docs/NATIVE.zh-CN.md#opencl-与视频帧共享) |
 | 配套库和清单 | 让 EGL、GLX、GBM、Vulkan 和 libva 找到同一份驱动 |
 
 应用通过各自的标准接口使用核显。在单 GPU 客机上，应用通常打开 `/dev/dri/renderD128`。发行包里的 `gpup_drv_video.so`、`gpup_gbm.so` 和 `libgallium-26.3.2.so` 都是 `gpup.so` 的硬链接，只占一份驱动空间。
@@ -19,6 +19,8 @@
 1. 按[安装指南](docs/NATIVE.zh-CN.md#安装发行包)核对内核版本、模块签名和设备权限。预编译模块仅适用于标明的内核。
 2. 用 `gpup-video info` 查看视频能力。H.264、HEVC、VP9 和 AV1 均有硬件解码与编码路径，位深、尺寸和参考帧范围见[验证表](docs/VALIDATION.zh-CN.md#编解码与应用边界)。
 3. 已有 Wayland 会话时可直接启动应用。无桌面的客机可用 `gpup-wayland` 启动临时 Weston 会话。[应用指南](docs/IRIS.zh-CN.md)列出了 Chromium、FFmpeg、Plex 和 Vulkan 的用法。
+
+当前源码增加了 OpenCL C 编译。v0.1.0 发行包未包含此功能。升级使用 OpenCL 转色的服务前，请按[编译器配置](docs/NATIVE.zh-CN.md#opencl-与视频帧共享)准备 Intel ocloc 和 IGC。
 
 这是面向特定硬件的实验驱动。宿主显卡驱动变化可能影响命令提交。Vulkan 面向 1.1 应用，未做一致性认证。纯无头 Chromium 的能力取决于浏览器构建，WebGPU Core 已在离屏 Wayland 下验证。
 

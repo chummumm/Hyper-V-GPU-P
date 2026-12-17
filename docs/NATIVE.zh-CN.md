@@ -56,7 +56,7 @@ make -C "/lib/modules/$(uname -r)/build" M="$BUILD/gpup-0.1.0" modules
 modinfo "$BUILD/gpup-0.1.0/gpup.ko"
 ```
 
-用户态使用[统一构建入口](IRIS.zh-CN.md#构建)。构建需要 GCC 14 或兼容工具链、Ninja、Python 3、Mesa 生成工具所需的 Python 包、libdrm 与 libva 2.22 头文件。准备 [Mesa 和 IGT 2.0](../NOTICE.md) 源码以及 Intel IGC 2.43.9 中的 `iga64`。另需 [Intel ocloc 26.44.40734.8](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8) 和 IGC 2.43.9+23453 的 OpenCL 编译库。构建时组装像素着色器并编译计算程序。离线生成脚本校验整个计算内核的指令摘要，工具版本不匹配时停止构建。运行时无需组装器或编译器。IGT 使用 [Debian 上游归档](https://deb.debian.org/debian/pool/main/i/intel-gpu-tools/intel-gpu-tools_2.0.orig.tar.xz)，SHA-256 为 `ab060a2652509e3bbaeb19d8b227c3b063074c9a905a37508830360435d2bb8f`。状态生成脚本依赖该版本的函数布局。
+用户态使用[统一构建入口](IRIS.zh-CN.md#构建)。构建需要 GCC 14 或兼容工具链、Ninja、Python 3、Mesa 生成工具所需的 Python 包、libdrm 与 libva 2.22 头文件。准备 [Mesa 和 IGT 2.0](../NOTICE.md) 源码以及 Intel IGC 2.43.9 中的 `iga64`。另需 [Intel ocloc 26.44.40734.8](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8) 和 IGC 2.43.9+23453 的 OpenCL 编译库。构建时组装像素着色器并编译计算程序。离线生成脚本校验整个计算内核的指令摘要，工具版本不匹配时停止构建。内置操作运行时无需组装器或编译器。应用提交的 OpenCL C 程序另需下文的运行时编译环境。IGT 使用 [Debian 上游归档](https://deb.debian.org/debian/pool/main/i/intel-gpu-tools/intel-gpu-tools_2.0.orig.tar.xz)，SHA-256 为 `ab060a2652509e3bbaeb19d8b227c3b063074c9a905a37508830360435d2bb8f`。状态生成脚本依赖该版本的函数布局。
 
 ## 节点与并行
 
@@ -123,6 +123,35 @@ bash scripts/build-gpup-compat.sh "$PWD/gpup-compat"
 
 [Intel VA 共享接口](https://registry.khronos.org/OpenCL/extensions/intel/cl_intel_va_api_media_sharing.txt)的只读实验支持同一驱动实例中的设备选择、平面导入、获取、释放和图像属性查询。Y 与 UV 视图复用同一个 DMA-BUF 绑定。导入期间必须保持 VA 显示连接和对应表面有效。显式请求 `clEnqueueCopyImageToBuffer` 时，由 GPU [读取 Tile4](../native/gpup/tile.cl) 并写入线性缓冲区。仅限四字节对齐的区域。9 组共 160 帧的两平面均匹配软件参考。此处显式复制用于检查像素，不能称为整条计算链零拷贝。
 
-默认只开放只读媒体视图。进程显式设置 `GPUP_MEDIA_ICD=1` 后，可以使用受限的 VA 读写视图和同步完成事件。驱动按完整源代码摘要匹配两个已验证的 FFmpeg 风格 Hable 程序，再运行自行实现的[预编译计算内核](../native/gpup/hable.cl)。范围限于有限量程 BT.2020 PQ P010 到 BT.709 NV12。VA 和计算接口共享原生对象。固定算法按输入峰值做色调映射，未复现任意滤镜参数和跨帧统计。源代码或选项改变会导致构建被拒绝，需要重新核对。
+### 用 Intel 编译器运行应用提交的程序
 
-该 ICD 不提供在线编译、任意 OpenCL 程序和通用可写图像。未实现的调度表项可能为空，未做 OpenCL 一致性认证。仅在对应应用的独立运行环境中选择它，请勿注册为全局 ICD。
+从当前源码构建的驱动支持部分 OpenCL C 1.2 程序。此功能在 v0.1.0 发行包之后加入。升级前请为使用 OpenCL 转色的进程准备 Intel 编译器。图形和普通 VA-API 编解码不需要运行时编译器。
+
+应用调用 `clBuildProgram` 时，驱动启动一次 [Intel ocloc](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8)，提交源代码和支持的编译选项。编译完成后，驱动读取 Xe 二进制中的内核、参数布局和资源需求，在应用自己的 GPU 上下文中提交任务。编译器不接收视频帧。驱动不再按源码摘要选择固定的色调映射算法。
+
+使用上文构建时的 ocloc 和 IGC 版本。下面假定将 Intel 软件包解压到 `/opt/gpup/compiler` 并保留包内目录结构。按实际安装位置调整。只给需要它的应用设置这些变量。
+
+```bash
+export GPUP_OCLOC=/opt/gpup/compiler/usr/bin/ocloc-26.44.1
+export GPUP_OCLOC_LIBDIR=/opt/gpup/compiler/usr/lib/x86_64-linux-gnu:/opt/gpup/compiler/usr/local/lib
+export GPUP_CL_CACHE_DIR="$HOME/.cache/gpup-ocloc"
+install -d -m 700 "$GPUP_CL_CACHE_DIR"
+```
+
+- `GPUP_OCLOC` 须指向可执行文件的绝对路径。缺少编译器时，设备查询返回 `CL_DEVICE_COMPILER_AVAILABLE=CL_FALSE`，源码构建返回 `CL_COMPILER_NOT_AVAILABLE`。内置计算操作仍可执行。
+- `GPUP_OCLOC_LIBDIR` 只影响编译器子进程。系统已能找到其依赖时可省略。不要把编译器的 glibc 库路径加进 musl 应用。
+- `TMPDIR` 应指向可写磁盘目录。编译临时目录权限为 0700，正常返回时清除。可选的 `GPUP_CL_CACHE_DIR` 必须已存在，由进程用户拥有且权限为 0700。建议给服务单独设置缓存目录。驱动向 Intel 编译器请求 64 MiB 缓存上限。缓存目录不符合检查条件时跳过缓存。
+- 用 `GPUP_TRACE_CL=1` 检查编译耗时和执行计数。程序构建失败时可查询 `CL_PROGRAM_BUILD_LOG`。只对可信应用和可信源代码启用。请勿注册为全局 ICD。
+
+### 验证与边界
+
+在可写的私有磁盘目录中，按上面设置编译环境和 `TMPDIR`。将待测的 `gpup.so` 链接到该目录，并通过系统 OpenCL 加载器运行[数值测试](../tests/gpup/cl-source.py)。
+
+```bash
+ln -s /opt/gpup/lib/gpup.so ./gpup.so
+LD_LIBRARY_PATH=/opt/gpup/lib python3 -B /path/to/tests/gpup/cl-source.py
+```
+
+- 支持普通缓冲区、标量、静态局部内存、部分原子操作与屏障，以及一到三维工作组。各维局部大小须为 2 的幂并整除全局大小。每个程序最多 16 个内核，每个内核最多 24 个参数。执行队列同步完成。
+- 视频写入需要 `GPUP_MEDIA_ICD=1` 和同一 VA 驱动实例。实测路径是同尺寸 P010 双平面读入、NV12 双平面写出。色调映射可直接访问 VA 表面。内联采样器限未归一化坐标、最近邻和边缘钳制。
+- 驱动只处理已支持的 Xe-LPG 指令布局和 `.ze_info` 元数据。不支持动态局部内存、任意可写图像、用户提供的二进制和完整 OpenCL API。部分调度表项为空，未通过 OpenCL 一致性认证。

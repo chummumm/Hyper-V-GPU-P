@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
-// Experimental ICD subset for an isolated DMA-BUF interoperability test.
-// In-order media queues, synchronous execution and precompiled kernels.
+// In-order queues, synchronous execution, media sharing and optional Intel OpenCL C compilation.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "../../mesa/iris/c23.h"
 #define CL_TARGET_OPENCL_VERSION 300
 #include <CL/cl_icd.h>
 #include <CL/cl_va_api_media_sharing_intel.h>
@@ -16,6 +16,7 @@
 #include "device.h"
 #include "shared.h"
 #include "compute.h"
+#include "cl_compiler.h"
 #include "media_layout.h"
 
 extern VADriverContextP gpup_va_context(VADisplay display);
@@ -66,13 +67,23 @@ struct _cl_mem {
    bool external, acquired;
    struct media_image image;
 };
-struct _cl_program { OBJECT; cl_context ctx; cl_build_status status; bool source; int chroma; };
+struct _cl_program {
+   OBJECT;
+   cl_context ctx;
+   cl_build_status status;
+   char *source;
+   size_t bytes;
+   struct jit_module *module;
+   atomic_uint attached;
+   char log[JIT_LOG], options[1025];
+};
 struct _cl_event { OBJECT; cl_command_queue queue; cl_command_type type; };
 struct _cl_kernel {
    OBJECT;
    cl_program program;
-   cl_mem buffers[5];
-   float peak;
+   const struct jit_kernel *jit;
+   uint8_t payload[JIT_PAYLOAD];
+   cl_mem buffers[2];
    unsigned calls;
    uint32_t args[4];
    unsigned set;
@@ -100,7 +111,7 @@ static cl_int platform_info(cl_platform_id p, cl_platform_info id, size_t cap, v
    case CL_PLATFORM_NAME: STRING("GPU-P interop prototype");
    case CL_PLATFORM_VENDOR: STRING("gpup");
    case CL_PLATFORM_PROFILE: STRING("EMBEDDED_PROFILE");
-   case CL_PLATFORM_VERSION: STRING("OpenCL 3.0 experimental built-in subset");
+   case CL_PLATFORM_VERSION: STRING("OpenCL 3.0 GPU-P experimental subset");
    case CL_PLATFORM_EXTENSIONS:
       if (media_enabled()) STRING("cl_khr_icd " SHARING EXTERNAL);
       STRING("cl_khr_icd " EXTERNAL);
@@ -134,7 +145,7 @@ static cl_int device_info(cl_device_id d, cl_device_info id, size_t cap, void *o
    case CL_DEVICE_VENDOR_ID: VALUE(cl_uint, 0x8086);
    case CL_DEVICE_PLATFORM: VALUE(cl_platform_id, &platform);
    case CL_DEVICE_TYPE: VALUE(cl_device_type, CL_DEVICE_TYPE_GPU);
-   case CL_DEVICE_VERSION: STRING("OpenCL 3.0 experimental built-in subset");
+   case CL_DEVICE_VERSION: STRING("OpenCL 3.0 GPU-P experimental subset");
    case CL_DRIVER_VERSION: STRING("gpup prototype");
    case CL_DEVICE_BUILT_IN_KERNELS: STRING(BUILTIN);
    case CL_DEVICE_EXTENSIONS:
@@ -149,8 +160,14 @@ static cl_int device_info(cl_device_id d, cl_device_info id, size_t cap, void *o
    case CL_DEVICE_IMAGE2D_MAX_HEIGHT: VALUE(size_t,2176);
    case CL_DEVICE_PROFILE: STRING("EMBEDDED_PROFILE");
    case CL_DEVICE_REFERENCE_COUNT: VALUE(cl_uint,1);
-   case CL_DEVICE_LINKER_AVAILABLE:
-   case CL_DEVICE_COMPILER_AVAILABLE: VALUE(cl_bool, CL_FALSE);
+   case CL_DEVICE_LINKER_AVAILABLE: VALUE(cl_bool, CL_FALSE);
+   case CL_DEVICE_COMPILER_AVAILABLE: VALUE(cl_bool, jit_compiler()!=NULL);
+   case CL_DEVICE_OPENCL_C_VERSION: STRING("OpenCL C 1.2");
+   case CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS: VALUE(cl_uint,3);
+   case CL_DEVICE_MAX_WORK_ITEM_SIZES: {
+      const size_t sizes[]={1024,1024,1024};
+      return info(cap,out,len,sizes,sizeof sizes);
+   }
    case CL_DEVICE_EXTERNAL_MEMORY_IMPORT_HANDLE_TYPES_KHR:
       VALUE(cl_external_memory_handle_type_khr, CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR);
    default: return CL_INVALID_VALUE;
@@ -203,7 +220,7 @@ static cl_context new_context(const cl_context_properties *props, cl_uint n, con
    ctx->table = &dispatch;
    atomic_init(&ctx->refs, 1);
    int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
-   if (fd < 0 || init_hw(&ctx->gpu, fd, 9*UNIT, 5)) {
+   if (fd < 0 || init_hw(&ctx->gpu, fd, KERNEL+JIT_CODE+UNIT, 5)) {
       if (fd >= 0) close(fd);
       free(ctx);
       return result(NULL, err, CL_DEVICE_NOT_AVAILABLE);
@@ -457,6 +474,7 @@ static cl_program builtin(cl_context ctx, cl_uint n, const cl_device_id *d, cons
    if (!names || strcmp(names, BUILTIN)) return result(NULL, err, CL_INVALID_VALUE);
    cl_program p = calloc(1, sizeof *p);
    if (!p) return result(NULL, err, CL_OUT_OF_HOST_MEMORY);
+   atomic_init(&p->attached,0);
    p->table = &dispatch;
    atomic_init(&p->refs, 1);
    retain_context(ctx);
@@ -467,41 +485,55 @@ static cl_int release_program(cl_program p) {
    if (!p) return CL_INVALID_PROGRAM;
    if (atomic_fetch_sub(&p->refs, 1) != 1) return CL_SUCCESS;
    cl_context ctx = p->ctx;
+   free_module(p->module);
+   free(p->source);
    free(p);
    return release_context(ctx);
 }
 #include "cl_video.h"
-static cl_kernel new_kernel(cl_program p, const char *name, cl_int *err) {
+#include "cl_dispatch.h"
+static cl_kernel new_kernel_locked(cl_program p, const char *name, cl_int *err) {
    if (!p) return result(NULL, err, CL_INVALID_PROGRAM);
    if (p->source && p->status!=CL_BUILD_SUCCESS) return result(NULL,err,CL_INVALID_PROGRAM_EXECUTABLE);
-   if (!name || strcmp(name, p->source?"tonemap":BUILTIN)) return result(NULL, err, CL_INVALID_KERNEL_NAME);
+   const struct jit_kernel *jit=NULL;
+   if (!name) return result(NULL,err,CL_INVALID_KERNEL_NAME);
+   if (p->module) {
+      for (unsigned i=0;i<p->module->count;i++)
+         if (!strcmp(name,p->module->kernels[i].name)) jit=&p->module->kernels[i];
+      if (!jit) return result(NULL,err,CL_INVALID_KERNEL_NAME);
+   } else if (strcmp(name,BUILTIN)) return result(NULL,err,CL_INVALID_KERNEL_NAME);
    cl_kernel k = calloc(1, sizeof *k);
    if (!k) return result(NULL, err, CL_OUT_OF_HOST_MEMORY);
    k->table = &dispatch;
    atomic_init(&k->refs, 1);
    retain_program(p);
+   atomic_fetch_add(&p->attached,1);
+   k->jit=jit;
    k->program = p;
    return result(k, err, CL_SUCCESS);
+}
+static cl_kernel new_kernel(cl_program p,const char *name,cl_int *err) {
+   if (!p) return result(NULL,err,CL_INVALID_PROGRAM);
+   pthread_mutex_lock(&p->ctx->lock);
+   cl_kernel k=new_kernel_locked(p,name,err);
+   pthread_mutex_unlock(&p->ctx->lock);
+   return k;
 }
 static cl_int release_kernel(cl_kernel k) {
    if (!k) return CL_INVALID_KERNEL;
    if (atomic_fetch_sub(&k->refs, 1) != 1) return CL_SUCCESS;
    cl_program p = k->program;
-   if (k->calls && getenv("GPUP_TRACE_CL")) fprintf(stderr,"gpup CL Hable completed %u\n",k->calls);
+   if (k->calls && getenv("GPUP_TRACE_CL"))
+      fprintf(stderr,"gpup CL %s completed %u\n",k->jit?"compiled":"builtin",k->calls);
+   atomic_fetch_sub(&p->attached,1);
    free(k);
    return release_program(p);
 }
 static cl_int set_arg(cl_kernel k, cl_uint i, size_t bytes, const void *arg) {
    if (!k) return CL_INVALID_KERNEL;
+   if (k->jit) return jit_set(k,i,bytes,arg);
    if (i >= 6) return CL_INVALID_ARG_INDEX;
    if (!arg) return CL_INVALID_ARG_VALUE;
-   if (k->program->source) {
-      if (bytes!=(i<5 ? sizeof(cl_mem):sizeof(float))) return CL_INVALID_ARG_SIZE;
-      if (i<5) memcpy(&k->buffers[i],arg,bytes);
-      else memcpy(&k->peak,arg,bytes);
-      k->set|=1u<<i;
-      return CL_SUCCESS;
-   }
    if (bytes != (i < 2 ? sizeof(cl_mem) : sizeof(uint32_t))) return CL_INVALID_ARG_SIZE;
    if (i < 2) memcpy(&k->buffers[i], arg, bytes);
    else memcpy(&k->args[i-2], arg, bytes);
@@ -513,7 +545,7 @@ static cl_int enqueue(cl_command_queue q, cl_kernel k, cl_uint dims, const size_
                       const cl_event *wait, cl_event *event) {
    if (!q) return CL_INVALID_COMMAND_QUEUE;
    if (!k) return CL_INVALID_KERNEL;
-   if (k->program->source) return tone_dispatch(q,k,dims,offset,global,local,nw,wait,event);
+   if (k->jit) return jit_enqueue(q,k,dims,offset,global,local,nw,wait,event);
    if (nw || wait || event) return CL_INVALID_OPERATION;
    if (dims != 1) return CL_INVALID_WORK_DIMENSION;
    if (offset && *offset) return CL_INVALID_GLOBAL_OFFSET;
@@ -580,6 +612,7 @@ static const cl_icd_dispatch dispatch = {
    .clCreateBufferWithProperties = import_buffer, .clRetainMemObject = retain_memory,
    .clReleaseMemObject = release_memory, .clCreateProgramWithBuiltInKernels = builtin,
    .clRetainProgram = retain_program, .clReleaseProgram = release_program,
+   .clGetProgramInfo=program_info,.clGetKernelInfo=kernel_info,.clGetKernelWorkGroupInfo=group_info,
    .clCreateKernel = new_kernel, .clRetainKernel = retain_kernel, .clReleaseKernel = release_kernel,
    .clSetKernelArg = set_arg, .clEnqueueNDRangeKernel = enqueue, .clFlush = finish, .clFinish = finish,
 };

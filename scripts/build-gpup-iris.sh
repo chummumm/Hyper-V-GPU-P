@@ -25,9 +25,7 @@ dest=src/gallium/drivers/iris/gpup
 mkdir "$dest"
 cp "$src"/{wddm.c,wddm.h,iris_gpup.h} "$root/native/gpup"/{device.h,transport.h,nodes.h,arl_abi.h} \
    "$root"/kernel/gpup/{gpup_drm.h,dxgdrm.h} "$dxg/d3dkmthk.h" "$dest/"
-# Keep the media code's private hash implementation separate from Gallium's.
-"${LD:-ld}" -r "$native"/{va,gbm,gfx,cl,b3,b3_portable,b3_dispatch}.o -o "$out/media.o"
-"${OBJCOPY:-objcopy}" --wildcard --localize-symbol='blake3_*' "$out/media.o" src/gallium/targets/dri/gpup_native.o
+"${LD:-ld}" -r "$native"/{va,gbm,gfx,cl}.o -o src/gallium/targets/dri/gpup_native.o
 cd "$out"
 # The public GL/VA/Vulkan entry points live in the same ELF. Keep
 # conversions compatible with late loading in both glibc and musl.

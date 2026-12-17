@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Only synchronous queues, completed events, and precompiled programs.
-// No arbitrary OpenCL C compiler is exposed to applications.
-#include "util/blake3/blake3.h"
-#include <math.h>
+// Program, queue, buffer and event operations shared by the OpenCL entry points.
 extern int gpup_va_compute(VADisplay,VASurfaceID,int,VASurfaceID,int,bool);
 
 static cl_int ctx_info(cl_context c,cl_context_info id,size_t cap,void *out,size_t *len) {
@@ -93,29 +90,31 @@ static cl_int buffer_unmap(cl_command_queue q,cl_mem m,void *ptr,cl_uint n,const
 
 static cl_program source_program(cl_context c,cl_uint n,const char **src,const size_t *sizes,cl_int *err) {
    if (!c || !src || !n || n>16) return result(NULL,err,CL_INVALID_VALUE);
-   if (!media_enabled()) return result(NULL,err,CL_INVALID_OPERATION);
-   blake3_hasher hash;
-   blake3_hasher_init(&hash);
+   size_t lengths[16];
    size_t total=0;
    for (unsigned i=0;i<n;i++) {
       if (!src[i]) return result(NULL,err,CL_INVALID_VALUE);
       size_t bytes=sizes && sizes[i] ? sizes[i] : strlen(src[i]);
       if (bytes>1024*1024-total) return result(NULL,err,CL_INVALID_VALUE);
+      if (bytes && !src[i][bytes-1]) bytes--;
+      if (memchr(src[i],0,bytes)) return result(NULL,err,CL_INVALID_VALUE);
+      lengths[i]=bytes;
       total+=bytes;
-      blake3_hasher_update(&hash,src[i],bytes);
    }
-   uint8_t key[32]; char hex[65];
-   blake3_hasher_finalize(&hash,key,sizeof key);
-   for (unsigned i=0;i<32;i++) snprintf(hex+2*i,3,"%02x",key[i]);
    cl_program p=calloc(1,sizeof *p);
    if (!p) return result(NULL,err,CL_OUT_OF_HOST_MEMORY);
    p->table=&dispatch; p->ctx=c; retain_context(c);
    atomic_init(&p->refs,1);
-   p->source=true; p->status=CL_BUILD_NONE;
-   // Exact FFmpeg Hable programs, BT.2020 PQ to BT.709. No dynamic code execution.
-   if (!strcmp(hex,"02a15659351ded9cb648dd4d84033cc3f85977e92e76b63e1049ec1245b0b218")) p->chroma=1;
-   if (!strcmp(hex,"bc30ee037e9200b474b7ef3aa623a97847d35fb8d8d6ab28cc688d9b9e6ceb93")) p->chroma=3;
-   if (getenv("GPUP_TRACE_CL")) fprintf(stderr,"gpup CL source %zu %s variant %d\n",total,hex,p->chroma);
+   atomic_init(&p->attached,0);
+   p->source=malloc(total+1);
+   if (!p->source) { release_program(p); return result(NULL,err,CL_OUT_OF_HOST_MEMORY); }
+   for (unsigned i=0;i<n;i++) {
+      size_t bytes=lengths[i];
+      memcpy(p->source+p->bytes,src[i],bytes);
+      p->bytes+=bytes;
+   }
+   p->source[total]=0;
+   p->status=CL_BUILD_NONE;
    return result(p,err,CL_SUCCESS);
 }
 static cl_int build_program(cl_program p,cl_uint n,const cl_device_id *list,const char *opts,
@@ -123,70 +122,117 @@ static cl_int build_program(cl_program p,cl_uint n,const cl_device_id *list,cons
    if (!p) return CL_INVALID_PROGRAM;
    if (n && (n!=1 || !list || *list!=&device)) return CL_INVALID_DEVICE;
    if (!p->source) return CL_INVALID_OPERATION;
-   if (opts && *opts) return CL_INVALID_BUILD_OPTIONS;
-   p->status=p->chroma ? CL_BUILD_SUCCESS : CL_BUILD_ERROR;
-   int rc=p->chroma ? CL_SUCCESS : CL_BUILD_PROGRAM_FAILURE;
+   if ((!cb && data) || (!n && list)) return CL_INVALID_VALUE;
+   if (!jit_options(opts)) return CL_INVALID_BUILD_OPTIONS;
+   const char *compiler=jit_compiler();
+   if (!compiler) return CL_COMPILER_NOT_AVAILABLE;
+   pthread_mutex_lock(&p->ctx->lock);
+   if (atomic_load(&p->attached) || p->status==CL_BUILD_IN_PROGRESS) {
+      pthread_mutex_unlock(&p->ctx->lock);
+      return CL_INVALID_OPERATION;
+   }
+   strcpy(p->options,opts?opts:"");
+   p->log[0]=0;
+   p->status=CL_BUILD_IN_PROGRESS;
+   free_module(p->module);
+   p->module=NULL;
+   pthread_mutex_unlock(&p->ctx->lock);
+
+   uint64_t start=monotonic_us();
+   char log[JIT_LOG]={0};
+   struct jit_module *m=calloc(1,sizeof *m);
+   bool ok=m && jit_compile(m,compiler,p->source,p->bytes,p->options,log);
+   pthread_mutex_lock(&p->ctx->lock);
+   if (ok) p->module=m;
+   else free_module(m);
+   memcpy(p->log,log,sizeof log);
+   p->status=ok?CL_BUILD_SUCCESS:CL_BUILD_ERROR;
+   pthread_mutex_unlock(&p->ctx->lock);
+   if (getenv("GPUP_TRACE_CL"))
+      fprintf(stderr,"gpup CL build ocloc %s %.1f ms\n",ok?"completed":"failed",(monotonic_us()-start)/1000.);
    if (cb) cb(p,data);
-   return rc;
+   return ok || cb ? CL_SUCCESS : CL_BUILD_PROGRAM_FAILURE;
 }
-static cl_int build_info(cl_program p,cl_device_id d,cl_program_build_info id,
+static cl_int build_info_locked(cl_program p,cl_device_id d,cl_program_build_info id,
                          size_t cap,void *out,size_t *len) {
    if (!p) return CL_INVALID_PROGRAM;
    if (d!=&device) return CL_INVALID_DEVICE;
    switch (id) {
    case CL_PROGRAM_BUILD_STATUS: VALUE(cl_build_status,p->status);
-   case CL_PROGRAM_BUILD_LOG:
-      if (p->status==CL_BUILD_ERROR) STRING("No precompiled kernel for this source");
-      STRING("");
-   case CL_PROGRAM_BUILD_OPTIONS: STRING("");
+   case CL_PROGRAM_BUILD_LOG: return info(cap,out,len,p->log,strlen(p->log)+1);
+   case CL_PROGRAM_BUILD_OPTIONS: return info(cap,out,len,p->options,strlen(p->options)+1);
+   case CL_PROGRAM_BINARY_TYPE: VALUE(cl_program_binary_type,p->status==CL_BUILD_SUCCESS?
+                                      CL_PROGRAM_BINARY_TYPE_EXECUTABLE:CL_PROGRAM_BINARY_TYPE_NONE);
    default: return CL_INVALID_VALUE;
    }
 }
-static cl_int tone_dispatch(cl_command_queue q, cl_kernel k, cl_uint dims, const size_t *offset,
-                            const size_t *global,const size_t *local,cl_uint nw,
-                            const cl_event *wait,cl_event *evt) {
-   if (dims!=2 || !global || !local || local[0]!=16 || local[1]!=16 ||
-       (offset && (offset[0] || offset[1]))) return CL_INVALID_WORK_GROUP_SIZE;
-   if ((nw || wait) && event_wait(nw,wait)) return CL_INVALID_EVENT_WAIT_LIST;
-   cl_context ctx=q->ctx;
-   if (ctx!=k->program->ctx || !ctx->display) return CL_INVALID_CONTEXT;
-   if (k->set!=63 || !isfinite(k->peak) || k->peak<=0 || k->peak>10000) return CL_INVALID_KERNEL_ARGS;
-   cl_int rc=CL_INVALID_KERNEL_ARGS;
-   pthread_mutex_lock(&ctx->lock);
-   cl_mem *m=k->buffers;
-   for (int i=0;i<5;i++) if (!member(ctx,m[i]) || !m[i]->acquired) goto end;
-   if (m[4]->external || m[4]->bytes<532) goto end;
-   for (int i=0;i<4;i++) {
-      if (!m[i]->image.allocation || m[i]->image.plane!=(unsigned)i/2 ||
-          m[i]->image.allocation!=m[i%2]->image.allocation ||
-          m[i]->image.pixel!=(unsigned)(1+(i%2))<<(i/2) ||
-          (m[i]->flags & (i%2 ? CL_MEM_WRITE_ONLY : CL_MEM_READ_ONLY))) goto end;
+static cl_int program_info_locked(cl_program p,cl_program_info id,size_t cap,void *out,size_t *len) {
+   if (!p) return CL_INVALID_PROGRAM;
+   switch (id) {
+   case CL_PROGRAM_REFERENCE_COUNT: VALUE(cl_uint,atomic_load(&p->refs));
+   case CL_PROGRAM_CONTEXT: VALUE(cl_context,p->ctx);
+   case CL_PROGRAM_NUM_DEVICES: VALUE(cl_uint,1);
+   case CL_PROGRAM_DEVICES: VALUE(cl_device_id,&device);
+   case CL_PROGRAM_SOURCE: return info(cap,out,len,p->source?p->source:"",p->bytes+1);
+   case CL_PROGRAM_NUM_KERNELS:
+   case CL_PROGRAM_KERNEL_NAMES: {
+      if (p->source && p->status!=CL_BUILD_SUCCESS) return CL_INVALID_PROGRAM_EXECUTABLE;
+      if (id==CL_PROGRAM_NUM_KERNELS) VALUE(size_t,p->module?p->module->count:1);
+      if (!p->source) STRING(BUILTIN);
+      char names[JIT_KERNELS*128]={0};
+      for (unsigned i=0;i<p->module->count;i++) {
+         if (i) strcat(names,";");
+         strcat(names,p->module->kernels[i].name);
+      }
+      return info(cap,out,len,names,strlen(names)+1);
    }
-   const struct media_image *in=&m[1]->image,*out=&m[0]->image;
-   unsigned row=in->pitch ? m[3]->image.start/in->pitch : 0;
-   if (in->width!=out->width || in->height!=out->height || in->id==out->id ||
-       !out->pitch || !row || m[2]->image.start!=row*out->pitch ||
-       global[0]!=16*((out->width+31)/32) || global[1]!=16*((out->height+31)/32)) goto end;
-   const struct gpup_frame *a=&in->allocation->frame,*b=&out->allocation->frame;
-   if (gpup_va_compute(ctx->display,in->id,a->prime,out->id,b->prime,false)) goto end;
-   static const uint8_t code[]={
-#include "hable.inc"
-   };
-   uintptr_t src=a->addr,dst=b->addr;
-   const uint32_t direct[8]={0,0,0,0,src,src>>32,dst,dst>>32};
-   uint32_t args[16]={out->width/2 | row<<16 | (k->program->chroma==3 ? 0x80000000u:0),
-                      in->pitch,out->pitch};
-   float x=k->peak;
-   float norm=1.0f/((x*(0.15f*x+0.05f)+0.004f)/(x*(0.15f*x+0.5f)+0.06f)-1.0f/15.0f);
-   if (!isfinite(norm)) goto end;
-   memcpy(&args[3],&norm,sizeof norm);
-   if (getenv("GPUP_TRACE_CL") && !k->calls)
-      fprintf(stderr,"gpup CL Hable %ux%u peak %.3f\n",out->width,out->height,x);
-   rc=compute_dispatch(&ctx->gpu,code,sizeof code,direct,args,out->height,src,dst) ||
-      gpup_va_compute(ctx->display,in->id,a->prime,out->id,b->prime,true) ?
-      CL_OUT_OF_RESOURCES : CL_SUCCESS;
-   if (rc==CL_SUCCESS) k->calls++;
-end:
-   pthread_mutex_unlock(&ctx->lock);
-   return rc ? rc : event_complete(q,CL_COMMAND_NDRANGE_KERNEL,evt);
+   default: return CL_INVALID_VALUE;
+   }
+}
+static cl_int kernel_info(cl_kernel k,cl_kernel_info id,size_t cap,void *out,size_t *len) {
+   if (!k) return CL_INVALID_KERNEL;
+   switch (id) {
+   case CL_KERNEL_CONTEXT: VALUE(cl_context,k->program->ctx);
+   case CL_KERNEL_PROGRAM: VALUE(cl_program,k->program);
+   case CL_KERNEL_NUM_ARGS: VALUE(cl_uint,k->jit?k->jit->nargs:6);
+   case CL_KERNEL_REFERENCE_COUNT: VALUE(cl_uint,atomic_load(&k->refs));
+   case CL_KERNEL_FUNCTION_NAME: {
+      const char *name=k->jit?k->jit->name:BUILTIN;
+      return info(cap,out,len,name,strlen(name)+1);
+   }
+   default: return CL_INVALID_VALUE;
+   }
+}
+static cl_int group_info(cl_kernel k,cl_device_id d,cl_kernel_work_group_info id,
+                         size_t cap,void *out,size_t *len) {
+   if (!k) return CL_INVALID_KERNEL;
+   if (d && d!=&device) return CL_INVALID_DEVICE;
+   switch (id) {
+   case CL_KERNEL_WORK_GROUP_SIZE: VALUE(size_t,k->jit?32*k->jit->simd:1024);
+   case CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE: VALUE(size_t,k->jit?k->jit->simd:32);
+   case CL_KERNEL_COMPILE_WORK_GROUP_SIZE: {
+      size_t req[3]={1024,1,1};
+      if (k->jit) for (unsigned i=0;i<3;i++) req[i]=k->jit->required[i];
+      return info(cap,out,len,req,sizeof req);
+   }
+   case CL_KERNEL_LOCAL_MEM_SIZE: VALUE(cl_ulong,k->jit?k->jit->slm:0);
+   case CL_KERNEL_PRIVATE_MEM_SIZE: VALUE(cl_ulong,0);
+   default: return CL_INVALID_VALUE;
+   }
+}
+
+static cl_int build_info(cl_program p,cl_device_id d,cl_program_build_info id,size_t cap,void *out,size_t *len) {
+   if (!p) return CL_INVALID_PROGRAM;
+   pthread_mutex_lock(&p->ctx->lock);
+   cl_int rc=build_info_locked(p,d,id,cap,out,len);
+   pthread_mutex_unlock(&p->ctx->lock);
+   return rc;
+}
+
+static cl_int program_info(cl_program p,cl_program_info id,size_t cap,void *out,size_t *len) {
+   if (!p) return CL_INVALID_PROGRAM;
+   pthread_mutex_lock(&p->ctx->lock);
+   cl_int rc=program_info_locked(p,id,cap,out,len);
+   pthread_mutex_unlock(&p->ctx->lock);
+   return rc;
 }

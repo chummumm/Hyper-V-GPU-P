@@ -23,7 +23,7 @@ gpup-video decode10 output10.mp4 frame-data.p010
 | OpenGL、OpenGL ES | EGL 或 GLX 加载 Gallium，Iris 编译着色器并提交绘制 |
 | Vulkan | Vulkan Loader 按 ICD 清单加载同一文件，ANV 编译 SPIR-V 并实现图形管线和交换链 |
 | VA-API | libva 按驱动名加载同一文件，支持视频解码、处理和编码 |
-| 媒体 OpenCL | 仅支持预编译程序和表面共享，详情见[媒体共享](NATIVE.zh-CN.md#opencl-与视频帧共享) |
+| OpenCL | 可选的 OpenCL C 编译、缓冲区计算和 VA 表面共享，详情见[媒体共享](NATIVE.zh-CN.md#opencl-与视频帧共享) |
 
 `gpup.so`、`gpup_drv_video.so`、`gpup_gbm.so`、`libgallium-26.3.2.so` 是同一个文件的硬链接。它们在同一文件系统中共享一个 inode。系统和媒体服务可以使用不同的加载库。各进程仍分别创建 GPU 上下文。合并不会自动把进程间传输变成零拷贝。
 
@@ -92,6 +92,17 @@ gpup-wayland tests/gpup/check-stack.sh /opt/gpup/lib /etc/vulkan/icd.d/intel_icd
 ### Plex
 
 Plex 的 musl 服务与系统 glibc 使用同一个 GPU 驱动。按[媒体环境说明](NATIVE.zh-CN.md#应用如何找到驱动)准备服务专用的 libva 和 libdrm。把 `/opt/gpup/lib/gpup.so` 硬链接到服务库目录的 `gpup_drv_video.so`，仅在服务中优先搜索该目录，并启用 `GPUP_MEDIA_ICD=1`。媒体库文件仍按常规方式提供。没有驱动挂载、转码代理或对 Plex 文件的修改。
+
+当前源码构建的版本使用 [Intel ocloc 编译 OpenCL 转色程序](NATIVE.zh-CN.md#opencl-与视频帧共享)。在服务的 systemd 配置中指定编译器和库路径。缓存需由服务账号独占，临时目录和缓存使用可写磁盘。以下示例假定服务已配置媒体驱动，且编译器按上述说明安装。
+
+```ini
+[Service]
+CacheDirectory=gpup-ocloc
+CacheDirectoryMode=0700
+Environment="GPUP_OCLOC=/opt/gpup/compiler/usr/bin/ocloc-26.44.1"
+Environment="GPUP_OCLOC_LIBDIR=/opt/gpup/compiler/usr/lib/x86_64-linux-gnu:/opt/gpup/compiler/usr/local/lib"
+Environment="GPUP_CL_CACHE_DIR=/var/cache/gpup-ocloc"
+```
 
 实测服务还需要能在其加载器中运行的 Expat、libstdc++、libgcc_s、libbsd、libxcb、libXdmcp、libxshmfence 和 Wayland 客户端依赖。装载整个图形驱动时会解析这些依赖，即使本次只做视频处理。测试使用配套的 musl C++ 和 Expat 库、Debian 12 的 libbsd0、libxcb1、libxdmcp6、libxshmfence1，以及 Wayland 1.23.1 的客户端库。后者按 x86-64 的旧转换函数与文件接口编译，使用 `-D_GNU_SOURCE -include /path/to/mesa/iris/c23.h`。服务专用库应留在受控目录，保留原有应用库路径，按各自项目的更新策略维护。
 

@@ -27,10 +27,5 @@ build gfx.o: cc $src/render.c
   extra = -Wno-unused-variable -Wno-unused-but-set-variable
 build cl.o: cc $src/opencl.c
   extra = -Wno-unused-function
-build b3.o: cc $MESA/src/util/blake3/blake3.c
-build b3_portable.o: cc $MESA/src/util/blake3/blake3_portable.c
-  extra = -Wno-unused-function
-build b3_dispatch.o: cc $MESA/src/util/blake3/blake3_dispatch.c
-  extra = -Wno-unused-function -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512
 NINJA
 ninja -f build.ninja
