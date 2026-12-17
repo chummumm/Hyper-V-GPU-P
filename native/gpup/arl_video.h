@@ -23,7 +23,7 @@ static Status arl_submit_decode(struct session *s, unsigned *frame_type) {
       type = sl->slice_type;
    }
    REQ(words && type < 3);
-   if (submit_hw(&s->gpu, words))
+   if (submit_slot(&s->gpu, words, GPUP_DECODE, s->dec.offset, s->dec.count))
       return VA_STATUS_ERROR_OPERATION_FAILED;
    *frame_type = type;
    return 0;
@@ -52,8 +52,8 @@ static VABufferID arl_vp9_output(const struct session *s, bool *key) {
 }
 
 static const struct video_ops arl_video = {
-   .avc = {encode_params, arl_avc_output, encode_end, avc_result},
-   .hevc = {hevc_params, arl_hevc_output, hevc_end, hevc_result},
+   .avc = {encode_params, arl_avc_output, encode_end, annexb_result},
+   .hevc = {hevc_params, arl_hevc_output, hevc_end, annexb_result},
    .av1 = {av1_enc_params, arl_av1_output, av1_end, av1_result},
    .vp9 = {vp9_enc_params, arl_vp9_output, vp9_enc_end, vp9_result},
    .close_encoder = gpup_encode_close,

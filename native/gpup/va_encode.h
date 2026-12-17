@@ -118,7 +118,8 @@ static Status encode_end(V c, struct session *s) {
    if (!s->enc.hw) {
       const struct drm_state *drm = c->drm_state;
       REQ(drm && drm->fd >= 0);
-      s->enc.hw = gpup_encode_open(drm->fd, s->enc.width, s->enc.height, qp, 120);
+      s->enc.hw = open_encoder_layout(drm->fd, s->enc.width, s->enc.height, qp, 120,
+                                      ENC_AVC, false, s);
       REQ(s->enc.hw);
    }
    struct gpup_encoder *e = s->enc.hw;
@@ -145,29 +146,41 @@ static Status encode_end(V c, struct session *s) {
    int fd = s->enc.external ? s->destinations[s->enc.input].fd : input->prime;
    e->linear_input = s->enc.external && !s->destinations[s->enc.input].tiled;
    REQ(layout->size == e->surface && layout->pitch == e->pitch && layout->uv == e->pitch * e->uv);
-   struct gpup_frame *frame = get_image(&e->gpu, &e->cache, fd, layout->size);
+   const struct gpup_frame *frame = encoder_source(e,input,fd,layout->size);
    REQ(frame);
-   return avc_submit(e, frame->addr) ? VA_STATUS_ERROR_OPERATION_FAILED : 0;
+   struct encode_job *job=prepare_packet(s,key,qp);
+   if (key) {
+      if (a->len) {
+         job->prefix_len=a->len;
+         memcpy(job->prefix,a->prefix,a->len);
+      } else job->prefix_len=headers(e,job->prefix);
+   }
+   if (avc_submit(e,frame->addr)) return VA_STATUS_ERROR_OPERATION_FAILED;
+   e->frame++;
+   s->enc.previous=p->CurrPic.picture_id;
+   s->enc.count++;
+   s->enc.keys+=key;
+   return 0;
 }
 
-static Status avc_result(struct session *s, struct buffer *out) {
-   struct gpup_encoder *e = s->enc.hw;
-   const VAEncPictureParameterBufferH264 *p = &s->enc.picture;
-   bool key = e->frame == 0;
-   unsigned qp = e->qp;
-   const uint8_t *bytes;
-   int length = avc_bytes(e, &bytes);
-   REQ(length > 0);
-   VACodedBufferSegment *segment = (void *)out->data;
-   if ((unsigned)length > out->bytes - sizeof *segment) {
-      e->gpu.failed = true;
-      return VA_STATUS_ERROR_NOT_ENOUGH_BUFFER;
+// The VA client may already be constructing the next picture. Consume
+// only the header, QP and output range saved for this submission.
+static Status annexb_result(struct session *s, struct buffer *out) {
+   struct gpup_encoder *e=s->enc.hw;
+   unsigned slot=s->enc.head;
+   const struct encode_job *j=&s->enc.jobs[slot];
+   unsigned n=*(uint32_t *)(e->gpu.mem+slot*ENC_SLOT+ENC_COUNT);
+   uint8_t *bytes=enc_packet(e,slot);
+   if (n<6 || n>ENC_OUTPUT-UNIT || memcmp(bytes,"\0\0\0\1",4)) {
+      fprintf(stderr,"VDEnc invalid Annex B packet size=%u\n",n);
+      return VA_STATUS_ERROR_OPERATION_FAILED;
    }
-   *segment = (VACodedBufferSegment){.size = length, .buf = segment + 1, .status = qp};
-   memcpy(segment->buf, bytes, length);
-   rate_finish(&s->enc.rate, qp, key, segment, out->bytes - sizeof *segment);
-   s->enc.previous = p->CurrPic.picture_id;
-   s->enc.count++;
-   s->enc.keys += key;
+   VACodedBufferSegment *segment=(void *)out->data;
+   unsigned capacity=out->bytes-sizeof *segment;
+   if (n+j->prefix_len>capacity) return VA_STATUS_ERROR_NOT_ENOUGH_BUFFER;
+   *segment=(VACodedBufferSegment){.size=n+j->prefix_len,.buf=segment+1,.status=j->qp};
+   memcpy(segment->buf,j->prefix,j->prefix_len);
+   memcpy((uint8_t *)segment->buf+j->prefix_len,bytes,n);
+   rate_finish(&s->enc.rate,j->qp,j->key,segment,capacity);
    return 0;
 }

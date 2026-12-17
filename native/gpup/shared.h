@@ -7,6 +7,7 @@
 // The address reservation is PROT_NONE: there is no CPU mapping of the
 // pixels until an application explicitly requests a download.
 struct gpup_frame {
+   const struct device_group *group;
    struct d3dkmthandle alloc;
    void *reservation;
    uintptr_t addr;
@@ -36,6 +37,7 @@ static int unbind_frame(struct gpu *g, struct gpup_frame *f) {
    if (f->reservation != MAP_FAILED)
       munmap(f->reservation, f->size + UNIT);
    f->alloc.v = 0;
+   f->group = NULL;
    f->reservation = MAP_FAILED;
    f->addr = 0;
    return rc;
@@ -82,6 +84,7 @@ static int acquire_frame(struct gpu *g, struct gpup_frame *f, unsigned size, int
    if (ioctl(g->fd, DRM_IOCTL_GEM_CLOSE, &drop)) goto fail;
    drop.handle = 0;
    if (map_resident(g, f->alloc, f->addr, size)) goto fail;
+   f->group=g->group;
    return 0;
 fail:
    if (drop.handle)
@@ -109,7 +112,9 @@ struct import_cache {
 
 static struct gpup_frame *get_image(struct gpu *g, struct import_cache *ctx, int prime, uint32_t size) {
    struct stat st;
-   if (g->pending || g->failed || prime < 0 || fstat(prime, &st) || st.st_size != size)
+   // A two-slot encoder can import its next input while the last one
+   // is still in flight. The outstanding job holds the most recent entry.
+   if ((g->pending && g->purpose!=GPUP_ENCODE) || g->failed || prime < 0 || fstat(prime, &st) || st.st_size != size)
       return NULL;
    struct imported *slot = &ctx->images[0];
    for (unsigned i = 0; i < ctx->limit; i++) {
@@ -124,6 +129,8 @@ static struct gpup_frame *get_image(struct gpu *g, struct import_cache *ctx, int
       if (image->used < slot->used)
          slot = image;
    }
+   if (g->pending && slot->frame.size && slot->used==ctx->serial)
+      return NULL;
    struct gpup_frame fresh = {0};
    if (acquire_frame(g, &fresh, size, prime))
       return NULL;
@@ -147,6 +154,10 @@ static int clear_imports(struct gpu *g, struct import_cache *ctx) {
 }
 
 // Rebind an existing exported buffer without changing its DMA-BUF identity.
+static inline bool local_picture(const struct gpu *g, const struct gpup_frame *f) {
+   return g->group && f->group==g->group && f->alloc.v && f->addr;
+}
+
 static inline int bind_picture(struct gpu *gpu, struct gpup_frame *f, unsigned bytes, int fd) {
    if (!f->size) return acquire_frame(gpu,f,bytes,fd);
    if (f->size!=bytes) return -1;

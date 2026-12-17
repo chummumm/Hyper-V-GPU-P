@@ -36,6 +36,35 @@ int main(void) {
 
    struct session *s=calloc(1,sizeof *s);
    assert(s);
+   // The second job reads picture 32 and its slot has wrapped around.
+   // A read waits for just the producer. An overwrite waits for both.
+   s->gpu.hw=&arl_backend;
+   s->video=video_backend(s->gpu.hw->video);
+   s->gpu.purpose=GPUP_DECODE;
+   s->gpu.mem=calloc(2,POOL);
+   assert(s->gpu.mem);
+   s->gpu.span=2*POOL;
+   s->gpu.pending=true;
+   __u64 fence=1;
+   s->gpu.fence.info.monitored_fence.fence_cpu_virtual_address=&fence;
+   s->dec.depth=s->dec.count=2;
+   s->dec.head=1;
+   s->dec.jobs[1].output=32;
+   s->dec.jobs[0]=(struct decode_job){2,UINT32_C(1)<<31};
+   for (unsigned i=0;i<2;i++) {
+      uint32_t *m=(void *)(s->gpu.mem+i*POOL+VIDEO_MARKER);
+      m[0]=2-i;
+      m[1]=0x13579bdf;
+   }
+   assert(ready_picture(s,32,true,0)==VA_STATUS_ERROR_TIMEDOUT);
+   assert(s->dec.count==2 && s->gpu.pending);
+   assert(!ready_picture(s,32,false,0) && s->dec.count==1 && s->gpu.done==1);
+   assert(ready_picture(s,32,true,0)==VA_STATUS_ERROR_TIMEDOUT);
+   assert(!ready_picture(s,1,true,0) && s->dec.count==1);
+   fence=2;
+   assert(!ready_picture(s,32,true,0) && !s->dec.count && !s->gpu.pending && s->gpu.done==2);
+   free(s->gpu.mem);
+   memset(s,0,sizeof *s);
    struct VADriverContext idle = {.pDriverData = s};
    assert(render(&idle, ENCODE_CTX, NULL, 0) == VA_STATUS_ERROR_INVALID_CONTEXT);
    s->enc.active=true;

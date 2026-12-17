@@ -58,14 +58,14 @@ static Status vp9_enc_end(V c, struct session *s) {
    if (!e) {
       const struct drm_state *drm=c->drm_state;
       REQ(drm && drm->fd>=0);
-      e=s->enc.hw=open_encoder(drm->fd,w,h,24,120,ENC_VP9,false);
+      e=s->enc.hw=open_encoder_layout(drm->fd,w,h,24,120,ENC_VP9,false,s);
       REQ(e);
    }
    REQ(e->w==w && e->h==h && layout->size==e->surface && layout->pitch==e->pitch &&
        layout->uv==e->uv*e->pitch);
    int fd=s->enc.external?s->destinations[id].fd:s->frames[id].prime;
    e->linear_input=s->enc.external && !s->destinations[id].tiled;
-   struct gpup_frame *input=get_image(&e->gpu,&e->cache,fd,layout->size);
+   const struct gpup_frame *input=encoder_source(e,&s->frames[id],fd,layout->size);
    REQ(input);
    if (key) e->frame=0;
    *(uint32_t *)(e->gpu.mem+ENC_COUNT)=0;

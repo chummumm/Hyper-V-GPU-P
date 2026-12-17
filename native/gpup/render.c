@@ -113,7 +113,7 @@ void gpup_3d_counters(struct gpu *g, struct gpup_3d_stats *out) {
                                 ctx->submitted, ctx->completions};
 }
 
-struct gpu *gpup_3d_open(int fd, uint32_t output_bytes) {
+static struct gpu *open_render(int fd, uint32_t output_bytes, struct device_group *group) {
    if (output_bytes > 32 * 1024 * 1024)
       return NULL;
    struct gpu *g = calloc(1, sizeof(struct render_context));
@@ -122,16 +122,19 @@ struct gpu *gpup_3d_open(int fd, uint32_t output_bytes) {
    g->fd = -1;
    ((struct render_context *)g)->cache.limit = CACHE_SLOTS;
    unsigned span = DEST + ((output_bytes + UNIT - 1) & ~(UNIT - 1));
-   if (init_hw(g, fd, span, GPUP_RENDER)) {
+   if (init_queue(g,fd,span,GPUP_RENDER,group)) {
       free(g);
       return NULL;
    }
    return g;
 }
+struct gpu *gpup_3d_open(int fd, uint32_t output_bytes) {
+   return open_render(fd,output_bytes,NULL);
+}
 // A decoder's reference pool may exceed the small external-import cache.
 // Reuse the bindings for its active slots without preallocating any surfaces.
-struct gpu *gpup_scale_open(int fd) {
-   struct gpu *g = gpup_3d_open(fd, 0);
+struct gpu *gpup_scale_open(int fd, struct device_group *group) {
+   struct gpu *g = open_render(fd,0,group);
    if (g)
       ((struct render_context *)g)->cache.limit = MAX_SURFACES;
    return g;
@@ -428,8 +431,9 @@ int gpup_extend_planes(struct gpu *g, int prime, const struct video_view *src, u
 int gpup_scale_planes(struct gpu *g, const struct gpup_frame *input, bool resident,
                       const struct video_view *src, uintptr_t target,
                       const struct video_view *dst, const struct video_plan *plan, const struct caption *overlay) {
-   // Only a completed picture owned by this very render context can
-   // bypass PRIME import. A device address is not portable across queues.
+   // The producer has passed its fence. Reuse addresses within one
+   // device only. Exported frames outliving the binding use PRIME.
+   resident |= local_picture(g,input);
    if (input->size != src->layout.size || (resident && (!input->alloc.v || !input->addr))) return -1;
    return process_planes(g, false, input->prime, resident ? input->addr : 0,
                          src, target, dst, plan, overlay);

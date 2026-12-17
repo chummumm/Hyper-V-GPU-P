@@ -14,13 +14,13 @@ static uint32_t *hcp_enc_begin(struct gpup_encoder *e, uintptr_t input, unsigned
    assert(codec == ENC_HEVC || (vp9 && !depth));
    struct gpu *g=&e->gpu;
    unsigned slot=e->frame&1;
-   uintptr_t base=(uintptr_t)g->mem, dpb=base+ENC_SOURCE+e->surface;
+   uintptr_t base=(uintptr_t)g->mem+e->scratch_offset, dpb=base+ENC_SOURCE+e->source_size;
    uintptr_t ds=dpb+2*e->surface, mv=ds+2*e->ds_size;
    uintptr_t ds8=mv+2*e->mv_size, mb=ds8+2*e->ds8_size;
-   uintptr_t output=base+g->span-ENC_OUTPUT;
+   uintptr_t output=(uintptr_t)enc_packet(e,e->batch_offset/ENC_SLOT);
    assert(mb+((w+63)/64)*((h+63)/64+1)*(5*8+64*64)<=output);
-   uint32_t *storage=(void *)g->mem, *dw=storage;
-   struct bounds bounds={base,g->span,NULL,input};
+   uint32_t *storage=(void *)enc_batch_mem(e), *dw=storage;
+   struct bounds bounds=enc_bounds(e,input);
    struct GFX125_MEMORYADDRESSATTRIBUTES sys={.MOCS=10}, tile={.MOCS=10,.TiledResourceMode=TRMODE_TILEF};
    struct GFX125_VDENC_SURFACE_CONTROL_BITS attr={.MOCS=10};
    EMIT(MI_FLUSH_DW, flush, flush.VideoPipelineCacheInvalidate=1);

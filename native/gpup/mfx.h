@@ -35,11 +35,12 @@ _Static_assert(VDENC_P010_VARIANT == 3, "unexpected Xe-LPM+ P010 reference forma
 static uint64_t surf_addr(struct session *s, unsigned id) {
    assert(id && id <= MAX_SURFACES);
    assert(s->frames[id].addr);
+   if (id!=s->target) s->dec.reads |= UINT32_C(1) << (id-1);
    return s->frames[id].addr;
 }
 static uint64_t mv_addr(struct session *s, unsigned id) {
    assert(id && id <= MAX_SURFACES);
-   return (uintptr_t)s->gpu.mem + POOL + (id - 1) * s->stride;
+   return (uintptr_t)s->gpu.mem + s->dec.depth * POOL + (id - 1) * s->stride;
 }
 // After a seek FFmpeg can put a gap picture in the DPB before the first
 // non-IDR I picture. It has a VA surface ID but no decoded pixels or MV data.
@@ -96,14 +97,14 @@ static unsigned decode(struct session *s, const VAPictureParameterBufferH264 *p,
       previous = param->first_mb_in_slice;
       start[n] = pos;
       len[n] = data->bytes;
-      memcpy(s->gpu.mem + INPUT + pos, data->data, data->bytes);
+      memcpy(decode_batch(s) + INPUT + pos, data->data, data->bytes);
       pos += data->bytes;
    }
-   memset(s->gpu.mem + INPUT + pos, 0, 4096);
-   uint64_t base = (uintptr_t)s->gpu.mem;
-   uint32_t *storage = (uint32_t *)s->gpu.mem;
+   memset(decode_batch(s) + INPUT + pos, 0, 4096);
+   uint64_t base = (uintptr_t)decode_batch(s);
+   uint32_t *storage = (uint32_t *)decode_batch(s);
    uint32_t *dw = storage;
-   struct bounds bounds = {base, s->gpu.span, s->frames, 0};
+   struct bounds bounds = {base, (s->gpu.span - s->dec.offset), s->frames, 0};
    // ARL MOCS 5 is uncached system memory. See Mesa isl_device_setup_mocs.
    struct GFX125_MEMORYADDRESSATTRIBUTES sysmem = {.MOCS = 5 << 1};
    EMIT(MI_FLUSH_DW, f, f.DWordLength = 2; f.VideoPipelineCacheInvalidate = 1);

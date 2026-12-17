@@ -26,7 +26,15 @@
 // One resident allocation: batch and completion marker, four row stores,
 // a bounded slice buffer and direct-MV storage. Pictures use separate GEM objects.
 enum { VIDEO_MARKER = 16384, VIDEO_WORDS = VIDEO_MARKER / 4 - 16, UNIT = 65536, INPUT = 5 * UNIT, POOL = INPUT + 32 * UNIT, MAX_SURFACES = 32 };
+// A VA display owns this group under its session mutex. Its contexts
+// share a device address space, never a command buffer or timeline.
+struct device_group {
+   unsigned refs;
+   struct d3dkmthandle adapter, dev;
+   const struct gpup_backend *hw;
+};
 struct gpu {
+   struct device_group *group;
    bool failed, pending, can_query_state;
    const struct gpup_backend *hw;
    enum gpup_engine purpose;
@@ -110,12 +118,13 @@ static int shutdown_hw(struct gpu *g) {
       if (GPUP_CALL(g->fd, DESTROYSYNCHRONIZATIONOBJECT, &df) < 0)
          rc = -1;
    }
-   if (g->dev.v) {
+   bool last=!g->group || !--g->group->refs;
+   if (last && g->dev.v) {
       struct d3dkmt_destroydevice dd = {g->dev};
       if (GPUP_CALL(g->fd, DESTROYDEVICE, &dd) < 0)
          rc = -1;
    }
-   if (g->adapter.v) {
+   if (last && g->adapter.v) {
       struct d3dkmt_closeadapter ca = {g->adapter};
       if (GPUP_CALL(g->fd, CLOSEADAPTER, &ca) < 0)
          rc = -1;
@@ -212,7 +221,8 @@ static inline int bind_gem(struct gpu *g, uint32_t handle, uint64_t addr,
    return 0;
 }
 
-static int init_hw(struct gpu *g, int render_fd, uint32_t span, enum gpup_engine purpose) {
+static int init_queue(struct gpu *g, int render_fd, uint32_t span, enum gpup_engine purpose,
+                      struct device_group *group) {
    if ((unsigned)purpose >= GPUP_ENGINE_COUNT || !span || span % UNIT) return -1;
    g->purpose = purpose;
    struct gpup_info info = {0};
@@ -228,11 +238,20 @@ static int init_hw(struct gpu *g, int render_fd, uint32_t span, enum gpup_engine
    int fd = g->fd = fcntl(render_fd, F_DUPFD_CLOEXEC, 0);
    if (fd < 0)
       return -1;
-   g->hw = open_backend(fd, &g->adapter);
-   if (!g->hw) goto fail;
-   struct d3dkmt_createdevice dev = {.adapter = g->adapter};
-   DX(CREATEDEVICE, dev);
-   g->dev = dev.device;
+   if (group && group->refs) {
+      g->adapter=group->adapter;
+      g->dev=group->dev;
+      g->hw=group->hw;
+   } else {
+      g->hw = open_backend(fd, &g->adapter);
+      if (!g->hw) goto fail;
+      struct d3dkmt_createdevice dev = {.adapter = g->adapter};
+      DX(CREATEDEVICE, dev);
+      g->dev = dev.device;
+      if (group) *group=(struct device_group){0,g->adapter,g->dev,g->hw};
+   }
+   g->group=group;
+   if (group) group->refs++;
    if (create_queue(g, purpose, &g->context, &g->node)) goto fail;
    g->fence.device = g->dev;
    g->fence.info.type = _D3DDDI_MONITORED_FENCE;
@@ -269,6 +288,10 @@ fail:
    return -1;
 }
 
+static inline int init_hw(struct gpu *g, int render_fd, uint32_t span, enum gpup_engine purpose) {
+   return init_queue(g,render_fd,span,purpose,NULL);
+}
+
 // Both Mesa and the native builders submit to the context they created.
 // Mesa supplies the flush itself and waits synchronously outside this helper.
 static inline int submit_batch(struct gpu *g, struct d3dkmthandle ctx, unsigned node,
@@ -289,22 +312,32 @@ static inline unsigned marker_offset(const struct gpu *g) {
    return g->purpose == GPUP_RENDER ? 4096 : VIDEO_MARKER;
 }
 
-static int submit_on(struct gpu *g, unsigned words, enum gpup_engine purpose) {
+// Slots share a single ordered context and timeline. Each live slot
+// owns its batch, marker and CPU-written data until that value retires.
+static int submit_slot(struct gpu *g, unsigned words, enum gpup_engine purpose,
+                       unsigned offset, unsigned ahead) {
    bool blt = purpose == GPUP_COPY && g->purpose == GPUP_RENDER;
-   if (g->failed || g->pending || (!blt && g->purpose != purpose) || (blt && !g->blt.v))
+   if (offset % UNIT || offset >= g->span || (ahead && purpose != GPUP_DECODE && purpose != GPUP_ENCODE) ||
+       g->failed || g->pending != !!ahead || (!blt && g->purpose != purpose) || (blt && !g->blt.v))
       return -1;
    if (words > (g->purpose == GPUP_RENDER ? 1000 : VIDEO_WORDS)) return -1;
    unsigned node = blt ? g->blt_node : g->node;
-   unsigned bytes = g->hw->finish(g->mem, words, node, marker_offset(g), g->done + 1);
+   uint64_t value = g->done + ahead + 1;
+   uint8_t *batch = g->mem + offset;
+   unsigned bytes = g->hw->finish(batch, words, node, marker_offset(g), value);
    if (!bytes || bytes >= marker_offset(g)) return -1;
    if (submit_batch(g, blt ? g->blt : g->context, node,
-                    (uintptr_t)g->mem, bytes, g->done + 1) < 0) {
+                    (uintptr_t)batch, bytes, value) < 0) {
       perror("submit");
       return fail_hw(g);
    }
    g->pending_node = node;
    g->pending = true;
    return 0;
+}
+
+static int submit_on(struct gpu *g, unsigned words, enum gpup_engine purpose) {
+   return submit_slot(g, words, purpose, 0, 0);
 }
 
 static int submit_hw(struct gpu *g, unsigned words) {
@@ -336,8 +369,8 @@ static void report_device_state(struct gpu *g) {
 }
 
 // The queue owns the batch and all its references until this fence passes.
-static int complete_hw(struct gpu *g) {
-   if (!g->pending || g->failed)
+static int complete_slot(struct gpu *g, unsigned offset, bool more) {
+   if (!g->pending || g->failed || offset % UNIT || offset >= g->span)
       return -1;
    uint64_t value = g->done + 1;
    if (!wait_for(g->fence.info.monitored_fence.fence_cpu_virtual_address, value)) {
@@ -349,8 +382,8 @@ static int complete_hw(struct gpu *g) {
       return fail_hw(g);
    }
    __sync_synchronize();
-   volatile uint32_t *r = (void *)(g->mem + marker_offset(g));
-   g->pending = false;
+   volatile uint32_t *r = (void *)(g->mem + offset + marker_offset(g));
+   g->pending = more;
    if (!g->hw->completed(r, value)) {
       fprintf(stderr, "native-video marker mismatch node=%u expected=%u observed=%u\n",
               g->pending_node, (unsigned)value, r[0]);
@@ -358,6 +391,10 @@ static int complete_hw(struct gpu *g) {
    }
    g->done = value;
    return 0;
+}
+
+static int complete_hw(struct gpu *g) {
+   return complete_slot(g, 0, false);
 }
 
 static int run_hw(struct gpu *g, unsigned words) {

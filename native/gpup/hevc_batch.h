@@ -14,8 +14,8 @@ static unsigned hevc_batch(struct gpup_encoder *e, uintptr_t input, const struct
    unsigned w=r->seq.pic_width_in_luma_samples, h=r->seq.pic_height_in_luma_samples;
    if (h==64) h=72; // Avoid single-row VDEnc stalls, see extend_sps().
    unsigned depth=r->seq.seq_fields.bits.bit_depth_luma_minus8;
-   uint32_t *storage=(void *)e->gpu.mem;
-   struct bounds bounds={(uintptr_t)storage,e->gpu.span,NULL,input};
+   uint32_t *storage=(void *)enc_batch_mem(e);
+   struct bounds bounds=enc_bounds(e,input);
    uint32_t *dw=hcp_enc_begin(e,input,w,h,depth,ENC_HEVC);
    EMIT(VDENC_CMD1, c, hevc_costs(&c,e->qp,key));
    EMIT(HCP_PIC_STATE, p,

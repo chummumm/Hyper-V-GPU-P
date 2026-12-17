@@ -102,7 +102,8 @@ static Status hevc_end(V c, struct session *s) {
    if (!s->enc.hw) {
       const struct drm_state *drm=c->drm_state;
       REQ(drm && drm->fd>=0);
-      s->enc.hw=open_encoder(drm->fd,s->enc.width,extend?72:s->enc.height,qp,120,ENC_HEVC,s->enc.tenbit);
+      s->enc.hw=open_encoder_layout(drm->fd,s->enc.width,extend?72:s->enc.height,qp,120,
+                                    ENC_HEVC,s->enc.tenbit,s);
       REQ(s->enc.hw);
    }
    struct gpup_encoder *e=s->enc.hw;
@@ -117,7 +118,7 @@ static Status hevc_end(V c, struct session *s) {
       if (visible.width>w) visible.width=w;
       REQ(w-visible.width<8 && visible.height==h);
       if (!e->pad_hw) {
-         e->pad_hw=gpup_scale_open(((const struct drm_state *)c->drm_state)->fd);
+         e->pad_hw=gpup_scale_open(((const struct drm_state *)c->drm_state)->fd,NULL);
          REQ(e->pad_hw);
       }
       if (!e->padded.size)
@@ -129,37 +130,16 @@ static Status hevc_end(V c, struct session *s) {
       layout=&larger.layout;
    }
    REQ(!e->gpu.failed && f->size==e->surface && layout->pitch==e->pitch && layout->uv==e->uv*e->pitch);
-   struct gpup_frame *input=get_image(&e->gpu,&e->cache,f->prime,f->size);
+   const struct gpup_frame *input=encoder_source(e,f,f->prime,f->size);
    REQ(input);
    if (key) e->frame=0;
    e->qp=qp;
-   *(uint32_t *)(e->gpu.mem+ENC_COUNT)=0;
+   struct encode_job *job=prepare_packet(s,key,qp);
+   job->prefix_len=r->prefix_len;
+   memcpy(job->prefix,r->prefix,r->prefix_len);
+   *(uint32_t *)(enc_batch_mem(e)+ENC_COUNT)=0;
    unsigned words=hevc_batch(e,input->addr,r);
-   REQ(words && !submit_hw(&e->gpu,words));
-   return 0;
-}
-
-static Status hevc_result(struct session *s, struct buffer *out) {
-   struct gpup_encoder *e=s->enc.hw;
-   struct hevc_request *r=&s->enc.req;
-   VAEncPictureParameterBufferHEVC *p=&r->pic;
-   unsigned n=*(uint32_t *)(e->gpu.mem+ENC_COUNT), qp=e->qp;
-   bool key=p->pic_fields.bits.idr_pic_flag;
-   uint8_t *bytes=e->gpu.mem+e->gpu.span-ENC_OUTPUT;
-   if (n<6 || n>ENC_OUTPUT-UNIT || memcmp(bytes,"\0\0\0\1",4)) {
-      fprintf(stderr,"HEVC VDEnc invalid n=%u prefix=%02x%02x%02x%02x\n",n,bytes[0],bytes[1],bytes[2],bytes[3]);
-      e->gpu.failed=true;
-      return VA_STATUS_ERROR_OPERATION_FAILED;
-   }
-   VACodedBufferSegment *segment=(void *)out->data;
-   if (n+r->prefix_len>out->bytes-sizeof *segment) {
-      e->gpu.failed=true;
-      return VA_STATUS_ERROR_NOT_ENOUGH_BUFFER;
-   }
-   *segment=(VACodedBufferSegment){.size=n+r->prefix_len,.buf=segment+1,.status=qp};
-   memcpy(segment->buf,r->prefix,r->prefix_len);
-   memcpy((uint8_t *)segment->buf+r->prefix_len,bytes,n);
-   rate_finish(&s->enc.rate,qp,key,segment,out->bytes-sizeof *segment);
+   REQ(words && !submit_slot(&e->gpu,words,GPUP_ENCODE,e->batch_offset,e->ahead));
    e->frame++;
    s->enc.previous=p->decoded_curr_pic.picture_id;
    s->enc.count++;

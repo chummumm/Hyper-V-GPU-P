@@ -69,6 +69,8 @@ struct active_config {
 };
 struct session {
    const struct video_ops *video;
+   struct device_group group;
+   struct device_group *shared;
    struct active_config configs[CONFIG_SLOTS];
    struct gpu gpu;
    struct gpup_frame frames[VA_SLOTS + 1];
@@ -93,7 +95,12 @@ struct session {
    unsigned par, iq, ns, nd, sl[MAX_SLICES], input[MAX_SLICES], slices;
    bool ready, tenbit;
    unsigned codec, frame_width, frame_height;
-   VASurfaceID dec_output;
+   struct {
+      struct decode_job { VASurfaceID output; uint32_t reads; } jobs[4];
+      unsigned head, count, depth, offset;
+      uint32_t reads;
+   } dec;
+   unsigned decode_peak, decode_busy, encode_peak, encode_busy, caption_hits;
    VADecPictureParameterBufferVP9 vp9_picture;
    bool serial_video, trace_pipeline;
    unsigned deferred[3], pairs, triples;
@@ -105,8 +112,16 @@ struct session {
    struct {
       const struct encoder_ops *ops;
       struct gpup_encoder *hw;
-      VASurfaceID input, previous, pending_input;
-      VABufferID pending_buffer;
+      VASurfaceID input, previous;
+      struct encode_job {
+         VABufferID output;
+         VASurfaceID input;
+         unsigned prefix_len, qp;
+         bool key;
+         uint8_t prefix[4096];
+      } jobs[2];
+      unsigned head, queued;
+      bool dual;
       bool external, combined;
       unsigned width, height, count, keys, crop_right;
       bool active, have_picture, have_slice, hevc, av1, vp9, tenbit;
@@ -132,6 +147,9 @@ struct session {
 };
 // Only the active decoder owns these addresses and prediction data.
 // Frames retained after context teardown remain usable by VA consumers.
+// Only bitstreams, batches and row storage are per-slot. The common
+// prediction pool follows the last slot and stays indexed by picture ID.
+static uint8_t *decode_batch(struct session *s) { return s->gpu.mem + s->dec.offset; }
 static bool decode_reference(const struct session *s, unsigned id) {
    return id && id <= MAX_SURFACES && id != s->target && s->valid[id] &&
           !s->scaled[id] && s->frames[id].alloc.v;
@@ -438,21 +456,27 @@ static Status finish_encode(V c, struct session *s) {
    VABufferID id = s->enc.ops->output(s, &key);
    REQ(id && id < SLOTS && s->b[id].data && s->b[id].type == VAEncCodedBufferType &&
        s->b[id].bytes >= sizeof(VACodedBufferSegment));
+   REQ(!encoder_dependency(s,id,false) && s->enc.queued<(s->enc.dual ? 2u : 1u));
    s->b[id].error = 0;
    memset(s->b[id].data, 0, sizeof(VACodedBufferSegment));
    struct gpup_encoder *e = s->enc.hw;
    if (e && (e->gpu.failed || (e->pad_hw && e->pad_hw->failed))) {
+      retire_encodes(s,s->enc.queued,VA_TIMEOUT_INFINITE);
       s->enc.hw = NULL;
+      s->enc.head=0;
       s->enc.previous = VA_INVALID_ID;
       if (s->video->close_encoder(e)) return VA_STATUS_ERROR_OPERATION_FAILED;
    }
    if (!s->enc.hw && !key) return VA_STATUS_ERROR_OPERATION_FAILED;
    Status rc = s->enc.ops->submit(c, s);
    if (!rc) {
-      s->enc.pending_input=s->enc.input;
-      s->enc.pending_buffer=id;
+      struct encode_job *j=&s->enc.jobs[enc_slot(s)];
+      j->input=s->enc.input;
+      j->output=id;
+      s->enc.queued++;
+      if (s->enc.queued>s->encode_peak) s->encode_peak=s->enc.queued;
       if (s->serial_video || !private_picture(s,s->enc.input))
-         rc=retire_encode(s,VA_TIMEOUT_INFINITE);
+         rc=retire_encodes(s,s->enc.queued,VA_TIMEOUT_INFINITE);
       else
          record_submission(s,2);
    }
@@ -460,6 +484,7 @@ static Status finish_encode(V c, struct session *s) {
    e = s->enc.hw;
    if (rc && e && (e->gpu.failed || (e->pad_hw && e->pad_hw->failed))) {
       s->enc.previous = VA_INVALID_ID;
+      retire_encodes(s,s->enc.queued,VA_TIMEOUT_INFINITE);
       if (rc == VA_STATUS_ERROR_INVALID_PARAMETER) rc = VA_STATUS_ERROR_OPERATION_FAILED;
    }
    return rc;
@@ -598,14 +623,8 @@ static Status drop_locked(struct session *s, VASurfaceID *ids, int n) {
 static Status drop_surfaces(V c, VASurfaceID *ids, int n) {
    SESSION;
    pthread_mutex_lock(&s->lock);
-   // A pending decode can still reference a different frame in its DPB.
    Status pending=0;
    for (int i=0;i<n;i++) {
-      if (s->dec_output && ids[i] && ids[i]<=MAX_SURFACES && !s->scaled[ids[i]] &&
-          s->frames[ids[i]].alloc.v) {
-         Status r=retire_decode(s,VA_TIMEOUT_INFINITE);
-         if (!pending) pending=r;
-      }
       Status r=ready_picture(s,ids[i],true,VA_TIMEOUT_INFINITE);
       if (!pending) pending=r;
    }
@@ -642,7 +661,7 @@ static Status create_locked(V c, const struct active_config *cfg, int w, int h, 
       REQ(drm && drm->fd >= 0);
       for (unsigned i = 0; i < VPP_COUNT; i++) {
          if (s->vpp[i].hw) continue;
-         s->vpp[i].hw = s->video->open_scale(drm->fd);
+         s->vpp[i].hw = s->video->open_scale(drm->fd,s->shared);
          REQ(s->vpp[i].hw);
          *ctx = SCALE_CTX + i;
          return 0;
@@ -673,6 +692,11 @@ static Status create_locked(V c, const struct active_config *cfg, int w, int h, 
       s->enc.width = align_to(w, 16);
       s->enc.crop_right = (s->enc.width - w) / 2;
       s->enc.height = h;
+      // Software rate feedback and the 64-row padding pass depend on
+      // the previous result. Never speculate past either one.
+      const char *depth=getenv("GPUP_ENCODE_DEPTH");
+      s->enc.dual=!s->serial_video && !s->enc.rate.active && !s->enc.av1 && !s->enc.vp9 &&
+                  (!s->enc.hevc || h!=64) && (!depth || strcmp(depth,"1"));
       *ctx = ENCODE_CTX;
       return 0;
    }
@@ -703,7 +727,16 @@ static Status create_locked(V c, const struct active_config *cfg, int w, int h, 
    }
    // Keep decode on VCS2 and encode on VIDEO. Only fall back during
    // creation, never replay a failed submission on another queue.
-   REQ(drm && drm->fd >= 0 && !init_hw(&s->gpu, drm->fd, POOL + extra, GPUP_DECODE));
+   memset(&s->dec,0,sizeof s->dec);
+   // VP9 consumes probability state on the CPU. AV1 currently uses a
+   // separate CDF layout. Both retain their single-slot path.
+   unsigned depth=1;
+   if (!s->serial_video && (s->codec==AVC_CONFIG || s->codec==HEVC_CONFIG)) {
+      const char *limit=getenv("GPUP_DECODE_DEPTH");
+      depth=limit && !strcmp(limit,"1") ? 1 : limit && !strcmp(limit,"2") ? 2 : 4;
+   }
+   s->dec.depth=depth;
+   REQ(drm && drm->fd >= 0 && !init_queue(&s->gpu,drm->fd,depth*POOL+extra,GPUP_DECODE,s->shared));
    *ctx = 1;
    return 0;
 }
@@ -812,7 +845,7 @@ static Status drop_buffer(V c, VABufferID id) {
    SESSION;
    REQ(id && id < SLOTS);
    pthread_mutex_lock(&s->lock);
-   Status rc = id == s->enc.pending_buffer ? retire_encode(s, VA_TIMEOUT_INFINITE) : 0;
+   Status rc=retire_encodes(s,encoder_dependency(s,id,false),VA_TIMEOUT_INFINITE);
    uint8_t *payload = s->b[id].data;
    s->b[id] = (struct buffer){0};
    pthread_mutex_unlock(&s->lock);
@@ -824,7 +857,8 @@ static Status map(V c, VABufferID id, void **ptr) {
    REQ(id && id < SLOTS + DOWNLOADS);
    if (id < SLOTS && s->b[id].type == VAEncCodedBufferType) {
       pthread_mutex_lock(&s->lock);
-      Status rc = id == s->enc.pending_buffer ? retire_encode(s, VA_TIMEOUT_INFINITE) : s->b[id].error;
+      Status rc=retire_encodes(s,encoder_dependency(s,id,false),VA_TIMEOUT_INFINITE);
+      if (!rc) rc=s->b[id].error;
       pthread_mutex_unlock(&s->lock);
       if (rc) return rc;
    }
@@ -838,8 +872,10 @@ static Status begin_locked(V c, VAContextID ctx, VASurfaceID id) {
    // Reusing the same command storage needs completion. A different
    // engine can continue unless it reads or overwrites a busy picture.
    Status pending=0;
-   if (ctx==ENCODE_CTX) pending=retire_encode(s,VA_TIMEOUT_INFINITE);
-   else if (ctx==1) pending=retire_decode(s,VA_TIMEOUT_INFINITE);
+   if (ctx==ENCODE_CTX && s->enc.queued==(s->enc.dual ? 2u : 1u))
+      pending=retire_encodes(s,1,VA_TIMEOUT_INFINITE);
+   else if (ctx==1 && s->dec.count && s->dec.count==s->dec.depth)
+      pending=retire_decodes(s,1,VA_TIMEOUT_INFINITE);
    else if (ctx>=SCALE_CTX && ctx<SCALE_CTX+VPP_COUNT)
       pending=retire_scale(s,&s->vpp[ctx-SCALE_CTX],VA_TIMEOUT_INFINITE);
    if (pending) return pending;
@@ -907,6 +943,8 @@ static Status begin_locked(V c, VAContextID ctx, VASurfaceID id) {
    int backing=s->destinations[id].tiled ? s->destinations[id].fd : -1;
    if (bind_picture(&s->gpu,&s->frames[id],s->surface,backing))
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
+   s->dec.offset=((s->dec.head+s->dec.count)%s->dec.depth)*POOL;
+   s->dec.reads=0;
    s->target = id;
    s->ready = false;
    s->valid[id] = false;
@@ -987,7 +1025,10 @@ static Status end_locked(V c, VAContextID id) {
    REQ(s->b[s->par].data && s->b[s->sl[0]].data);
    unsigned type;
    Status status = s->video->submit_decode(s, &type);
-   if (status) return status;
+   if (status) {
+      if (s->gpu.failed) retire_decodes(s,s->dec.count,VA_TIMEOUT_INFINITE);
+      return status;
+   }
    if (s->codec == VP9_CONFIG || s->codec == VP9_10_CONFIG) {
       const VADecPictureParameterBufferVP9 *vp = (void *)s->b[s->par].data;
       s->vp9_picture=*vp;
@@ -998,9 +1039,11 @@ static Status end_locked(V c, VAContextID id) {
       s->frame_width = av->frame_width_minus1 + 1u;
       s->frame_height = av->frame_height_minus1 + 1u;
    }
-   s->dec_output=s->target;
+   s->dec.jobs[s->dec.offset/POOL]=(struct decode_job){s->target,s->dec.reads};
+   s->dec.count++;
+   if (s->dec.count>s->decode_peak) s->decode_peak=s->dec.count;
    if (s->serial_video || !private_picture(s,s->target)) {
-      Status rc=retire_decode(s,VA_TIMEOUT_INFINITE);
+      Status rc=retire_decodes(s,s->dec.count,VA_TIMEOUT_INFINITE);
       if (!rc) rc=finish_target(c,s->target);
       if (rc) return rc;
    } else {
@@ -1210,6 +1253,12 @@ static Status put_image_locked(V c, VASurfaceID id, VAImageID image, int x, int 
    unsigned pitch = w * 4, first = 0, end = h;
    while (first < end && blank_row(data + first*pitch, pitch)) first++;
    while (end > first && blank_row(data + (end-1)*pitch, pitch)) end--;
+   if (a->serial && a->first==first && a->end==end &&
+       !memcmp(a->pixels + first*pitch, data + first*pitch, (end-first)*pitch)) {
+      s->caption_hits++;
+      s->valid[id]=true;
+      return 0;
+   }
    a->first = first;
    a->end = end;
    if (first < end)
@@ -1382,6 +1431,11 @@ int gpup_va_compute(VADisplay display,VASurfaceID src,int a,VASurfaceID dst,int 
 static Status terminate(V c) {
    SESSION;
    if (s->trace_pipeline)
+      fprintf(stderr,"native-VA encode depth=%u concurrent=%u caption_hits=%u\n",
+              s->encode_peak,s->encode_busy,s->caption_hits);
+   if (s->trace_pipeline)
+      fprintf(stderr,"native-VA decode depth=%u concurrent=%u\n",s->decode_peak,s->decode_busy);
+   if (s->trace_pipeline)
       fprintf(stderr,"native-VA pipeline decode=%u vpp=%u encode=%u paired=%u triple=%u\n",
               s->deferred[0],s->deferred[1],s->deferred[2],s->pairs,s->triples);
    if (s->uploads) fprintf(stderr,"native-VA uploads=%u ve=%u\n",s->uploads,s->gpu_uploads);
@@ -1425,6 +1479,7 @@ VAStatus __vaDriverInit_1_22(V c) {
    }
    for (unsigned i=1;i<=MAX_SURFACES;i++) s->destinations[i].fd=-1;
    s->video = video;
+   s->shared=getenv("GPUP_SEPARATE_DEVICES") ? NULL : &s->group;
    s->serial_video = getenv("GPUP_SERIAL_VIDEO") != NULL;
    s->trace_pipeline = getenv("GPUP_TRACE_PIPELINE") != NULL;
    atomic_init(&s->images, 0);

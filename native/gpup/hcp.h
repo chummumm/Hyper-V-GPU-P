@@ -7,10 +7,10 @@ enum { HCP_SCRATCH = 4 * UNIT, HCP_AUX = 9 * HCP_SCRATCH };
 static unsigned hcp_setup(struct session *s, const uint8_t *ids, unsigned refs,
                           uintptr_t scratch, uintptr_t prob, uintptr_t mv, uintptr_t prev) {
    bool vp9 = prob != 0;
-   uintptr_t base = (uintptr_t)s->gpu.mem;
+   uintptr_t base = (uintptr_t)decode_batch(s);
 
-   uint32_t *storage = (void *)s->gpu.mem, *dw = storage;
-   struct bounds bounds = {base, s->gpu.span, s->frames, 0};
+   uint32_t *storage = (void *)decode_batch(s), *dw = storage;
+   struct bounds bounds = {base, (s->gpu.span - s->dec.offset), s->frames, 0};
    struct GFX125_MEMORYADDRESSATTRIBUTES sys = {.MOCS = 5 << 1};
    struct GFX125_MEMORYADDRESSATTRIBUTES tile = {.MOCS = 5 << 1, .TiledResourceMode = TRMODE_TILEF};
    EMIT(MI_FLUSH_DW, flush, flush.VideoPipelineCacheInvalidate = 1);
@@ -180,14 +180,14 @@ static unsigned hevc_decode(struct session *s, const VAPictureParameterBufferHEV
          collocated = slot[sl->RefPicList[list][sl->collocated_ref_idx]];
       }
       info[n] = (struct slice_info){total, data->bytes, collocated, low_delay, weighted};
-      memcpy(s->gpu.mem + INPUT + total, data->data, data->bytes);
+      memcpy(decode_batch(s) + INPUT + total, data->data, data->bytes);
       total += data->bytes;
    }
-   memset(s->gpu.mem + INPUT + total, 0, 4096);
-   uintptr_t base = (uintptr_t)s->gpu.mem;
-   uint32_t *storage = (void *)s->gpu.mem;
-   struct bounds bounds = {base, s->gpu.span, s->frames, 0};
-   uint32_t *dw = storage + hcp_setup(s, ids, refs, base + s->gpu.span - HCP_AUX, 0, 0, 0);
+   memset(decode_batch(s) + INPUT + total, 0, 4096);
+   uintptr_t base = (uintptr_t)decode_batch(s);
+   uint32_t *storage = (void *)decode_batch(s);
+   struct bounds bounds = {base, (s->gpu.span - s->dec.offset), s->frames, 0};
+   uint32_t *dw = storage + hcp_setup(s, ids, refs, base + (s->gpu.span - s->dec.offset) - HCP_AUX, 0, 0, 0);
    for (unsigned size = 0; size < 4; size++)
       for (unsigned pred = 0; pred < 2; pred++)
          for (unsigned color = 0; color < (size == 3 ? 1u : 3u); color++) {

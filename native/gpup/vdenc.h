@@ -13,6 +13,8 @@ struct gpup_encoder {
    unsigned ds8_pitch, ds8_size;
    unsigned qp, gop, frame, idr, crop_right;
    bool bt709, linear_input;
+   unsigned resident_inputs;
+   unsigned batch_offset, scratch_offset, source_size, ahead;
    unsigned fps_num, fps_den;
    const struct avc_request *avc;
    struct import_cache cache;
@@ -110,15 +112,52 @@ static struct rbsp slice_bits(const struct gpup_encoder *e, unsigned index) {
    return slice;
 }
 
+// Only the CPU upload API needs a source plane. VA binds a PRIME
+// input directly. Spend that space on the second packet instead.
+// All GPU-only scratch and reconstruction surfaces are ordered by the
+// same engine context, even across IDR and command-slot wraparound.
+enum { ENC_SLOT = 2*UNIT };
+static uint8_t *enc_batch_mem(struct gpup_encoder *e) {
+   return e->gpu.mem+e->batch_offset;
+}
+static uint8_t *enc_packet(struct gpup_encoder *e, unsigned slot) {
+   return e->gpu.mem+e->gpu.span-(1+slot)*ENC_OUTPUT;
+}
+static struct bounds enc_bounds(struct gpup_encoder *e, uintptr_t input) {
+   return (struct bounds){(uintptr_t)enc_batch_mem(e),e->gpu.span-e->batch_offset,NULL,input};
+}
+static const struct gpup_frame *encoder_source(struct gpup_encoder *e, const struct gpup_frame *f,
+                                                int fd, unsigned bytes) {
+   if (fd>=0 && fd==f->prime && bytes==f->size && local_picture(&e->gpu,f)) {
+      e->resident_inputs++;
+      return f;
+   }
+   return get_image(&e->gpu,&e->cache,fd,bytes);
+}
+static unsigned enc_slot(struct session *s) {
+   return s->enc.dual ? (s->enc.head+s->enc.queued)&1 : 0;
+}
+static struct encode_job *prepare_packet(struct session *s, bool key, unsigned qp) {
+   struct gpup_encoder *e=s->enc.hw;
+   unsigned slot=enc_slot(s);
+   struct encode_job *j=&s->enc.jobs[slot];
+   j->key=key;
+   j->qp=qp;
+   j->prefix_len=0;
+   e->batch_offset=slot*ENC_SLOT;
+   e->ahead=s->enc.queued;
+   return j;
+}
+
 static unsigned encode_batch(struct gpup_encoder *e, uintptr_t input) {
    struct gpu *g=&e->gpu;
    unsigned index=e->frame%e->gop, slot=e->frame&1;
    unsigned mbw=e->w/16, mbh=(e->h+15)/16;
-   uintptr_t base=(uintptr_t)g->mem, dpb=base+ENC_SOURCE+e->surface;
+   uintptr_t base=(uintptr_t)g->mem+e->scratch_offset, dpb=base+ENC_SOURCE+e->source_size;
    uintptr_t ds=dpb+2*e->surface, mv=ds+2*e->ds_size;
-   uintptr_t output=base+g->span-ENC_OUTPUT;
-   uint32_t *storage=(void *)g->mem, *dw=storage;
-   struct bounds bounds={base,g->span,NULL,input};
+   uintptr_t output=(uintptr_t)enc_packet(e,e->batch_offset/ENC_SLOT);
+   uint32_t *storage=(void *)enc_batch_mem(e), *dw=storage;
+   struct bounds bounds=enc_bounds(e,input);
    struct GFX125_MEMORYADDRESSATTRIBUTES sys={.MOCS=10};
    struct GFX125_VDENC_SURFACE_CONTROL_BITS attr={.MOCS=10};
    EMIT(MI_FLUSH_DW, flush, flush.VideoPipelineCacheInvalidate=1);
@@ -294,7 +333,7 @@ static unsigned encode_batch(struct gpup_encoder *e, uintptr_t input) {
    EMIT(MI_FLUSH_DW, flush, flush.VideoPipelineCacheInvalidate=1);
    // MFC_BITSTREAM_BYTECOUNT_FRAME, relative to this video engine.
    EMIT(MI_STORE_REGISTER_MEM, r, r.RegisterAddress=0x08a0; r.AddCSMMIOStartOffset=1;
-        r.MemoryAddress=base+ENC_COUNT);
+        r.MemoryAddress=bounds.base+ENC_COUNT);
    return dw-storage;
 }
 
@@ -326,7 +365,9 @@ static unsigned encoder_layout(struct gpup_encoder *e, enum enc_codec codec, boo
    return span;
 }
 
-static struct gpup_encoder *open_encoder(int fd, unsigned w, unsigned h, unsigned qp, unsigned gop, enum enc_codec codec, bool tenbit) {
+static struct gpup_encoder *open_encoder_layout(int fd, unsigned w, unsigned h, unsigned qp,
+                                                unsigned gop, enum enc_codec codec, bool tenbit,
+                                                const struct session *session) {
    if (w<128 || w>3840 || w%16 || h<64 || h>2160 || h%2 || qp<10 || qp>51 || !gop || gop>120)
       return NULL;
    struct gpup_encoder *e=calloc(1,sizeof *e);
@@ -335,8 +376,21 @@ static struct gpup_encoder *open_encoder(int fd, unsigned w, unsigned h, unsigne
    e->cache.limit = MAX_SURFACES;
    e->w=w; e->h=h; e->qp=qp; e->gop=gop;
    unsigned span=encoder_layout(e,codec,tenbit);
-   if (init_hw(&e->gpu,fd,span,GPUP_ENCODE)) { free(e); return NULL; }
+   // AV1 needs its post-CDEF image even with a resident input.
+   bool imported=session && (codec==ENC_AVC || codec==ENC_HEVC);
+   e->source_size=imported ? 0 : e->surface;
+   if (imported) span-=e->surface;
+   if (session && session->enc.dual) {
+      e->scratch_offset=ENC_SLOT;
+      span+=ENC_SLOT+ENC_OUTPUT;
+   }
+   if (init_queue(&e->gpu,fd,span,GPUP_ENCODE,session ? session->shared : NULL)) { free(e); return NULL; }
    return e;
+}
+
+static struct gpup_encoder *open_encoder(int fd, unsigned w, unsigned h, unsigned qp, unsigned gop,
+                                         enum enc_codec codec, bool tenbit) {
+   return open_encoder_layout(fd,w,h,qp,gop,codec,tenbit,NULL);
 }
 
 struct gpup_encoder *gpup_encode_open(int fd, unsigned w, unsigned h, unsigned qp, unsigned gop) {
@@ -351,9 +405,9 @@ int gpup_encode_framerate(struct gpup_encoder *e, unsigned num, unsigned den) {
 }
 
 static int avc_submit(struct gpup_encoder *e, uintptr_t src) {
-   *(uint32_t *)(e->gpu.mem+ENC_COUNT)=0;
+   *(uint32_t *)(enc_batch_mem(e)+ENC_COUNT)=0;
    unsigned words=encode_batch(e,src);
-   return words ? submit_hw(&e->gpu,words) : -1;
+   return words ? submit_slot(&e->gpu,words,GPUP_ENCODE,e->batch_offset,e->ahead) : -1;
 }
 
 static int avc_bytes(struct gpup_encoder *e, const uint8_t **out) {
@@ -409,10 +463,10 @@ int gpup_encode_close(struct gpup_encoder *e) {
       rc |= release_frame(e->pad_hw, &e->padded);
       rc |= gpup_3d_close(e->pad_hw);
    }
-   if (e->cache.imports)
-      fprintf(stderr, "VDEnc imports=%llu hits=%llu evictions=%llu\n",
+   if (e->cache.imports || e->resident_inputs)
+      fprintf(stderr, "VDEnc imports=%llu hits=%llu evictions=%llu resident=%u\n",
               (unsigned long long)e->cache.imports, (unsigned long long)e->cache.reuse,
-              (unsigned long long)e->cache.evictions);
+              (unsigned long long)e->cache.evictions,e->resident_inputs);
    rc |= shutdown_hw(&e->gpu);
    free(e);
    return rc;

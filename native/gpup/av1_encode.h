@@ -218,7 +218,7 @@ static Status av1_end(V c, struct session *s) {
       const struct drm_state *drm=c->drm_state;
       REQ(drm && drm->fd>=0);
       // HEVC and AV1 use the same 64x64 downsample and motion vector pools.
-      e=s->enc.hw=open_encoder(drm->fd,align_to(w,16),h,24,120,ENC_AV1,s->enc.tenbit);
+      e=s->enc.hw=open_encoder_layout(drm->fd,align_to(w,16),h,24,120,ENC_AV1,s->enc.tenbit,s);
       REQ(e);
    }
    const struct gpup_frame *f=&s->frames[s->enc.input];
@@ -226,7 +226,7 @@ static Status av1_end(V c, struct session *s) {
        layout->pitch==e->pitch && layout->uv==e->uv*e->pitch);
    int fd = s->enc.external ? s->destinations[s->enc.input].fd : f->prime;
    e->linear_input = s->enc.external && !s->destinations[s->enc.input].tiled;
-   struct gpup_frame *input=get_image(&e->gpu,&e->cache,fd,layout->size);
+   const struct gpup_frame *input=encoder_source(e,f,fd,layout->size);
    REQ(input);
    if (key) e->frame=0;
    // Dword 2 of the AVP tile record is its byte count, including inserted headers.

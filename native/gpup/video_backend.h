@@ -13,7 +13,7 @@ struct video_ops {
    int (*close_encoder)(struct gpup_encoder *);
    Status (*submit_decode)(struct session *, unsigned *);
    void (*finish_decode)(struct session *);
-   struct gpu *(*open_scale)(int);
+   struct gpu *(*open_scale)(int, struct device_group *);
    int (*scale)(struct gpu *, const struct gpup_frame *, bool, const struct video_view *,
                 uintptr_t, const struct video_view *, const struct video_plan *, const struct caption *);
    int (*finish_scale)(struct gpu *);
