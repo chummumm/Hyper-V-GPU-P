@@ -22,5 +22,5 @@ static int linear_copy(struct gpu *g, uintptr_t from, uintptr_t to, uint32_t siz
       from += rows * pitch;
       to += rows * pitch;
    }
-   return submit_on(g, n, 2) ? -1 : complete_hw(g);
+   return submit_on(g, n, GPUP_COPY) ? -1 : complete_hw(g);
 }

@@ -39,12 +39,12 @@ static int video_test(struct gpu *g, unsigned w, unsigned h, bool ten) {
 int main(void) {
    int fd=open("/dev/dri/renderD128",O_RDWR|O_CLOEXEC);
    struct gpu g={.fd=-1};
-   if (fd<0 || init_hw(&g,fd,4*UNIT,2)) return 1;
+   if (fd<0 || init_hw(&g,fd,4*UNIT,GPUP_COPY)) return 1;
    for (unsigned i=0;i<UNIT;i++) g.mem[UNIT+i]=(i*37+i/256)%251;
    if (linear_copy(&g,(uintptr_t)g.mem+UNIT,(uintptr_t)g.mem+2*UNIT,UNIT) ||
        memcmp(g.mem+UNIT,g.mem+2*UNIT,UNIT) || shutdown_hw(&g)) return 2;
    puts("node=2 64 KiB linear copy exact");
-   if (init_hw(&g,fd,52*1024*1024,3)) return 3;
+   if (init_hw(&g,fd,52*1024*1024,GPUP_PROCESS)) return 3;
    unsigned sizes[][2]={{128,64},{854,480},{1920,1080},{3840,2160}};
    for (unsigned i=0;i<4;i++)
       for (unsigned j=0;j<2;j++)

@@ -60,7 +60,7 @@ static int pv_submit(struct iris_batch *b)
       if (!b->exec_count || !b->exec_bos[0]->pv_alloc || bytes > b->exec_bos[0]->size)
          rc = -EINVAL;
       else
-         rc = gpup_run_batch(bm->pv, b->i915.ctx_id, b->name == IRIS_BATCH_BLITTER ? 2 : 0,
+         rc = gpup_run_batch(bm->pv, b->i915.ctx_id, b->name == IRIS_BATCH_BLITTER ? GPUP_COPY : GPUP_RENDER,
                              b->exec_bos[0]->address, bytes);
    }
    if (!rc) {

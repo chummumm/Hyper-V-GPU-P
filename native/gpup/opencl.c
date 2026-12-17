@@ -42,6 +42,7 @@ struct _cl_platform_id { const cl_icd_dispatch *table; };
 struct _cl_device_id { const cl_icd_dispatch *table; };
 static struct _cl_platform_id platform = {&dispatch};
 static struct _cl_device_id device = {&dispatch};
+static _Atomic(const struct gpup_backend *) compute_hw;
 
 #define OBJECT const cl_icd_dispatch *table; atomic_uint refs
 struct _cl_context {
@@ -96,7 +97,7 @@ static cl_int info(size_t cap, void *out, size_t *len, const void *value, size_t
    if (len) *len = n;
    return CL_SUCCESS;
 }
-#define STRING(s) return info(cap, out, len, s, sizeof(s))
+#define STRING(s) return info(cap, out, len, s, strlen(s) + 1)
 #define VALUE(t,x) return info(cap, out, len, &(t){x}, sizeof(t))
 
 static cl_int platforms(cl_uint n, cl_platform_id *p, cl_uint *count) {
@@ -130,19 +131,24 @@ static cl_int devices(cl_platform_id p, cl_device_type type, cl_uint n, cl_devic
    int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
    struct gpu probe = {.fd = -1};
    if (fd < 0) return CL_DEVICE_NOT_FOUND;
-   int rc = init_hw(&probe, fd, UNIT, 5);
+   int rc = init_hw(&probe, fd, UNIT, GPUP_COMPUTE);
    close(fd);
-   if (rc || shutdown_hw(&probe)) return CL_DEVICE_NOT_FOUND;
+   const struct gpup_backend *hw = probe.hw;
+   if (rc || shutdown_hw(&probe) || !hw->compiler_device) return CL_DEVICE_NOT_FOUND;
+   const struct gpup_backend *expected = NULL;
+   if (!atomic_compare_exchange_strong(&compute_hw, &expected, hw) && expected != hw)
+      return CL_DEVICE_NOT_FOUND;
    if (d) *d = &device;
    if (count) *count = 1;
    return CL_SUCCESS;
 }
 static cl_int device_info(cl_device_id d, cl_device_info id, size_t cap, void *out, size_t *len) {
-   if (d != &device) return CL_INVALID_DEVICE;
+   const struct gpup_backend *hw = atomic_load(&compute_hw);
+   if (d != &device || !hw) return CL_INVALID_DEVICE;
    switch (id) {
-   case CL_DEVICE_NAME: STRING("Intel 7D67 GPU-P Compute");
-   case CL_DEVICE_VENDOR: STRING("Intel");
-   case CL_DEVICE_VENDOR_ID: VALUE(cl_uint, 0x8086);
+   case CL_DEVICE_NAME: STRING(hw->compute_name);
+   case CL_DEVICE_VENDOR: STRING(hw->vendor_name);
+   case CL_DEVICE_VENDOR_ID: VALUE(cl_uint, hw->vendor);
    case CL_DEVICE_PLATFORM: VALUE(cl_platform_id, &platform);
    case CL_DEVICE_TYPE: VALUE(cl_device_type, CL_DEVICE_TYPE_GPU);
    case CL_DEVICE_VERSION: STRING("OpenCL 3.0 GPU-P experimental subset");
@@ -220,13 +226,13 @@ static cl_context new_context(const cl_context_properties *props, cl_uint n, con
    ctx->table = &dispatch;
    atomic_init(&ctx->refs, 1);
    int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
-   if (fd < 0 || init_hw(&ctx->gpu, fd, KERNEL+JIT_CODE+UNIT, 5)) {
+   if (fd < 0 || init_hw(&ctx->gpu, fd, KERNEL+JIT_CODE+UNIT, GPUP_COMPUTE)) {
       if (fd >= 0) close(fd);
       free(ctx);
       return result(NULL, err, CL_DEVICE_NOT_AVAILABLE);
    }
    close(fd);
-   if (pthread_mutex_init(&ctx->lock, NULL)) {
+   if (ctx->gpu.hw != atomic_load(&compute_hw) || pthread_mutex_init(&ctx->lock, NULL)) {
       shutdown_hw(&ctx->gpu);
       free(ctx);
       return result(NULL, err, CL_OUT_OF_RESOURCES);

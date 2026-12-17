@@ -335,7 +335,7 @@ static struct gpup_encoder *open_encoder(int fd, unsigned w, unsigned h, unsigne
    e->cache.limit = MAX_SURFACES;
    e->w=w; e->h=h; e->qp=qp; e->gop=gop;
    unsigned span=encoder_layout(e,codec,tenbit);
-   if (init_hw(&e->gpu,fd,span,1)) { free(e); return NULL; }
+   if (init_hw(&e->gpu,fd,span,GPUP_ENCODE)) { free(e); return NULL; }
    return e;
 }
 

@@ -52,7 +52,7 @@ static bool jit_load(struct jit_module *m,const char *path,char *log) {
    close(fd);
    return ok ? ze_read(m,st.st_size,log) : jit_error(log,"Invalid compiler output size or read error");
 }
-static bool jit_compile(struct jit_module *m,const char *compiler,const char *src,size_t bytes,
+static bool jit_compile(struct jit_module *m,const char *compiler,const char *target,const char *src,size_t bytes,
                         const char *options,char *log) {
    const char *tmp=secure_getenv("TMPDIR"), *libs=secure_getenv("GPUP_OCLOC_LIBDIR");
    if (!tmp || !*tmp) tmp="/var/tmp";
@@ -88,7 +88,7 @@ static bool jit_compile(struct jit_module *m,const char *compiler,const char *sr
    snprintf(ld,sizeof ld,"LD_LIBRARY_PATH=%s",libs?libs:"");
    char cache_dir[PATH_MAX+20];
    if (persist) snprintf(cache_dir,sizeof cache_dir,"NEO_CACHE_DIR=%s",cache);
-   char *argv[]={(char *)compiler,"compile","-file",input,"-device","0x7d67","-64",
+   char *argv[]={(char *)compiler,"compile","-file",input,"-device",(char *)target,"-64",
                  "-options",flags,"-output","gpu","-output_no_suffix","-out_dir",dir,
                  persist?"-allow_caching":NULL,NULL};
    char *env[]={"PATH=/usr/bin:/bin","LC_ALL=C",temp,ld,persist?cache_dir:NULL,

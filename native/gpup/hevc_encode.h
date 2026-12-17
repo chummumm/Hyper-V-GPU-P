@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // HEVC Main / Main 10, one slice, packed VPS/SPS/PPS and slice from the VA client.
 #pragma once
-static Status hevc_params(struct session *s, VABufferID *ids, int n) {
+static Status hevc_params(struct session *s, const VABufferID *ids, int n) {
    struct hevc_request *r = &s->enc.req;
    REQ(s->enc.input && n > 0);
    for (int i=0; i<n; i++) {

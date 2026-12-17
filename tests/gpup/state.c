@@ -5,7 +5,7 @@
 int main(void) {
    int fd=open("/dev/dri/renderD128",O_RDWR|O_CLOEXEC);
    struct gpu g={.fd=-1};
-   if (fd<0 || init_hw(&g,fd,4*UNIT,1)) return 1;
+   if (fd<0 || init_hw(&g,fd,4*UNIT,GPUP_ENCODE)) return 1;
    int rc=0;
    if (g.can_query_state) {
       struct d3dkmt_getdevicestate s={.device=g.dev,.state_type=_D3DKMT_DEVICESTATE_EXECUTION};

@@ -122,7 +122,7 @@ struct gpu *gpup_3d_open(int fd, uint32_t output_bytes) {
    g->fd = -1;
    ((struct render_context *)g)->cache.limit = CACHE_SLOTS;
    unsigned span = DEST + ((output_bytes + UNIT - 1) & ~(UNIT - 1));
-   if (init_hw(g, fd, span, 0)) {
+   if (init_hw(g, fd, span, GPUP_RENDER)) {
       free(g);
       return NULL;
    }
@@ -150,11 +150,11 @@ int gpup_3d_queue(struct gpu *g) {
    return g->failed ? -1 : run_hw(g, 0);
 }
 enum source_layout { SHAPE, TILE_INPUT, LINEAR_INPUT };
-static unsigned emit_blit(uint8_t *state, uintptr_t src, uintptr_t dst, unsigned pitch, unsigned bpp,
+static unsigned emit_blit(const struct gpu *g, uint8_t *state, uintptr_t src, uintptr_t dst, unsigned pitch, unsigned bpp,
                 unsigned w, unsigned h, enum source_layout layout, bool triangle) {
    bool shape = layout == SHAPE;
    memset(state, 0, 4096);
-   struct intel_bb b = {.handle=1, .devid=0x7d67, .batch_offset=(uintptr_t)state,
+   struct intel_bb b = {.handle=1, .devid=g->hw->device, .batch_offset=(uintptr_t)state,
                          .source=src, .dest=dst, .mem=state, .triangle=triangle};
    struct intel_buf in = {.width=w, .height=h, .handle=2, .bpp=bpp, .depth=bpp, .mocs_index=5,
                           .addr.offset=src, .surface[0].stride=pitch};
@@ -175,7 +175,7 @@ const uint32_t *gpup_3d_shape(struct gpu *g, const uint32_t *texture, uint32_t b
    memcpy(src, texture, HEIGHT * ROW);
    for (unsigned i = 0; i < WIDTH * HEIGHT; i++)
       dst[i] = bg;
-   unsigned bytes = emit_blit(g->mem, (uintptr_t)src, (uintptr_t)dst,
+   unsigned bytes = emit_blit(g, g->mem, (uintptr_t)src, (uintptr_t)dst,
                               ROW, 32, WIDTH, HEIGHT, SHAPE, triangle);
    return run_hw(g, bytes / 4) ? NULL : dst;
 }
@@ -204,7 +204,7 @@ const uint32_t *gpup_3d_draw(struct gpu *g, unsigned width, unsigned height,
       memcpy(base+SOURCE+tp*y,texture+tex_w*y,tex_w*4);
    for (unsigned i=0;i<pitch*height/4;i++) dst[i]=background;
    memset(base,0,4096);
-   struct intel_bb b={.handle=1,.devid=0x7d67,.mem=base,.batch_offset=(uintptr_t)base,
+   struct intel_bb b={.handle=1,.devid=g->hw->device,.mem=base,.batch_offset=(uintptr_t)base,
                       .source=(uintptr_t)base+SOURCE,.dest=(uintptr_t)dst,
                       .triangle=true,.vertex_count=count};
    struct intel_buf in={.width=tex_w,.height=tex_h,.handle=2,.bpp=32,.depth=32,.mocs_index=5,
@@ -379,7 +379,7 @@ static int process_planes(struct gpu *g, bool extend, int prime, uintptr_t sourc
       struct intel_buf uv = plane(src, source, 1, 4);
       uint8_t *state = g->mem + (i ? SECOND_STATE : FIRST_STATE);
       memset(state, 0, 4096);
-      struct intel_bb b = {.handle=1, .devid=0x7d67, .batch_offset=(uintptr_t)state,
+      struct intel_bb b = {.handle=1, .devid=g->hw->device, .batch_offset=(uintptr_t)state,
                            .source=in.addr.offset, .dest=out.addr.offset, .mem=state,
                            .scale=!extend, .linear=plan->linear, .vpp=custom,
                            .p010_filter=plan->linear && dst->layout.tenbit && !transform,
@@ -456,8 +456,8 @@ int gpup_3d_begin(struct gpu *g, int prime, unsigned size, unsigned pitch,
    // image bytes. Stall and flush the render target before the SBA change.
    uint8_t *luma = g->mem + FIRST_STATE, *chroma = g->mem + SECOND_STATE;
    uintptr_t dst = (uintptr_t)g->mem + DEST;
-   unsigned y = emit_blit(luma, frame->addr, dst, pitch, 8 * bytes, width, height, TILE_INPUT, false);
-   unsigned c = emit_blit(chroma, frame->addr + uv, dst + uv, pitch, 16 * bytes,
+   unsigned y = emit_blit(g, luma, frame->addr, dst, pitch, 8 * bytes, width, height, TILE_INPUT, false);
+   unsigned c = emit_blit(g, chroma, frame->addr + uv, dst + uv, pitch, 16 * bytes,
                           width / 2, height / 2, TILE_INPUT, false);
    return submit_planes(g, y, c);
 }
@@ -491,14 +491,14 @@ int gpup_transfer(struct gpu *g, uint32_t from, uint32_t to, uint32_t size) {
    uintptr_t base = (uintptr_t)gpup_transfer_base(g);
    // Both queues use the same device and heap. Each operation completes
    // before this synchronous Vulkan queue can issue its next operation.
-   if (!g->blt.v && !create_queue(g, 2, &g->blt))
+   if (!g->blt.v && !create_queue(g, GPUP_COPY, &g->blt, &g->blt_node))
       fprintf(stderr, "native-vk copy node=2\n");
    if (g->blt.v)
       return linear_copy(g, base + from, base + to, size);
    while (size) {
       unsigned pitch = size < 4096 ? size : 4096;
       unsigned rows = size / pitch < 256 ? size / pitch : 256;
-      unsigned bytes = emit_blit(g->mem, base + from, base + to, pitch, 32,
+      unsigned bytes = emit_blit(g, g->mem, base + from, base + to, pitch, 32,
                                  pitch / 4, rows, LINEAR_INPUT, false);
       if (run_hw(g, bytes / 4))
          return -1;
@@ -540,7 +540,7 @@ int gpup_draw_rect(struct gpu *g, const struct gpup_rect *r) {
    if (r->clear)
       for (unsigned i = 0; i < 16; i++) ((uint32_t *)src)[i] = r->color;
    memset(g->mem, 0, 4096);
-   struct intel_bb b = {.handle=1, .devid=0x7d67, .batch_offset=(uintptr_t)g->mem,
+   struct intel_bb b = {.handle=1, .devid=g->hw->device, .batch_offset=(uintptr_t)g->mem,
                         .source=src, .dest=base + r->dst, .mem=g->mem, .scale=true};
    struct intel_buf in = {.width=sw, .height=sh, .handle=2, .bpp=32, .depth=32, .mocs_index=5,
                           .addr.offset=src, .surface[0].stride=((sw+15)&~15u)*4};

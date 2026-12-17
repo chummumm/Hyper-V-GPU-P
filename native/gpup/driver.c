@@ -68,6 +68,7 @@ struct active_config {
    int count;
 };
 struct session {
+   const struct video_ops *video;
    struct active_config configs[CONFIG_SLOTS];
    struct gpu gpu;
    struct gpup_frame frames[VA_SLOTS + 1];
@@ -102,6 +103,7 @@ struct session {
       bool inter;
    } av1[MAX_SURFACES + 1];
    struct {
+      const struct encoder_ops *ops;
       struct gpup_encoder *hw;
       VASurfaceID input, previous, pending_input;
       VABufferID pending_buffer;
@@ -425,27 +427,15 @@ static Status attributes(V c, VAConfigID id, VASurfaceAttrib *a, unsigned *n) {
 #include "hevc_encode.h"
 #include "av1_encode.h"
 #include "vp9_encode.h"
+#include "video_backend.h"
 #include "va_pipeline.h"
 
 // Discard stale output and reconstruction state after a lost queue. Never
 // re-submit the failed batch or reuse previous pictures across an IDR.
 static Status finish_encode(V c, struct session *s) {
    REQ(s->enc.active && s->enc.have_picture && s->enc.input);
-   VABufferID id;
    bool key;
-   if (s->enc.vp9) {
-      id=s->enc.v9.coded_buf;
-      key=!s->enc.v9.pic_flags.bits.frame_type;
-   } else if (s->enc.av1) {
-      id=s->enc.a1.pic.coded_buf;
-      key=!s->enc.a1.pic.picture_flags.bits.frame_type;
-   } else if (s->enc.hevc) {
-      id=s->enc.req.pic.coded_buf;
-      key=s->enc.req.pic.pic_fields.bits.idr_pic_flag;
-   } else {
-      id=s->enc.picture.coded_buf;
-      key=s->enc.picture.pic_fields.bits.idr_pic_flag;
-   }
+   VABufferID id = s->enc.ops->output(s, &key);
    REQ(id && id < SLOTS && s->b[id].data && s->b[id].type == VAEncCodedBufferType &&
        s->b[id].bytes >= sizeof(VACodedBufferSegment));
    s->b[id].error = 0;
@@ -454,14 +444,10 @@ static Status finish_encode(V c, struct session *s) {
    if (e && (e->gpu.failed || (e->pad_hw && e->pad_hw->failed))) {
       s->enc.hw = NULL;
       s->enc.previous = VA_INVALID_ID;
-      if (gpup_encode_close(e)) return VA_STATUS_ERROR_OPERATION_FAILED;
+      if (s->video->close_encoder(e)) return VA_STATUS_ERROR_OPERATION_FAILED;
    }
    if (!s->enc.hw && !key) return VA_STATUS_ERROR_OPERATION_FAILED;
-   Status rc;
-   if (s->enc.vp9) rc=vp9_enc_end(c,s);
-   else if (s->enc.av1) rc=av1_end(c,s);
-   else if (s->enc.hevc) rc=hevc_end(c,s);
-   else rc=encode_end(c,s);
+   Status rc = s->enc.ops->submit(c, s);
    if (!rc) {
       s->enc.pending_input=s->enc.input;
       s->enc.pending_buffer=id;
@@ -656,7 +642,7 @@ static Status create_locked(V c, const struct active_config *cfg, int w, int h, 
       REQ(drm && drm->fd >= 0);
       for (unsigned i = 0; i < VPP_COUNT; i++) {
          if (s->vpp[i].hw) continue;
-         s->vpp[i].hw = gpup_scale_open(drm->fd);
+         s->vpp[i].hw = s->video->open_scale(drm->fd);
          REQ(s->vpp[i].hw);
          *ctx = SCALE_CTX + i;
          return 0;
@@ -674,6 +660,8 @@ static Status create_locked(V c, const struct active_config *cfg, int w, int h, 
       s->enc.av1 = av1_encoder(id);
       s->enc.hevc = hevc_encoder(id);
       s->enc.tenbit = ten_bit_config(id);
+      s->enc.ops = s->enc.vp9 ? &s->video->vp9 : s->enc.av1 ? &s->video->av1 :
+                   s->enc.hevc ? &s->video->hevc : &s->video->avc;
       s->enc.active = true;
       s->enc.rate.hevc = s->enc.hevc;
       s->enc.rate.av1 = s->enc.av1;
@@ -715,7 +703,7 @@ static Status create_locked(V c, const struct active_config *cfg, int w, int h, 
    }
    // Keep decode on VCS2 and encode on VIDEO. Only fall back during
    // creation, never replay a failed submission on another queue.
-   REQ(drm && drm->fd >= 0 && !init_hw(&s->gpu, drm->fd, POOL + extra, 4));
+   REQ(drm && drm->fd >= 0 && !init_hw(&s->gpu, drm->fd, POOL + extra, GPUP_DECODE));
    *ctx = 1;
    return 0;
 }
@@ -749,7 +737,7 @@ static Status destroy_locked(V c, VAContextID id) {
             // PRIME handle survives, but this local GPU binding does not.
             s->scaled[i] = 0;
          }
-      rc |= gpup_3d_close(v->hw);
+      rc |= s->video->close_scale(v->hw);
       if (v->blends)
          fprintf(stderr, "native-VA overlay frames=%u\n", v->blends);
       *v = (struct scale_ctx){0};
@@ -758,7 +746,7 @@ static Status destroy_locked(V c, VAContextID id) {
    }
    if (id == ENCODE_CTX) {
       REQ(s->enc.active);
-      int rc = s->enc.hw ? gpup_encode_close(s->enc.hw) : 0;
+      int rc = s->enc.hw ? s->video->close_encoder(s->enc.hw) : 0;
       fprintf(stderr, "native-VA %s encoded=%u IDR=%u %s=%u\n",
               s->enc.vp9 ? "VP9" : s->enc.av1 ? "AV1" : s->enc.hevc ? "HEVC" : "AVC", s->enc.count, s->enc.keys, s->enc.hevc ? "GPB" : "P",
               s->enc.count - s->enc.keys);
@@ -941,10 +929,8 @@ static Status render(V c, VAContextID id, VABufferID *ids, int n) {
       return rc;
    }
    if (id == ENCODE_CTX) {
-      if (s->enc.vp9) return vp9_enc_params(s,ids,n);
-      if (s->enc.av1) return av1_enc_params(s,ids,n);
-      if (s->enc.hevc) return hevc_params(s,ids,n);
-      return encode_params(s,ids,n);
+      if (!s->enc.active || !s->enc.ops) return VA_STATUS_ERROR_INVALID_CONTEXT;
+      return s->enc.ops->params(s, ids, n);
    }
    s->ready = false;
    REQ(id == 1 && s->target && n > 0);
@@ -999,30 +985,9 @@ static Status end_locked(V c, VAContextID id) {
    REQ(id == 1 && s->ready && s->par && (s->codec != AVC_CONFIG || s->iq) && s->ns && s->ns == s->nd && s->target && !s->gpu.failed);
    s->ready = false;
    REQ(s->b[s->par].data && s->b[s->sl[0]].data);
-   unsigned words, type;
-   if (s->codec == AV1_CONFIG) {
-      const VADecPictureParameterBufferAV1 *p = (void *)s->b[s->par].data;
-      words = av1_decode(s, p, (void *)s->b[s->sl[0]].data);
-      type = p->pic_info_fields.bits.frame_type & 1 ? 0 : 2;
-   } else if (s->codec >= VP9_CONFIG) {
-      const VADecPictureParameterBufferVP9 *p = (void *)s->b[s->par].data;
-      words = vp9_decode(s, p, (void *)s->b[s->sl[0]].data);
-      type = p->pic_fields.bits.frame_type && !p->pic_fields.bits.intra_only ? 0 : 2;
-   } else if (s->codec == HEVC_CONFIG) {
-      const VASliceParameterBufferHEVC *sl = (void *)s->b[s->sl[0]].data;
-      words = hevc_decode(s, (void *)s->b[s->par].data, sl);
-      type = sl->LongSliceFlags.fields.slice_type;
-      if (type < 2)
-         type = 1 - type; // Convert HEVC B,P,I to the common P,B,I counters.
-   } else {
-      REQ(s->b[s->iq].data);
-      const VASliceParameterBufferH264 *sl = (void *)s->b[s->sl[0]].data;
-      words = decode(s, (void *)s->b[s->par].data, (void *)s->b[s->iq].data, sl);
-      type = sl->slice_type;
-   }
-   REQ(words && type < 3);
-   if (submit_hw(&s->gpu, words))
-      return VA_STATUS_ERROR_OPERATION_FAILED;
+   unsigned type;
+   Status status = s->video->submit_decode(s, &type);
+   if (status) return status;
    if (s->codec == VP9_CONFIG || s->codec == VP9_10_CONFIG) {
       const VADecPictureParameterBufferVP9 *vp = (void *)s->b[s->par].data;
       s->vp9_picture=*vp;
@@ -1447,6 +1412,10 @@ static Status terminate(V c) {
 VAStatus __vaDriverInit_1_22(V c) {
    if (!c->drm_state || (c->display_type != VA_DISPLAY_DRM && c->display_type != VA_DISPLAY_DRM_RENDERNODES))
       return VA_STATUS_ERROR_OPERATION_FAILED;
+   const struct drm_state *drm = c->drm_state;
+   const struct gpup_backend *hw = open_backend(drm->fd, NULL);
+   const struct video_ops *video = hw ? video_backend(hw->video) : NULL;
+   if (!video) return VA_STATUS_ERROR_OPERATION_FAILED;
    struct session *s = calloc(1, sizeof *s);
    if (!s)
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -1455,6 +1424,7 @@ VAStatus __vaDriverInit_1_22(V c) {
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
    }
    for (unsigned i=1;i<=MAX_SURFACES;i++) s->destinations[i].fd=-1;
+   s->video = video;
    s->serial_video = getenv("GPUP_SERIAL_VIDEO") != NULL;
    s->trace_pipeline = getenv("GPUP_TRACE_PIPELINE") != NULL;
    atomic_init(&s->images, 0);
@@ -1467,7 +1437,7 @@ VAStatus __vaDriverInit_1_22(V c) {
    c->max_attributes = CONFIG_ATTRIBUTES;
    c->max_image_formats = 3;
    c->max_subpic_formats = c->max_display_attributes = 1;
-   c->str_vendor = "Intel 7D67 H.264, HEVC Main/Main10, VP9 and AV1 via GPU-P DRM (experimental)";
+   c->str_vendor = hw->va_name;
    struct VADriverVTable *t = c->vtable;
    set_stubs(t);
    if (c->vtable_vpp) {

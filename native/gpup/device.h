@@ -21,14 +21,16 @@
 #undef GPUP_UNDEF_PACKED
 #endif
 #include "transport.h"
-#include "arl_abi.h"
 #include "nodes.h"
+#include "backend.h"
 // One resident allocation: batch and completion marker, four row stores,
 // a bounded slice buffer and direct-MV storage. Pictures use separate GEM objects.
 enum { VIDEO_MARKER = 16384, VIDEO_WORDS = VIDEO_MARKER / 4 - 16, UNIT = 65536, INPUT = 5 * UNIT, POOL = INPUT + 32 * UNIT, MAX_SURFACES = 32 };
 struct gpu {
    bool failed, pending, can_query_state;
-   unsigned node, pending_node;
+   const struct gpup_backend *hw;
+   enum gpup_engine purpose;
+   unsigned node, pending_node, blt_node;
    int fd;
    struct d3dkmthandle adapter, dev, context, blt, queue, alloc;
    struct d3dkmt_createsynchronizationobject2 fence;
@@ -130,24 +132,89 @@ static int shutdown_hw(struct gpu *g) {
          goto fail;                                                                                     \
       }                                                                                                 \
    } while (0)
-static int create_queue(struct gpu *g, unsigned node, struct d3dkmthandle *out) {
-   struct gpup_metadata m;
-   if (read_node(g->fd, g->adapter, node, &m) < 0 || !matches_node(&m, node))
-      return -1;
-   struct arl_context data;
-   uint32_t hwid = 0;
-   arl_pack_context(&data, node, getpid(), &hwid);
-   struct d3dkmt_createcontextvirtual c = {
-       .device = g->dev, .node_ordinal = node, .priv_drv_data = (uintptr_t)&data, .priv_drv_data_size = sizeof data};
-   if (GPUP_CALL(g->fd, CREATECONTEXTVIRTUAL, &c) < 0) return -1;
-   *out = c.context;
+// Enumerating adapters creates handles, even for configurations we reject.
+// The current DRM ABI does not bind a render fd to one of several adapters.
+static const struct gpup_backend *open_backend(int fd, struct d3dkmthandle *adapter) {
+   struct d3dkmt_adapterinfo a[16] = {0};
+   struct d3dkmt_enumadapters3 list = {.adapter_count = 16, .adapters = (uintptr_t)a};
+   if (GPUP_CALL(fd, ENUMADAPTERS3, &list) < 0) return NULL;
+   const struct gpup_backend *hw = NULL;
+   if (list.adapter_count == 1 && a[0].adapter_handle.v) {
+      uint32_t ids[7] = {0};
+      struct d3dkmt_queryadapterinfo q = {
+         .adapter = a[0].adapter_handle, .type = 31,
+         .private_data = (uintptr_t)ids, .private_data_size = sizeof ids};
+      if (GPUP_CALL(fd, QUERYADAPTERINFO, &q) >= 0)
+         hw = gpup_lookup(ids[1], ids[2]);
+      if (hw && adapter) {
+         *adapter = a[0].adapter_handle;
+         return hw;
+      }
+   }
+   for (unsigned i = 0; i < list.adapter_count && i < 16; i++) {
+      struct d3dkmt_closeadapter ca = {a[i].adapter_handle};
+      if (ca.adapter_handle.v && GPUP_CALL(fd, CLOSEADAPTER, &ca) < 0) hw = NULL;
+   }
+   return hw;
+}
+
+static int create_queue(struct gpu *g, enum gpup_engine purpose,
+                        struct d3dkmthandle *out, unsigned *ordinal) {
+   for (unsigned i = 0; ; i++) {
+      const struct gpup_route *r = gpup_route_at(g->hw, purpose, i);
+      if (!r) return -1;
+      struct gpup_metadata m;
+      if (read_node(g->fd, g->adapter, r->ordinal, &m) < 0 || !gpup_matches(r, &m))
+         continue;
+      struct gpup_record data;
+      uint32_t hwid = 0;
+      unsigned size = g->hw->context(&data, r->ordinal, getpid(), &hwid);
+      if (!size || size > sizeof data.bytes) return -1;
+      struct d3dkmt_createcontextvirtual c = {
+         .device = g->dev, .node_ordinal = r->ordinal,
+         .priv_drv_data = (uintptr_t)data.bytes, .priv_drv_data_size = size};
+      if (GPUP_CALL(g->fd, CREATECONTEXTVIRTUAL, &c) < 0 || !c.context.v) continue;
+      *out = c.context;
+      *ordinal = r->ordinal;
+      return 0;
+   }
+}
+
+// Native heaps, imported PRIME frames and Mesa BOs all use the same WDDM
+// mapping and residency sequence. A partial allocation remains caller-owned.
+static inline int map_resident(struct gpu *g, struct d3dkmthandle allocation,
+                               uint64_t addr, uint64_t size) {
+   struct d3dddi_mapgpuvirtualaddress map = {
+      .paging_queue = g->queue, .base_address = addr, .allocation = allocation,
+      .size_in_pages = size / 4096, .protection.write = 1};
+   if (GPUP_CALL(g->fd, MAPGPUVIRTUALADDRESS, &map) < 0 || map.virtual_address != addr ||
+       !wait_for(g->ready, map.paging_fence_value)) return -1;
+   struct d3dddi_makeresident mr = {.paging_queue = g->queue,
+      .alloc_count = 1, .allocation_list = (uintptr_t)&allocation};
+   return GPUP_CALL(g->fd, MAKERESIDENT, &mr) < 0 ||
+          !wait_for(g->ready, mr.paging_fence_value) ? -1 : 0;
+}
+
+static inline int bind_gem(struct gpu *g, uint32_t handle, uint64_t addr,
+                           uint64_t size, struct d3dkmthandle *out) {
+   if (!handle || (addr & (UNIT - 1)) || (size & 4095) ||
+       size > DXGDRM_MAX_SIZE || !gpup_range(g->hw, addr, size)) return -1;
+   struct d3dkmt_createstandardallocation heap = {
+      .type = _D3DKMT_STANDARDALLOCATIONTYPE_EXISTINGHEAP, .existing_heap_data.size = size};
+   struct d3dddi_allocationinfo2 ai = {.sysmem = addr};
+   struct d3dkmt_createallocation ca = {.device = g->dev, .standard_allocation = (uintptr_t)&heap,
+      .alloc_count = 1, .allocation_info = (uintptr_t)&ai,
+      .flags = {.standard_allocation = 1, .existing_sysmem = 1}};
+   struct gpup_bind bind = {.abi = GPUP_ABI, .handle = handle, .size = sizeof ca,
+                            .payload = (uintptr_t)&ca};
+   if (ioctl(g->fd, DRM_IOCTL_GPUP_BIND, &bind) < 0) return -1;
+   *out = ai.allocation;
    return 0;
 }
 
-static int init_hw(struct gpu *g, int render_fd, uint32_t span, unsigned node) {
-   if (node > 5 || !span || span % UNIT)
-      return -1;
-   g->node = node;
+static int init_hw(struct gpu *g, int render_fd, uint32_t span, enum gpup_engine purpose) {
+   if ((unsigned)purpose >= GPUP_ENGINE_COUNT || !span || span % UNIT) return -1;
+   g->purpose = purpose;
    struct gpup_info info = {0};
 #define GPUP_REQUIRE(name, id) | (1ull << (id))
    // GETDEVICESTATE is optional so an older DRM module can still run normal jobs.
@@ -161,27 +228,12 @@ static int init_hw(struct gpu *g, int render_fd, uint32_t span, unsigned node) {
    int fd = g->fd = fcntl(render_fd, F_DUPFD_CLOEXEC, 0);
    if (fd < 0)
       return -1;
-   struct d3dkmt_adapterinfo a[16] = {0};
-   struct d3dkmt_enumadapters3 list = {.adapter_count = 16, .adapters = (uintptr_t)a};
-   DX(ENUMADAPTERS3, list);
-   if (list.adapter_count != 1)
-      goto fail;
-   g->adapter = a[0].adapter_handle;
-   uint32_t ids[7] = {};
-   struct d3dkmt_queryadapterinfo q = {.adapter = g->adapter,
-                                       .type = 31,
-                                       .private_data = (uintptr_t)ids,
-                                       .private_data_size = sizeof ids};
-   DX(QUERYADAPTERINFO, q);
-   if (ids[1] != 0x8086 || ids[2] != 0x7d67)
-      goto fail;
+   g->hw = open_backend(fd, &g->adapter);
+   if (!g->hw) goto fail;
    struct d3dkmt_createdevice dev = {.adapter = g->adapter};
    DX(CREATEDEVICE, dev);
    g->dev = dev.device;
-   if (create_queue(g, node, &g->context)) {
-      if (node != 4 || create_queue(g, 1, &g->context)) goto fail;
-      g->node = node = 1;
-   }
+   if (create_queue(g, purpose, &g->context, &g->node)) goto fail;
    g->fence.device = g->dev;
    g->fence.info.type = _D3DDDI_MONITORED_FENCE;
    DX(CREATESYNCHRONIZATIONOBJECT, g->fence);
@@ -195,7 +247,7 @@ static int init_hw(struct gpu *g, int render_fd, uint32_t span, unsigned node) {
    g->ready = ready;
    g->span = span;
    g->mem = aligned_alloc(UNIT, span);
-   if (!g->mem || (uintptr_t)g->mem > ((1ull << 47) - span))
+   if (!gpup_range(g->hw, (uintptr_t)g->mem, span))
       goto fail;
    memset(g->mem, 0, span);
    struct d3dkmt_createstandardallocation heap = {.type = _D3DKMT_STANDARDALLOCATIONTYPE_EXISTINGHEAP,
@@ -208,57 +260,45 @@ static int init_hw(struct gpu *g, int render_fd, uint32_t span, unsigned node) {
                                         .flags = {.standard_allocation = 1, .existing_sysmem = 1}};
    DX(CREATEALLOCATION, ca);
    g->alloc = ai.allocation;
-   struct d3dddi_mapgpuvirtualaddress map = {.paging_queue = g->queue,
-                                             .base_address = (uintptr_t)g->mem,
-                                             .allocation = g->alloc,
-                                             .size_in_pages = span / 4096,
-                                             .protection.write = 1};
-   DX(MAPGPUVIRTUALADDRESS, map);
-   if (map.virtual_address != (uintptr_t)g->mem || !wait_for(ready, map.paging_fence_value))
-      goto fail;
-   struct d3dddi_makeresident mr = {
-       .paging_queue = g->queue, .alloc_count = 1, .allocation_list = (uintptr_t)&g->alloc};
-   DX(MAKERESIDENT, mr);
-   if (!wait_for(ready, mr.paging_fence_value))
-      goto fail;
-   fprintf(stderr, "native-video device=8086:7d67 node=%u heap=%u\n", node, span);
+   if (map_resident(g, g->alloc, (uintptr_t)g->mem, span)) goto fail;
+   fprintf(stderr, "native-video device=%04x:%04x node=%u heap=%u\n",
+           g->hw->vendor, g->hw->device, g->node, span);
    return 0;
 fail:
    shutdown_hw(g);
    return -1;
 }
-static int submit_on(struct gpu *g, unsigned words, unsigned node) {
-   bool blt = node == 2 && g->node == 0;
-   if (g->failed || g->pending || (!blt && g->node != node) || (blt && !g->blt.v))
-      return -1;
-   uint64_t base = (uintptr_t)g->mem, target = base + (g->node ? VIDEO_MARKER : 4096), value = g->done + 1;
-   struct arl_header header;
-   arl_pack_header(&header, node, g->fence.info.monitored_fence.fence_gpu_virtual_address, value);
-   if (words > (g->node ? VIDEO_WORDS : 1000))
-      return -1;
-   const uint32_t flush[8] = {0x13004003u,
-                              (uint32_t)target,
-                              (uint32_t)(target >> 32),
-                              (uint32_t)value,
-                              0x13579bdfu,
-                              0x05000000u,
-                              0,
-                              0};
-   // On the render node emit PIPE_CONTROL with CS stall, render target
-   // flush and a PPGTT post-sync write. Video uses MI_FLUSH_DW instead.
-   const uint32_t render_flush[8] = {
-       0x7a000004u, (1u << 20) | (1u << 14) | (node == 5 ? 0 : (1u << 12)),
-       (uint32_t)target, (uint32_t)(target >> 32),
-       (uint32_t)value, 0x13579bdfu, 0x05000000u, 0};
-   memcpy(g->mem + 4 * words, node == 0 || node == 5 ? render_flush : flush, sizeof flush);
+
+// Both Mesa and the native builders submit to the context they created.
+// Mesa supplies the flush itself and waits synchronously outside this helper.
+static inline int submit_batch(struct gpu *g, struct d3dkmthandle ctx, unsigned node,
+                               uint64_t addr, unsigned bytes, uint64_t value) {
+   struct gpup_record data;
+   unsigned size = g->hw->header(&data, node,
+      g->fence.info.monitored_fence.fence_gpu_virtual_address, value);
+   if (!size || size > sizeof data.bytes || !ctx.v || !bytes) return -1;
+   struct d3dkmt_submitcommand submit = {
+      .command_buffer = addr, .command_length = bytes,
+      .broadcast_context_count = 1, .broadcast_context = {ctx},
+      .priv_drv_data = (uintptr_t)data.bytes, .priv_drv_data_size = size};
    __sync_synchronize();
-   struct d3dkmt_submitcommand submit = {.command_buffer = base,
-                                         .command_length = ((words + 9u) & ~1u) * 4,
-                                         .broadcast_context_count = 1,
-                                         .broadcast_context = {blt ? g->blt : g->context},
-                                         .priv_drv_data = (uintptr_t)&header,
-                                         .priv_drv_data_size = sizeof header};
-   if (GPUP_CALL(g->fd, SUBMITCOMMAND, &submit) < 0) {
+   return GPUP_CALL(g->fd, SUBMITCOMMAND, &submit);
+}
+
+static inline unsigned marker_offset(const struct gpu *g) {
+   return g->purpose == GPUP_RENDER ? 4096 : VIDEO_MARKER;
+}
+
+static int submit_on(struct gpu *g, unsigned words, enum gpup_engine purpose) {
+   bool blt = purpose == GPUP_COPY && g->purpose == GPUP_RENDER;
+   if (g->failed || g->pending || (!blt && g->purpose != purpose) || (blt && !g->blt.v))
+      return -1;
+   if (words > (g->purpose == GPUP_RENDER ? 1000 : VIDEO_WORDS)) return -1;
+   unsigned node = blt ? g->blt_node : g->node;
+   unsigned bytes = g->hw->finish(g->mem, words, node, marker_offset(g), g->done + 1);
+   if (!bytes || bytes >= marker_offset(g)) return -1;
+   if (submit_batch(g, blt ? g->blt : g->context, node,
+                    (uintptr_t)g->mem, bytes, g->done + 1) < 0) {
       perror("submit");
       return fail_hw(g);
    }
@@ -268,7 +308,7 @@ static int submit_on(struct gpu *g, unsigned words, unsigned node) {
 }
 
 static int submit_hw(struct gpu *g, unsigned words) {
-   return submit_on(g, words, g->node);
+   return submit_on(g, words, g->purpose);
 }
 
 // Query before retiring the context. Log only offsets within our own heap,
@@ -309,9 +349,9 @@ static int complete_hw(struct gpu *g) {
       return fail_hw(g);
    }
    __sync_synchronize();
-   volatile uint32_t *r = (void *)(g->mem + (g->node ? VIDEO_MARKER : 4096));
+   volatile uint32_t *r = (void *)(g->mem + marker_offset(g));
    g->pending = false;
-   if (r[-1] || r[0] != (uint32_t)value || r[1] != 0x13579bdfu || r[2]) {
+   if (!g->hw->completed(r, value)) {
       fprintf(stderr, "native-video marker mismatch node=%u expected=%u observed=%u\n",
               g->pending_node, (unsigned)value, r[0]);
       return fail_hw(g);

@@ -42,7 +42,7 @@
 -      iris_i915_init_batches(ice);
 +      if (iris_gpup_device(bufmgr)) {
 +         iris_foreach_batch(ice, b) {
-+            unsigned n = b == &ice->batches[IRIS_BATCH_BLITTER] ? 2 : 0;
++            enum gpup_engine n = b == &ice->batches[IRIS_BATCH_BLITTER] ? GPUP_COPY : GPUP_RENDER;
 +            b->i915.ctx_id = gpup_new_queue(iris_gpup_device(bufmgr), n);
 +         }
 +      } else {
@@ -246,8 +246,8 @@
  
 -   if (!intel_get_device_info_from_fd(fd, &devinfo, 8, -1))
 +   if (gpup_drm_fd(fd)) {
-+      extern bool intel_gpup_device_info(struct intel_device_info *);
-+      if (!intel_gpup_device_info(&devinfo)) goto unlock;
++      extern bool intel_gpup_device_info(struct intel_device_info *, const struct gpup_intel_info *);
++      if (!intel_gpup_device_info(&devinfo, gpup_intel_device(fd))) goto unlock;
 +   } else if (!intel_get_device_info_from_fd(fd, &devinfo, 8, -1))
        goto unlock;
  
@@ -460,30 +460,30 @@
        MAX2(16, devinfo->urb.min_entries[MESA_SHADER_GEOMETRY]);
  }
  
-+// Restricted to Arrow Lake-S. The kernel adapter is checked again at open.
-+bool intel_gpup_device_info(struct intel_device_info *d);
++#include "gallium/drivers/iris/gpup/hw.h"
++bool intel_gpup_device_info(struct intel_device_info *d, const struct gpup_intel_info *hw);
 +bool
-+intel_gpup_device_info(struct intel_device_info *d)
++intel_gpup_device_info(struct intel_device_info *d, const struct gpup_intel_info *hw)
 +{
-+   if (!intel_device_info_init_common(0x7d67, false, d))
++   if (!hw || !intel_device_info_init_common(hw->device_id, false, d))
 +      return false;
 +   d->kmd_type = INTEL_KMD_TYPE_I915;
-+   d->gtt_size = 1ull << 40;
-+   d->mem_alignment = 65536;
-+   d->timestamp_frequency = 19200000;
++   d->gtt_size = hw->gtt_size;
++   d->mem_alignment = hw->alignment;
++   d->timestamp_frequency = hw->timestamp_hz;
 +   d->has_context_isolation = true;
 +   d->has_tiling_uapi = false;
 +   d->has_aux_map = false;
 +   /* GPUP has no i915 HWCONFIG query. Bound URB allocations instead of
 +    * relying on the 768 KiB offline compiler placeholder. This budget is
 +    * a tested limit for this device, not a measurement of its URB size. */
-+   d->urb.size = 192;
++   d->urb.size = hw->urb_kb;
 +   d->has_compute_engine = false;
 +   d->engine_class_supported_count[INTEL_ENGINE_CLASS_RENDER] = 1;
 +   d->engine_class_supported_count[INTEL_ENGINE_CLASS_COPY] = 1;
 +   if (!intel_device_info_compute_system_memory(d, false))
 +      return false;
-+   intel_device_info_update_from_masks(d, 1, 15, 64);
++   intel_device_info_update_from_masks(d, hw->slice_mask, hw->subslice_mask, hw->eu_count);
 +   intel_device_info_update_after_hwconfig(d);
 +   init_max_scratch_ids(d);
 +   for (unsigned k = 0; k < ARRAY_SIZE(d->engine_class_prefetch); k++)
@@ -662,7 +662,7 @@
  
  #include "anv_private.h"
 +#include "gallium/drivers/iris/gpup/wddm.h"
-+bool intel_gpup_device_info(struct intel_device_info *);
++bool intel_gpup_device_info(struct intel_device_info *, const struct gpup_intel_info *);
  #include "anv_api_version.h"
  #include "anv_measure.h"
  
@@ -706,7 +706,7 @@
  
     struct intel_device_info devinfo;
 -   if (!intel_get_device_info_from_fd(fd, &devinfo, 9, -1)) {
-+   if (!gpup_drm_fd(fd) || !intel_gpup_device_info(&devinfo)) {
++   if (!gpup_drm_fd(fd) || !intel_gpup_device_info(&devinfo, gpup_intel_device(fd))) {
        result = VK_ERROR_INCOMPATIBLE_DRIVER;
        goto fail_fd;
     }
@@ -894,7 +894,7 @@
     switch (device->info->kmd_type) {
     case INTEL_KMD_TYPE_I915:
 +      if (device->gpup) {
-+         queue->exec_queue_id = gpup_new_queue(device->gpup, 0);
++         queue->exec_queue_id = gpup_new_queue(device->gpup, GPUP_RENDER);
 +         return queue->exec_queue_id ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 +      }
        return anv_i915_create_engine(device, queue, pCreateInfo);

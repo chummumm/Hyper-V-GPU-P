@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // AV1 Main, 64x64 SB, one tile, one or two previous references, packed sequence and frame OBUs.
 #pragma once
-static Status av1_enc_params(struct session *s, VABufferID *ids, int n) {
+static Status av1_enc_params(struct session *s, const VABufferID *ids, int n) {
    struct av1_enc_request *r = &s->enc.a1;
    REQ(s->enc.input && n > 0);
    for (int i=0; i<n; i++) {

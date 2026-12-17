@@ -35,8 +35,11 @@ int main(void) {
    struct drm_state drm={.fd=fd};
    struct session s={.lock=PTHREAD_MUTEX_INITIALIZER};
    struct VADriverContext c={.drm_state=&drm,.pDriverData=&s};
-   if (fd<0 || init_hw(&s.gpu,fd,UNIT,0) || acquire_frame(&s.gpu,&s.frames[1],2*UNIT,-1))
+   if (fd<0 || init_hw(&s.gpu,fd,UNIT,GPUP_RENDER) || acquire_frame(&s.gpu,&s.frames[1],2*UNIT,-1))
       return 1;
+   s.video=video_backend(s.gpu.hw->video);
+   if (!s.video) return 1;
+   s.enc.ops=&s.video->avc;
    s.destinations[1].fd=-1;
    s.views[1]=(struct video_view){{320,192,384,384*192,2*UNIT,false},320,192};
    s.enc.active=true;

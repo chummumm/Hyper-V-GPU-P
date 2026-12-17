@@ -97,7 +97,7 @@ gpu_run(struct anv_queue *q, struct anv_bo *bo, uint32_t bytes,
    }
    if (bo) {
       if (!bo->gpup_alloc || !bytes || bytes > bo->size ||
-          gpup_run_batch(dev->gpup, q->exec_queue_id, 0, bo->offset, align(bytes, 8)))
+          gpup_run_batch(dev->gpup, q->exec_queue_id, GPUP_RENDER, bo->offset, align(bytes, 8)))
          return vk_device_set_lost(vk, "GPU-P batch failed");
    }
    for (uint32_t i = 0; i < ns; ++i) {

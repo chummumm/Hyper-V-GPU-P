@@ -3,10 +3,14 @@
 """Build the fixed Xe-LPG kernels used by the built-in operations."""
 from hashlib import sha256
 import os
+import re
 from pathlib import Path
 from struct import Struct, unpack_from
 import subprocess
 from tempfile import TemporaryDirectory
+
+profile = Path(__file__).with_name('arl_backend.h').read_text()
+target = re.search(r'^#define ARL_DEVICE_ID (0x[0-9a-fA-F]+)$', profile, re.M).group(1)
 
 # ocloc 26.44.40734.8 + IGC 2.43.9+23453. The walker needs SIMD32,
 # HW local IDs, 32 inline bytes (global offsets, padding, two A64 pointers)
@@ -15,7 +19,7 @@ def prepare(stem, symbol, expected):
     with TemporaryDirectory(dir='.') as dest:
         subprocess.run([os.environ.get('OCLOC', 'ocloc'), 'compile',
                         '-file', str(Path(__file__).resolve().with_name(stem+'.cl')),
-                        '-device', '0x7d67', '-64', '-options',
+                        '-device', target, '-64', '-options',
                         '-cl-std=CL1.2 -cl-intel-greater-than-4GB-buffer-required',
                         '-output', stem, '-output_no_suffix', '-out_dir', dest], check=True)
         elf = (Path(dest) / (stem+'.bin')).read_bytes()

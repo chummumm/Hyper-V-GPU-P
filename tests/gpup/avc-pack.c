@@ -36,6 +36,8 @@ int main(void) {
 
    struct session *s=calloc(1,sizeof *s);
    assert(s);
+   struct VADriverContext idle = {.pDriverData = s};
+   assert(render(&idle, ENCODE_CTX, NULL, 0) == VA_STATUS_ERROR_INVALID_CONTEXT);
    s->enc.active=true;
    s->enc.input=1;
    VAEncPackedHeaderParameterBuffer ph={

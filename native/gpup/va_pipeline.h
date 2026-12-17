@@ -31,10 +31,7 @@ static Status retire_encode(struct session *s, uint64_t timeout) {
    struct buffer *out=&s->b[s->enc.pending_buffer];
    Status rc;
    if (complete_hw(g)) rc=VA_STATUS_ERROR_OPERATION_FAILED;
-   else if (s->enc.vp9) rc=vp9_result(s,out);
-   else if (s->enc.av1) rc=av1_result(s,out);
-   else if (s->enc.hevc) rc=hevc_result(s,out);
-   else rc=avc_result(s,out);
+   else rc=s->enc.ops->result(s,out);
    out->error=rc;
    s->enc.pending_input=s->enc.pending_buffer=0;
    if (rc) {
@@ -87,8 +84,7 @@ static Status retire_decode(struct session *s, uint64_t timeout) {
       s->valid[dst]=false;
       return VA_STATUS_ERROR_OPERATION_FAILED;
    }
-   if (s->codec==VP9_CONFIG || s->codec==VP9_10_CONFIG)
-      vp9_finish(s,&s->vp9_picture);
+   s->video->finish_decode(s);
    return 0;
 }
 
@@ -97,7 +93,7 @@ static Status retire_scale(struct session *s, struct scale_ctx *v, uint64_t time
    if (!dst) return 0;
    if (!fence_due(v->hw,timeout)) return VA_STATUS_ERROR_TIMEDOUT;
    v->pending_src=v->pending_dst=0;
-   if (gpup_finish_planes(v->hw)) {
+   if (s->video->finish_scale(v->hw)) {
       s->valid[dst]=false;
       return VA_STATUS_ERROR_OPERATION_FAILED;
    }

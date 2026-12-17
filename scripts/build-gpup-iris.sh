@@ -23,7 +23,7 @@ patch -s --batch --fuzz=0 -p1 <"$src/mesa-$version.patch"
 cp "$src/gpup_anv.c" src/intel/vulkan/
 dest=src/gallium/drivers/iris/gpup
 mkdir "$dest"
-cp "$src"/{wddm.c,wddm.h,iris_gpup.h} "$root/native/gpup"/{device.h,transport.h,nodes.h,arl_abi.h} \
+cp "$src"/{wddm.c,wddm.h,iris_gpup.h} "$root/native/gpup"/{device.h,transport.h,nodes.h,hw.h,backend.h,arl_backend.h,arl_abi.h} \
    "$root"/kernel/gpup/{gpup_drm.h,dxgdrm.h} "$dxg/d3dkmthk.h" "$dest/"
 "${LD:-ld}" -r "$native"/{va,gbm,gfx,cl}.o -o src/gallium/targets/dri/gpup_native.o
 cd "$out"

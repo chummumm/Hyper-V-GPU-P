@@ -4,7 +4,7 @@
 #pragma once
 static int convert_tiling(struct gpu *g, uintptr_t src, uintptr_t dst, unsigned w, unsigned h,
                   unsigned pitch, unsigned uv_rows, bool ten, bool upload) {
-   if (g->node != 3 || g->failed || g->pending || !src || !dst || src == dst ||
+   if (g->purpose != GPUP_PROCESS || g->failed || g->pending || !src || !dst || src == dst ||
        ((src | dst) & 4095) || !w || !h || (w | h) & 1 || w > 3840 || h > 2160 ||
        pitch < w * (ten ? 2 : 1) || pitch > 8192 || pitch % 128 ||
        uv_rows < h || uv_rows > 2176 || uv_rows % 32)

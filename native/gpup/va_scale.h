@@ -146,7 +146,7 @@ static Status scale_end(struct session *s, unsigned ctx) {
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
    s->scaled[dst]=ctx;
    REQ(s->scaled[dst] == ctx && out->size == v->dst.layout.size);
-   REQ(!gpup_scale_planes(v->hw, &s->frames[src], s->scaled[src] == ctx,
+   REQ(!s->video->scale(v->hw, &s->frames[src], s->scaled[src] == ctx,
                           &v->src, out->addr, &v->dst, &v->plan, &v->overlay));
    v->pending_dst=dst;
    v->pending_src=src;

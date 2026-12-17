@@ -68,7 +68,7 @@ static Status finish_target(V c, unsigned id) {
    if (to->fd<0 || to->tiled) return VA_STATUS_SUCCESS;
    const struct drm_state *drm=c->drm_state;
    struct readback *r=&s->linear_out;
-   if (!r->gpu.mem && init_hw(&r->gpu,drm->fd,UNIT,3)) return VA_STATUS_ERROR_OPERATION_FAILED;
+   if (!r->gpu.mem && init_hw(&r->gpu,drm->fd,UNIT,GPUP_PROCESS)) return VA_STATUS_ERROR_OPERATION_FAILED;
    r->cache.limit=MAX_SURFACES;
    const struct video_view *view=&s->views[id];
    const struct video_layout *l=&view->layout;

@@ -78,36 +78,10 @@ static int acquire_frame(struct gpu *g, struct gpup_frame *f, unsigned size, int
    if (f->reservation == MAP_FAILED)
       goto fail;
    f->addr = ((uintptr_t)f->reservation + UNIT - 1) & ~(uintptr_t)(UNIT - 1);
-   if (!f->addr || f->addr > (1ull << 47) - size)
-      goto fail;
-   struct d3dkmt_createstandardallocation heap = {.type = _D3DKMT_STANDARDALLOCATIONTYPE_EXISTINGHEAP,
-                                                  .existing_heap_data.size = size};
-   struct d3dddi_allocationinfo2 ai = {.sysmem = f->addr};
-   struct d3dkmt_createallocation ca = {.device = g->dev,
-                                        .standard_allocation = (uintptr_t)&heap,
-                                        .alloc_count = 1,
-                                        .allocation_info = (uintptr_t)&ai,
-                                        .flags = {.standard_allocation = 1, .existing_sysmem = 1}};
-   struct gpup_bind bind = {.abi = GPUP_ABI, .handle = prime.handle,
-                            .size = sizeof ca, .payload = (uintptr_t)&ca};
-   if (ioctl(g->fd, DRM_IOCTL_GPUP_BIND, &bind) < 0)
-      goto fail;
-   f->alloc = ai.allocation;
-   if (ioctl(g->fd, DRM_IOCTL_GEM_CLOSE, &drop))
-      goto fail;
+   if (bind_gem(g, prime.handle, f->addr, size, &f->alloc)) goto fail;
+   if (ioctl(g->fd, DRM_IOCTL_GEM_CLOSE, &drop)) goto fail;
    drop.handle = 0;
-   struct d3dddi_mapgpuvirtualaddress map = {.paging_queue = g->queue,
-                                             .base_address = f->addr,
-                                             .allocation = f->alloc,
-                                             .size_in_pages = size / 4096,
-                                             .protection.write = 1};
-   if (GPUP_CALL(g->fd, MAPGPUVIRTUALADDRESS, &map) < 0 || map.virtual_address != f->addr ||
-       !wait_for(g->ready, map.paging_fence_value))
-      goto fail;
-   struct d3dddi_makeresident mr = {.paging_queue = g->queue, .alloc_count = 1,
-                                    .allocation_list = (uintptr_t)&f->alloc};
-   if (GPUP_CALL(g->fd, MAKERESIDENT, &mr) < 0 || !wait_for(g->ready, mr.paging_fence_value))
-      goto fail;
+   if (map_resident(g, f->alloc, f->addr, size)) goto fail;
    return 0;
 fail:
    if (drop.handle)

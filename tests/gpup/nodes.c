@@ -2,9 +2,13 @@
 // Read all reported ordinal slots on the validated 7D67 GPU-P partition.
 // The optional signal test uses only KMT fences, no engine-specific batches.
 #include "device.h"
-static int signal_node(int fd, unsigned node) {
+static int signal_node(int fd, const struct gpup_route *route) {
    struct gpu g = {.fd = -1};
-   if (init_hw(&g, fd, UNIT, node)) return -1;
+   if (init_hw(&g, fd, UNIT, route->purpose)) return -1;
+   if (g.node != route->ordinal) {
+      shutdown_hw(&g);
+      return -1;
+   }
    int rc = 0;
    for (__u64 target = 1; target <= 8; target++) {
       struct d3dkmt_signalsynchronizationobjectfromgpu s = {
@@ -85,8 +89,9 @@ int main(int argc, char **argv) {
    uint32_t ids[7] = {0};
    struct d3dkmt_queryadapterinfo q = {.adapter = a[0].adapter_handle, .type = 31,
       .private_data = (uintptr_t)ids, .private_data_size = sizeof ids};
-   if (GPUP_CALL(fd, QUERYADAPTERINFO, &q) < 0 || ids[1] != 0x8086 || ids[2] != 0x7d67)
-      return 1;
+   if (GPUP_CALL(fd, QUERYADAPTERINFO, &q) < 0) return 1;
+   const struct gpup_backend *hw = gpup_lookup(ids[1], ids[2]);
+   if (hw != &arl_backend) return 1;
    int rc = 0;
    for (unsigned i = 0; i < 15; i++) {
       struct gpup_metadata m;
@@ -99,8 +104,10 @@ int main(int argc, char **argv) {
       for (unsigned j = 0; j < 32 && m.name[j]; j++)
          putchar(m.name[j] >= 32 && m.name[j] < 127 ? m.name[j] : '?');
       printf(" gpu_mmu=%u io_mmu=%u flags=%x", m.gpu_mmu, m.io_mmu, m.flags);
-      if (signals && matches_node(&m, i)) {
-         int test = signal_node(fd, i);
+      for (unsigned j=0; signals && j<hw->route_count; j++) {
+         const struct gpup_route *r = &hw->routes[j];
+         if (r != gpup_route_at(hw, r->purpose, 0) || !gpup_matches(r, &m)) continue;
+         int test = signal_node(fd, r);
          printf(" signals=%s", test ? "failed" : "8/8");
          if (test) rc = 1;
       }

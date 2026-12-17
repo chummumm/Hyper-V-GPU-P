@@ -75,7 +75,7 @@ int gpup_compute_square(int fd, const float input[64], float output[64]) {
 #include "square.inc"
    };
    struct gpu gpu = {.fd=-1};
-   if (!input || !output || init_hw(&gpu, fd, 9*UNIT, 5)) return -1;
+   if (!input || !output || init_hw(&gpu, fd, 9*UNIT, GPUP_COMPUTE)) return -1;
    uint8_t *p = gpu.mem;
    uintptr_t base=(uintptr_t)p, src=base+SRC, dst=base+DST;
    memcpy(p + SRC, input, 64*sizeof(float));

@@ -28,7 +28,7 @@ static uint8_t *reserve_readback(struct readback *r, int fd, VAImage *img) {
    unsigned span=UNIT+align_to(bytes,UNIT);
    if (r->gpu.mem && (r->gpu.failed || r->gpu.span<span) && release_readback(r))
       return NULL;
-   if (!r->gpu.mem && init_hw(&r->gpu,fd,span,3)) return NULL;
+   if (!r->gpu.mem && init_hw(&r->gpu,fd,span,GPUP_PROCESS)) return NULL;
    r->cache.limit=MAX_SURFACES;
    img->pitches[0]=img->pitches[1]=pitch;
    img->offsets[1]=pitch*uv;

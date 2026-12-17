@@ -141,7 +141,7 @@ static cl_int build_program(cl_program p,cl_uint n,const cl_device_id *list,cons
    uint64_t start=monotonic_us();
    char log[JIT_LOG]={0};
    struct jit_module *m=calloc(1,sizeof *m);
-   bool ok=m && jit_compile(m,compiler,p->source,p->bytes,p->options,log);
+   bool ok=m && jit_compile(m,compiler,p->ctx->gpu.hw->compiler_device,p->source,p->bytes,p->options,log);
    pthread_mutex_lock(&p->ctx->lock);
    if (ok) p->module=m;
    else free_module(m);
