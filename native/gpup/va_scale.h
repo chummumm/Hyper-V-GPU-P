@@ -69,6 +69,27 @@ static bool full_view(struct video_view *v, const VARectangle *r) {
    return true;
 }
 
+// Choose the subtitle transfer function from the video layer. The second
+// layer is a premultiplied BGRA canvas and may carry no colour metadata.
+static enum caption_space caption_space_for(const VAProcPipelineParameterBuffer *p) {
+   const VAProcColorProperties *c = &p->input_color_properties;
+   if (c->color_range == VA_SOURCE_RANGE_FULL)
+      return CAPTION_UNSUPPORTED;
+   if (p->surface_color_standard == VAProcColorStandardExplicit &&
+       c->colour_primaries == 9 && c->matrix_coefficients == 9 &&
+       c->transfer_characteristics == 16 && c->color_range == VA_SOURCE_RANGE_REDUCED)
+      return CAPTION_HDR10;
+   if (c->transfer_characteristics == 16 || c->transfer_characteristics == 18)
+      return CAPTION_UNSUPPORTED;
+   if (p->surface_color_standard == VAProcColorStandardNone ||
+       p->surface_color_standard == VAProcColorStandardBT709)
+      return CAPTION_BT709;
+   if (p->surface_color_standard == VAProcColorStandardExplicit &&
+       c->colour_primaries == 1 && c->matrix_coefficients == 1 && c->transfer_characteristics == 1)
+      return CAPTION_BT709;
+   return CAPTION_UNSUPPORTED;
+}
+
 static Status scale_params(struct session *s, unsigned ctx, VABufferID *ids, int count) {
    struct scale_ctx *v = &s->vpp[ctx - SCALE_CTX];
    REQ(v->hw && v->target && count == 1);
@@ -89,7 +110,9 @@ static Status scale_params(struct session *s, unsigned ctx, VABufferID *ids, int
       const VABlendState *b = p->blend_state;
       const VARectangle *r = p->output_region;
       struct caption a = s->captions[p->surface];
-      REQ(!v->layer && a.pixels && !v->src.layout.tenbit && !v->dst.layout.tenbit &&
+      a.space = v->overlay.space;
+      REQ(!v->layer && a.pixels && a.space != CAPTION_UNSUPPORTED &&
+          v->src.layout.tenbit == v->dst.layout.tenbit &&
           !p->surface_region && r && !r->x && !r->y &&
           r->width == v->dst.width && r->height == v->dst.height &&
           b && !(b->flags & ~(VA_BLEND_GLOBAL_ALPHA | VA_BLEND_PREMULTIPLIED_ALPHA)));
@@ -129,6 +152,7 @@ static Status scale_params(struct session *s, unsigned ctx, VABufferID *ids, int
                     p->surface_color_standard == VAProcColorStandardBT2020))
          return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
    }
+   v->overlay.space = ten ? caption_space_for(p) : CAPTION_BT709;
    v->pq = pq;
    v->linear = !(p->filter_flags & VA_FILTER_SCALING_FAST);
    v->input = p->surface;

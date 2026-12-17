@@ -311,7 +311,8 @@ static int process_planes(struct gpu *g, bool extend, int prime, const struct vi
       return -1;
    struct intel_buf layer = {0};
    bool blend = overlay->pixels != NULL;
-   if (blend && (pq || src->layout.tenbit || dst->layout.tenbit || caption_texture(ctx, overlay, &layer)))
+   if (blend && (pq || src->layout.tenbit != dst->layout.tenbit ||
+                 overlay->space == CAPTION_UNSUPPORTED || caption_texture(ctx, overlay, &layer)))
       return -1;
    unsigned len[2];
    for (unsigned i = 0; i < 2; i++) {
@@ -325,7 +326,13 @@ static int process_planes(struct gpu *g, bool extend, int prime, const struct vi
                            .uv=pq ? &uv : blend ? &layer : NULL};
       const uint32_t (*kernel)[4] = gen12p71_render_copy;
       unsigned bytes = sizeof gen12p71_render_copy;
-      if (blend) {
+      if (blend && overlay->space == CAPTION_HDR10) {
+         kernel = i ? pq_hdr10_uv : pq_hdr10_y;
+         bytes = i ? sizeof pq_hdr10_uv : sizeof pq_hdr10_y;
+      } else if (blend && dst->layout.tenbit) {
+         kernel = i ? pq_blend10_uv : pq_blend10_y;
+         bytes = i ? sizeof pq_blend10_uv : sizeof pq_blend10_y;
+      } else if (blend) {
          kernel = i ? pq_blend_uv : pq_blend_y;
          bytes = i ? sizeof pq_blend_uv : sizeof pq_blend_y;
       } else if (pq) {

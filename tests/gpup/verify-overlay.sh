@@ -50,3 +50,66 @@ if peak > 1:
     sys.exit(f'peak={peak}')
 print(f'frames=12 transparent=exact peak={peak}')
 PY
+
+# Exercise P010 without lossy encoding. Supply already premultiplied BGRA so
+# the reference is independent of FFmpeg's 8-bit premultiply rounding.
+python3 -B - "$scratch" "${ff[@]}" <<'PY'
+from array import array
+from pathlib import Path
+import subprocess
+import sys
+
+scratch = Path(sys.argv[1])
+n = 320 * 192
+stride = n * 3 // 2
+src = array('H', ((64 + i*53 % 877) << 6 for i in range(n)))
+src.extend((64 + i*37 % 897) << 6 for i in range(n//2))
+colors = [(0,0,0,0), (1,1,1,255), (0,0,0,255), (1,0,0,255),
+          (0,1,0,255), (0,0,1,255), (1,1,1,128), (0,0,1,128)]
+(scratch/'base').write_bytes(src.tobytes() * len(colors))
+with (scratch/'sub').open('wb') as sub:
+    for r,g,b,a in colors:
+        pixel = bytes((b*a, g*a, r*a, a))
+        sub.write((bytes(320) + pixel*160 + bytes(320)) * 192)
+
+def pq(x):
+    t = (x * .0203)**(2610/16384)
+    return ((3424/4096 + 2413/128*t) / (1 + 2392/128*t))**(2523/32)
+
+def reference(r, g, b, hdr):
+    kr, kb = .2126, .0722
+    if hdr:
+        kr, kb = .2627, .0593
+        r, g, b = (pq(.627404*r + .329283*g + .043313*b),
+                   pq(.069097*r + .919540*g + .011363*b),
+                   pq(.016391*r + .088013*g + .895596*b))
+    y = kr*r + (1-kr-kb)*g + kb*b
+    return 64+876*y, 512+448*(b-y)/(1-kb), 512+448*(r-y)/(1-kr)
+
+for primaries, trc, matrix in [('bt709','bt709','bt709'), ('bt2020','smpte2084','bt2020nc')]:
+    cmd = sys.argv[2:] + [
+        '-init_hw_device', 'vaapi=va:/dev/dri/renderD128', '-filter_hw_device', 'va',
+        '-f', 'rawvideo', '-pix_fmt', 'p010le', '-s', '320x192', '-r', '24',
+        '-color_range', 'tv', '-color_primaries', primaries, '-color_trc', trc,
+        '-colorspace', matrix, '-i', str(scratch/'base'),
+        '-f', 'rawvideo', '-pix_fmt', 'bgra', '-s', '320x192', '-r', '24', '-i', str(scratch/'sub'),
+        '-filter_complex', '[0:v]hwupload[v];[1:v]hwupload[s];[v][s]overlay_vaapi,hwdownload,format=p010le',
+        '-pix_fmt', 'p010le', '-f', 'rawvideo', 'pipe:1']
+    dst = array('H', subprocess.check_output(cmd))
+    if len(dst) != stride*len(colors) or any(x & 63 for x in dst):
+        sys.exit(f'{trc}: invalid P010 size or padding')
+    peak = 0
+    for i, (r,g,b,a) in enumerate(colors):
+        color = reference(r, g, b, trc == 'smpte2084')
+        for j, base in enumerate(src):
+            actual = dst[i*stride+j]
+            if not a or not 80 <= j%320 < 240:
+                if actual != base:
+                    sys.exit(f'{trc}: transparent mismatch frame={i} index={j}')
+                continue
+            value = (base >> 6)*(1-a/255) + color[0 if j<n else 1+j%2]*(a/255)
+            peak = max(peak, abs(round(value)-(actual >> 6)))
+    if peak > 1:
+        sys.exit(f'{trc}: peak={peak}')
+    print(f'P010 {trc} frames={len(colors)} transparent=exact peak={peak}')
+PY

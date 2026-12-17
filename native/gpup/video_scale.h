@@ -3,7 +3,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 struct gpu;
+enum caption_space { CAPTION_UNSUPPORTED, CAPTION_BT709, CAPTION_HDR10 };
 struct caption {
+   enum caption_space space;
    uint8_t *pixels;
    unsigned width, height;
    uint64_t serial;
