@@ -16,7 +16,7 @@ select_native() {
   echo 'gpup-video: no accessible GPU-P DRM render device' >&2
   exit 1
 }
-case "${1:-}" in info|decode|decode10|encode|transcode) select_native;; esac
+case "${1:-}" in info|decode|decode10|encode|transcode|sdr|dolby-sdr) select_native;; esac
 usage() {
   cat <<'END'
 gpup-video info
@@ -24,6 +24,8 @@ gpup-video decode INPUT OUTPUT.nv12
 gpup-video decode10 INPUT OUTPUT.p010
 gpup-video encode h264|hevc|vp9|av1 INPUT OUTPUT.mkv
 gpup-video transcode h264|hevc|vp9|av1 INPUT OUTPUT.mkv
+gpup-video sdr INPUT OUTPUT.mkv [WIDTH]
+gpup-video dolby-sdr INPUT OUTPUT.mkv [WIDTH]
 
 Decode writes raw NV12. Decode10 writes P010 for 10-bit input. No audio is written.
 Encode uses software input decoding and VAAPI hardware encoding. Frames use
@@ -31,9 +33,13 @@ inter prediction with a 30-frame GOP. The first audio stream is copied when pres
 Transcode keeps decoded VAAPI frames on the GPU for the VAAPI encoder.
 Decode supports 8-bit 4:2:0 H.264, HEVC, VP9 or AV1. For 10-bit 4:2:0
 HEVC, VP9 or AV1 use decode10, or transcode to HEVC or AV1 at 10 bits.
-Encode uploads 8-bit NV12. No HDR tone mapping is applied by this helper.
+Encode uploads 8-bit NV12. Transcode preserves the source transfer function.
+Both SDR modes need full FFmpeg 7.1 and ffprobe (GPUP_SDR_TOOLS, default /usr/bin).
+sdr converts tagged limited-range BT.2020 HLG or PQ to BT.709 H.264 using VA.
+dolby-sdr uses a full FFmpeg build with libplacebo, Vulkan and VA for single-layer
+Dolby Vision. Both SDR modes default to source width and copy the first audio stream.
 VP9 output requires vp9_vaapi, 256 to 1920 wide in steps of 16, and 128 to 1088 high in steps of 8.
-Both encoding modes accept MP4 or Matroska. Files are never overwritten.
+All encoding modes accept MP4 or Matroska. Files are never overwritten.
 END
 }
 case "${1:-}" in
@@ -43,6 +49,66 @@ case "${1:-}" in
     if [[ "$1" == decode10 ]]; then pix=p010le; fi
     [ "$#" -eq 3 ] || { usage >&2; exit 2; }
     exec "$root/ffmpeg" -hide_banner -nostdin -xerror -n -hwaccel vaapi -hwaccel_device "$node" -hwaccel_output_format vaapi -i "$2" -map 0:v:0 -an -vf "hwdownload,format=$pix" -pix_fmt "$pix" -f rawvideo "$3" ;;
+  sdr|dolby-sdr)
+    [[ $# == 3 || $# == 4 ]] || { usage >&2; exit 2; }
+    [[ -f "$2" && ! -e "$3" && ! -L "$3" ]] || { echo 'Use a local input and a new output path.' >&2; exit 1; }
+    case "$3" in *.mkv|*.mp4) ;; *) usage >&2; exit 2;; esac
+    size=
+    if [[ $# == 4 ]]; then
+      [[ $4 =~ ^[1-9][0-9]{2,3}$ ]] && (( $4 >= 128 && $4 <= 3840 && $4 % 2 == 0 )) ||
+        { echo 'Output width must be even and in [128,3840].' >&2; exit 2; }
+      size="w=$4:h=-2:"
+    fi
+    tools=${GPUP_SDR_TOOLS:-/usr/bin}
+    ff="$tools/ffmpeg"
+    [[ -x "$ff" && -x "$tools/ffprobe" ]] ||
+      { echo 'SDR conversion requires full FFmpeg and ffprobe.' >&2; exit 1; }
+    # scale_vaapi writes its own frame tags. Forcing a second colorspace
+    # negotiation on the encoder inserts an unsupported software scaler.
+    tags=()
+    device=(-filter_hw_device va)
+    vf="scale_vaapi=${size}format=nv12:out_color_matrix=bt709:out_color_transfer=bt709:out_color_primaries=bt709:out_range=limited"
+    if [[ $1 == dolby-sdr ]]; then
+      # The minimal FFmpeg build has no Vulkan filters. Check the decoded
+      # frame side data as well as the container before requesting reshaping.
+      meta=$("$tools/ffprobe" -v error -select_streams v:0 -read_intervals '%+#12' \
+         -show_entries 'frame_side_data=side_data_type:stream_side_data=dv_profile,rpu_present_flag,el_present_flag,dv_bl_signal_compatibility_id' \
+         -of default=nw=1 -i "$2")
+      if ! grep -qxE 'dv_profile=(5|8)' <<<"$meta" || ! grep -qx 'rpu_present_flag=1' <<<"$meta" ||
+         ! grep -qx 'el_present_flag=0' <<<"$meta" || ! grep -qx 'side_data_type=Dolby Vision Metadata' <<<"$meta"; then
+        echo 'Expected single-layer Dolby Vision with parsed RPU metadata in the first 12 packets.' >&2
+        exit 1
+      fi
+      export VK_DRIVER_FILES="$native/gpup_icd.json"
+      # Share the derived Vulkan device with libplacebo. Its render target
+      # needs COLOR_ATTACHMENT. FFmpeg exports the encoder pool as STORAGE,
+      # so the last compute pass writes both planes without CPU transfers.
+      tags=(-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv)
+      device=(-init_hw_device vulkan=vk@va -filter_hw_device vk)
+      vf="hwmap=mode=read,libplacebo=${size}format=nv12:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:apply_dolbyvision=1"
+      vf+=",scale_vulkan=w=iw:h=ih:scaler=nearest,hwmap=derive_device=vaapi:mode=write:reverse=1,format=vaapi"
+    else
+      meta=$("$tools/ffprobe" -v error -select_streams v:0 \
+        -show_entries 'stream=color_range,color_space,color_primaries,color_transfer:stream_side_data=dv_profile,dv_bl_signal_compatibility_id' \
+        -of default=nw=1 -i "$2")
+      if ! grep -qx 'color_range=tv' <<<"$meta" || ! grep -qx 'color_space=bt2020nc' <<<"$meta" ||
+         ! grep -qx 'color_primaries=bt2020' <<<"$meta" ||
+         ! grep -qxE 'color_transfer=(smpte2084|arib-std-b67)' <<<"$meta" ||
+         { grep -q '^dv_profile=' <<<"$meta" && ! grep -qxE 'dv_bl_signal_compatibility_id=(1|4|6)' <<<"$meta"; }; then
+        echo 'Expected tagged limited-range BT.2020 PQ or HLG with a compatible base layer.' >&2
+        exit 1
+      fi
+      # Frame metadata can be copied to the output container even though
+      # the H.264 bitstream already identifies the new BT.709 primaries.
+      for type in MASTERING_DISPLAY_METADATA CONTENT_LIGHT_LEVEL DYNAMIC_HDR_PLUS DYNAMIC_HDR_VIVID DOVI_RPU_BUFFER DOVI_METADATA; do
+        vf+=",sidedata=mode=delete:type=$type"
+      done
+    fi
+    exec "$ff" -nostdin -hide_banner -n -xerror -init_hw_device "vaapi=va:$node" "${device[@]}" \
+      -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi -i "$2" \
+      -map 0:v:0 -map '0:a:0?' -c:a copy -vf "$vf" -c:v h264_vaapi -low_power 1 \
+      "${tags[@]}" \
+      -qp 21 -g 30 -bf 0 -async_depth 1 "$3" ;;
   encode|transcode)
     [ "$#" -eq 4 ] || { usage >&2; exit 2; }
     case "$2" in h264|hevc|vp9|av1) ;; *) usage >&2;exit 2 ;; esac

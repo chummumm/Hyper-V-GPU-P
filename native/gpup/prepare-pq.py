@@ -53,7 +53,57 @@ def maximum(dst, a, b):
     op('add', dst, a, 52, sat=True)
     op('add', dst, dst, b)
 
-def hdr10_caption():
+# BT.2100 HLG with an ideal black, 1000 cd/m² display and system gamma
+# 1.2. Both curve segments meet with the same slope. Use a bounded
+# transition narrower than a ten-bit code, without SIMD control flow.
+HLG_A, HLG_B, HLG_C = 0.17883277, 0.28466892, 0.55991073
+LN2 = 0.6931471805599453
+
+def join_curve(dst, reg, threshold, low, high):
+    op('add', 56, reg, -threshold)
+    op('mul', 56, 56, 65536.0, sat=True)
+    op('mul', 58, low, -1.0)
+    op('add', 58, high, 58)
+    op('mul', 58, 58, 56)
+    op('add', dst, low, 58, sat=True)
+
+def hlg_display():
+    # Invert the signal OETF to scene light. The OOTF uses a common
+    # luminance gain for all components, not a per-channel gamma.
+    for r in (28, 30, 32):
+        op('mul', 52, r, r)
+        op('mul', 52, 52, 1/3)
+        op('add', 54, r, -HLG_C)
+        op('mul', 54, 54, 1/(HLG_A*LN2))
+        op('math.exp', 54, 54)
+        op('add', 54, 54, HLG_B)
+        op('mul', 54, 54, 1/12)
+        join_curve(r, r, .5, 52, 54)
+    dot(46, [28,30,32], [.2627,.6780,.0593], 0.0)
+    power(46, .2)
+    op('mul', 46, 46, .1)  # Convert to the same 10,000-nit units as PQ.
+    for r in (28, 30, 32):
+        op('mul', r, r, 46)
+
+def hlg_caption():
+    # Inverse OOTF. Bound the luminance at black before the negative power.
+    dot(46, [34,36,38], [.2627,.6780,.0593], 1e-10)
+    power(46, 1/1.2-1)
+    op('mul', 46, 46, (.203)**(1/1.2))
+    for dst, r in [(20,34), (22,36), (24,38)]:
+        op('mul', r, r, 46, sat=True)
+        op('mul', 52, r, 3.0)
+        power(52, .5)
+        op('add', 54, r, -HLG_B/12, sat=True)
+        op('add', 54, 54, 1e-10)
+        op('mul', 54, 54, 12.0)
+        op('math.log', 54, 54)
+        op('mul', 54, 54, HLG_A*LN2)
+        op('add', 54, 54, HLG_C)
+        join_curve(dst, r, 1/12, 52, 54)
+        op('mul', dst, dst, 26)
+
+def hdr_caption(space):
     # Undo coverage before changing primaries. Treat the SDR canvas as
     # gamma 2.2 with 203 cd/m² reference white. Protect transparent pixels.
     op('add', 32, 26, 1e-10)
@@ -61,10 +111,13 @@ def hdr10_caption():
     for reg in (20, 22, 24):
         op('mul', reg, reg, 32, sat=True)
         power(reg, 2.2)
-    # Linear BT.709 to BT.2020, followed by the ST 2084 inverse EOTF.
+    # Linear BT.709 to BT.2020, followed by the output transfer function.
     dot(34, [20,22,24], [0.627404,0.329283,0.043313], 0.0)
     dot(36, [20,22,24], [0.069097,0.919540,0.011363], 0.0)
     dot(38, [20,22,24], [0.016391,0.088013,0.895596], 0.0)
+    if space == 'SUB_HLG':
+        hlg_caption()
+        return
     for dst, reg in [(20,34), (22,36), (24,38)]:
         op('mul', reg, reg, 203 / 10000)
         power(reg, 2610 / 16384)
@@ -85,13 +138,16 @@ def round_p010(dst, reg):
     op('rnde', reg, reg)
     op('mul', dst, reg, 64/65535)
 
-def map_hdr10():
+def map_hdr(color):
     # Non-constant luminance BT.2020 Y'CbCr.
     dot(28, [12,22], [1.0,1.4746], 0.0, True)
     dot(30, [12,20,22], [1.0,-0.1645531268,-0.5713531268], 0.0, True)
     dot(32, [12,20], [1.0,1.8814], 0.0, True)
-    for channel in [28,30,32]:
-        pq(channel)
+    if color == 'VIDEO_HLG709':
+        hlg_display()
+    else:
+        for channel in [28,30,32]:
+            pq(channel)
     # Linear BT.2020 to BT.709 primaries, clip negative/out-of-gamut components.
     dot(34, [28,30,32], [1.660491,-0.587641,-0.072850], 0.0, True)
     dot(36, [28,30,32], [-0.124550,1.132900,-0.008350], 0.0, True)
@@ -148,8 +204,8 @@ def convert(color, src10, dst10, chroma):
     for reg, offset, span in [(12, 16, 219), (20, 128, 224), (22, 128, 224)]:
         op('mul', reg, reg, 1 / (unit(src10) * span))
         op('add', reg, reg, -offset / span)
-    if color == 'VIDEO_PQ709':
-        map_hdr10()
+    if color in ('VIDEO_PQ709', 'VIDEO_HLG709'):
+        map_hdr(color)
         kr, kb = BT709
     else:
         kr, kb = BT601 if color == 'VIDEO_601_709' else BT709
@@ -170,9 +226,9 @@ def convert(color, src10, dst10, chroma):
 def composite(space, dst10, chroma):
     # Premultiplied BGRA sampled as RGBA. Apply limited range offsets
     # in proportion to coverage, including on the chroma grid.
-    if space == 'SUB_PQ':
-        hdr10_caption()
-    kr, kb = {'SUB_PQ': BT2020, 'SUB_709': BT709, 'SUB_601': BT601}[space]
+    if space in ('SUB_PQ', 'SUB_HLG'):
+        hdr_caption(space)
+    kr, kb = {'SUB_PQ': BT2020, 'SUB_HLG': BT2020, 'SUB_709': BT709, 'SUB_601': BT601}[space]
     u = unit(dst10)
     dot(28, [20,22,24], [kr,1-kr-kb,kb], 0.0)
     op('mul', 30, 26, -1.0)
@@ -216,8 +272,8 @@ def shader(color, src10, dst10, space, transform, chroma):
 def variants():
     from itertools import product
     for color, src10, dst10 in product(
-            ['VIDEO_KEEP', 'VIDEO_PQ709', 'VIDEO_601_709', 'VIDEO_709_601'], range(2), range(2)):
-        if color == 'VIDEO_PQ709' and not src10:
+            ['VIDEO_KEEP', 'VIDEO_PQ709', 'VIDEO_HLG709', 'VIDEO_601_709', 'VIDEO_709_601'], range(2), range(2)):
+        if color in ('VIDEO_PQ709', 'VIDEO_HLG709') and not src10:
             continue
         spaces = ['SUB_NONE']
         if color != 'VIDEO_709_601':
@@ -225,7 +281,7 @@ def variants():
         if color in ('VIDEO_KEEP', 'VIDEO_709_601'):
             spaces.append('SUB_601')
         if color == 'VIDEO_KEEP' and src10 and dst10:
-            spaces.append('SUB_PQ')
+            spaces.extend(['SUB_PQ', 'SUB_HLG'])
         for space, transform, chroma in product(spaces, range(2), range(2)):
             yield color, src10, dst10, space, transform, chroma
 

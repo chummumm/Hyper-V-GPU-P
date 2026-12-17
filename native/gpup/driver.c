@@ -85,6 +85,7 @@ struct session {
    unsigned scaled[VA_SLOTS + 1];
    unsigned width, height, pitch, uv, surface, stride, target;
    bool explicit_layout[YUV_SLOTS + 1], exported[YUV_SLOTS + 1];
+   bool write_pool[YUV_SLOTS + 1];
    bool used[VA_SLOTS + 1], valid[VA_SLOTS + 1], sdr[VA_SLOTS + 1];
    struct buffer b[SLOTS];
    pthread_mutex_t lock;
@@ -589,7 +590,7 @@ static Status drop_locked(struct session *s, VASurfaceID *ids, int n) {
       free(s->captions[ids[i]].pixels);
       s->captions[ids[i]] = (struct caption){0};
       s->sdr[ids[i]] = false;
-      if (ids[i] <= YUV_SLOTS) s->exported[ids[i]] = false;
+      if (ids[i] <= YUV_SLOTS) s->exported[ids[i]] = s->write_pool[ids[i]] = false;
       s->scaled[ids[i]] = 0;
       s->used[ids[i]] = s->valid[ids[i]] = false;
    }
@@ -718,7 +719,8 @@ static Status destroy_locked(V c, VAContextID id) {
       gpup_3d_counters(v->hw, &stats);
       fprintf(stderr, "native-VA scale frames=%lu imports=%lu hits=%lu evictions=%lu mode=%s\n",
               stats.completions, stats.imports, stats.reuse, stats.evictions,
-              v->plan.color == VIDEO_PQ709 ? "pq709" : v->plan.linear ? "linear" : "nearest");
+              v->plan.color == VIDEO_PQ709 ? "pq709" : v->plan.color == VIDEO_HLG709 ? "hlg709" :
+              v->plan.linear ? "linear" : "nearest");
       int rc = 0;
       for (unsigned i = 1; i <= VA_SLOTS; i++)
          if (s->scaled[i] == id) {
@@ -1259,14 +1261,29 @@ static Status export_locked(V c, VASurfaceID id, uint32_t type, uint32_t flags, 
    if (type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
       return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
    REQ(desc && id && id<=YUV_SLOTS && s->used[id] && s->target!=id &&
-       !(flags & ~(VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS |
+       !(flags & ~(VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_WRITE_ONLY |
+                   VA_EXPORT_SURFACE_COMPOSED_LAYERS |
                    VA_EXPORT_SURFACE_SEPARATE_LAYERS)) &&
        !((flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) && (flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS)));
    const struct video_layout *layout = &s->views[id].layout;
+   // Reverse mapping lets a Vulkan producer write directly to an
+   // encoder input. Never redirect a display export, decode reference,
+   // active processing target or externally supplied pool to new storage.
+   bool write = flags & VA_EXPORT_SURFACE_WRITE_ONLY;
+   if (write) {
+      if (!(flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) ||
+          (flags & VA_EXPORT_SURFACE_READ_ONLY) || s->frames[id].alloc.v ||
+          (s->frames[id].size && !s->write_pool[id]) ||
+          s->scaled[id] || (id <= MAX_SURFACES && s->destinations[id].fd >= 0))
+         return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+      for (unsigned i = 0; i < VPP_COUNT; i++)
+         if (s->vpp[i].target == id || (s->vpp[i].target && s->vpp[i].input == id))
+            return VA_STATUS_ERROR_SURFACE_BUSY;
+   }
    // A display client may export separate R/GR textures before any decode.
    // Keep that linear output stable. Decode references remain in Tile4.
    // Explicitly negotiated or already allocated storage never changes layout.
-   if ((flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) && !s->explicit_layout[id] &&
+   if (!write && (flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) && !s->explicit_layout[id] &&
        id<=MAX_SURFACES && s->destinations[id].fd<0 && !s->frames[id].size && !s->valid[id]) {
       struct gpup_frame blank;
       const struct drm_state *drm=c->drm_state;
@@ -1304,7 +1321,16 @@ static Status export_frame(V c,VASurfaceID id,uint32_t type,uint32_t flags,void 
    pthread_mutex_lock(&s->lock);
    Status rc = id && id == s->enc.pending_input ? retire_hevc(s, VA_TIMEOUT_INFINITE) : 0;
    if (!rc) rc=export_locked(c,id,type,flags,desc);
-   if (!rc) s->exported[id] = true;
+   if (!rc) {
+      s->exported[id] = true;
+      if (flags & VA_EXPORT_SURFACE_WRITE_ONLY) {
+         // VA requires the client to complete external writes before
+         // consuming the shared surface. No VA producer fence is pending.
+         s->write_pool[id] = true;
+         s->valid[id] = true;
+         s->sdr[id] = false;
+      }
+   }
    pthread_mutex_unlock(&s->lock);
    return rc;
 }

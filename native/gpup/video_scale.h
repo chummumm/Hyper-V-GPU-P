@@ -5,8 +5,8 @@
 struct gpu;
 struct gpup_frame;
 // The VPP plan contains only value types. No VA pointers survive RenderPicture.
-enum video_color { VIDEO_KEEP, VIDEO_PQ709, VIDEO_601_709, VIDEO_709_601, VIDEO_COLORS };
-enum caption_color { SUB_NONE, SUB_709, SUB_601, SUB_PQ, SUB_COLORS };
+enum video_color { VIDEO_KEEP, VIDEO_PQ709, VIDEO_HLG709, VIDEO_601_709, VIDEO_709_601, VIDEO_COLORS };
+enum caption_color { SUB_NONE, SUB_709, SUB_601, SUB_PQ, SUB_HLG, SUB_COLORS };
 struct video_plan {
    enum video_color color;
    enum caption_color caption;

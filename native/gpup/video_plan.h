@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Normalize VA colour metadata and geometry once per picture, independently
-// of the decoder, encoder and application. Only a complete HDR10 declaration
-// may enable the static PQ curve.
+// of the decoder, encoder and application. Distinguish BT.2100 PQ and HLG by
+// explicit transfer characteristics, never by resolution or bit depth.
 #pragma once
 
 static enum caption_color video_space(VAProcColorStandardType standard, const VAProcColorProperties *c) {
    if (c->color_range == VA_SOURCE_RANGE_FULL) return SUB_NONE;
    if (standard == VAProcColorStandardExplicit && c->colour_primaries == 9 &&
-       c->matrix_coefficients == 9 && c->transfer_characteristics == 16 &&
-       c->color_range == VA_SOURCE_RANGE_REDUCED)
-      return SUB_PQ;
+       c->matrix_coefficients == 9 && c->color_range == VA_SOURCE_RANGE_REDUCED) {
+      if (c->transfer_characteristics == 16) return SUB_PQ;
+      if (c->transfer_characteristics == 18) return SUB_HLG;
+   }
    if (c->transfer_characteristics == 16 || c->transfer_characteristics == 18)
       return SUB_NONE;
    if (c->colour_primaries == 9 || c->matrix_coefficients == 9) return SUB_NONE;
@@ -50,10 +51,13 @@ static Status plan_video(struct video_plan *plan, const VAProcPipelineParameterB
       in->colour_primaries == out->colour_primaries &&
       in->transfer_characteristics == out->transfer_characteristics &&
       in->matrix_coefficients == out->matrix_coefficients;
-   if (from == SUB_PQ && to == SUB_709 && src->layout.tenbit &&
+   // The VA HDR10 filter carries mastering metadata for PQ only. HLG
+   // conversion is requested using the explicit output colour properties.
+   if ((from == SUB_PQ || (from == SUB_HLG && !p->num_filters)) &&
+       to == SUB_709 && src->layout.tenbit &&
        b == VAProcColorStandardExplicit && out->colour_primaries == 1 && out->matrix_coefficients == 1 &&
        out->transfer_characteristics == 1 && out->color_range == VA_SOURCE_RANGE_REDUCED) {
-      plan->color = VIDEO_PQ709;
+      plan->color = from == SUB_HLG ? VIDEO_HLG709 : VIDEO_PQ709;
       return VA_STATUS_SUCCESS;
    }
    if (p->num_filters) return VA_STATUS_ERROR_UNSUPPORTED_FILTER;

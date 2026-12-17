@@ -18,6 +18,8 @@ cd "$1"
 "${CC:-cc}" -O2 -Wall -Werror "$root/tests/gpup/check-pq.c" -lm -o check-pq
 "${CC:-cc}" -O2 -Wall -Werror -I"${VA:-/usr/include}" "$root/tests/gpup/check-vpp.c" \
  -l:libva.so.2 -l:libva-drm.so.2 -lm -o check-vpp
+"${CC:-cc}" -O2 -Wall -Werror -I"$MESA/include" "$root/tests/gpup/check-vulkan12.c" \
+ -l:libvulkan.so.1 -o check-vulkan12
 for test in nodes engines state; do
   "${CC:-cc}" -O2 -Wall -Werror -Wno-unused-function -I"$root/native/gpup" \
     -I"$root/kernel/gpup" -isystem "${DRMINC:-/usr/include/libdrm}" -I"$DXG" \

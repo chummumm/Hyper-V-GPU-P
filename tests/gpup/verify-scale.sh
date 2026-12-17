@@ -22,7 +22,7 @@ test_scale() {
   [[ $fmt == nv12 ]] || ob=2
   [[ $mode != nearest ]] || filter=fast
   local vf="scale_vaapi=w=$dw:h=$dh:mode=$filter:format=$fmt"
-  if [[ $mode == pq709 ]]; then
+  if [[ $mode == pq709 || $mode == hlg709 ]]; then
     # Raw NV12 has no color tags. Match the coded stream so swscale cannot
     # insert an implicit color conversion into the PSNR comparison.
     metadata=(-colorspace bt709 -color_range tv -color_primaries bt709 -color_trc bt709)
@@ -37,8 +37,10 @@ test_scale() {
     grep -q "Video: rawvideo.*p010le(tv, bt2020nc/bt2020/smpte2084" "$d/scale.log"
     echo "P010 output retains BT.2020 PQ"
   fi
-  if [[ $mode == pq709 ]]; then
-    ./check-pq "$sw" "$sh" "$dw" "$dh" "$frames" "$d/src" "$d/dst"
+  if [[ $mode == pq709 || $mode == hlg709 ]]; then
+    local -a curve=()
+    if [[ $mode == hlg709 ]]; then curve=(hlg); fi
+    ./check-pq "$sw" "$sh" "$dw" "$dh" "$frames" "$d/src" "$d/dst" "${curve[@]}"
   else
     ./check-scale "$sw" "$sh" "$dw" "$dh" "$ib" "$ob" "$mode" "$d/src" "$d/dst"
   fi
@@ -49,7 +51,7 @@ test_scale() {
     grep -q "native-VA scale frames=$frames .*mode=$mode" "$d/va.log"
     grep -q "native-VA AVC encoded=$frames " "$d/va.log"
     grep -q 'native-video completed=.* downloads=0$' "$d/va.log"
-    if [[ $mode == pq709 ]]; then
+    if [[ $mode == pq709 || $mode == hlg709 ]]; then
       "${ff[@]}" -v info -i "$d/transcode.264" -frames:v 1 -f null - 2>"$d/meta"
       grep -q 'yuv420p(tv, bt709' "$d/meta" || { grep 'Stream #' "$d/meta";return 1; }
       echo 'SPS limited BT.709'
@@ -88,6 +90,9 @@ if [[ $# == 3 ]]; then
   test_scale "$3/pq.hevc" 640 360 640 360 12 pq709 nv12
   test_scale "$3/pqu.hevc" 3840 2160 1920 1080 4 pq709 nv12
   test_scale "$3/pq.hevc" 640 360 448 252 12 nearest p010le
+  test_scale "$3/hlg.hevc" 640 360 320 180 12 hlg709 nv12
+  test_scale "$3/hlg.hevc" 640 360 640 360 12 hlg709 nv12
+  test_scale "$3/hlgu.hevc" 3840 2160 1920 1080 4 hlg709 nv12
   # Unchanged PQ metadata does not request SDR. Never discard the PQ tag
   # and merely truncate Main 10 into an 8-bit SDR-looking surface.
   if "${hw[@]}" -i "$3/pq.hevc" -vf 'scale_vaapi=format=nv12' -f null - 2>"$d/invalid"; then

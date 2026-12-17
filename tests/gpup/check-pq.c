@@ -4,6 +4,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+static int hlg;
 
 static double clamp(double v, double m) {
    return fmin(fmax(v, 0.), m);
@@ -12,6 +15,11 @@ static double clamp(double v, double m) {
 static double eotf(double v) {
    double x = pow(clamp(v, 1.), 1. / 78.84375);
    return 10000. * pow(fmax(x - 0.8359375, 0.) / (18.8515625 - 18.6875 * x), 1. / 0.1593017578125);
+}
+
+static double scene(double v) {
+   v = clamp(v, 1.);
+   return v <= .5 ? v*v/3. : (exp((v-.55991073)/.17883277)+.28466892)/12.;
 }
 
 static double sample(const uint16_t *p, int w, int h, int step, double u, double v) {
@@ -30,7 +38,13 @@ static void ref(const uint16_t *p, int w, int h, double u, double v, int codes[3
    double cr = (sample(p+w*h+1, w/2, h/2, 2, u, v) - 512.)/896.;
    double r = y + 2.*(1.-.2627)*cr, b = y + 2.*(1.-.0593)*cb;
    double g = (y-.2627*r-.0593*b)/.678;
-   r=eotf(r); g=eotf(g); b=eotf(b);
+   if (hlg) {
+      r=scene(r); g=scene(g); b=scene(b);
+      double gain = 1000.*pow(.2627*r+.678*g+.0593*b,.2);
+      r*=gain; g*=gain; b*=gain;
+   } else {
+      r=eotf(r); g=eotf(g); b=eotf(b);
+   }
    double rr = clamp( 1.660491*r - .587641*g - .072850*b, 10000.);
    double gg = clamp(-.124550*r + 1.132900*g - .008350*b, 10000.);
    double bb = clamp(-.018151*r - .100579*g + 1.118730*b, 10000.);
@@ -43,7 +57,8 @@ static void ref(const uint16_t *p, int w, int h, double u, double v, int codes[3
 }
 
 int main(int argc, char **argv) {
-   if (argc != 8)
+   hlg = argc == 9 && !strcmp(argv[8],"hlg");
+   if (argc != 8 && !hlg)
       return 2;
    int w = atoi(argv[1]), h = atoi(argv[2]), tw = atoi(argv[3]), th = atoi(argv[4]), frames = atoi(argv[5]);
    if (w<2 || h<2 || tw<2 || th<2 || w>3840 || tw>3840 || h>2160 || th>2160 ||
@@ -80,7 +95,7 @@ int main(int argc, char **argv) {
       return 2;
    for (int i=0; i<3; i++) {
       double mae=(double)sum[i]/samples[i];
-      printf("pq709 %c frames=%d max=%d mae=%.6f\n","YUV"[i],frames,peak[i],mae);
+      printf("%s709 %c frames=%d max=%d mae=%.6f\n",hlg ? "hlg" : "pq","YUV"[i],frames,peak[i],mae);
       ok &= peak[i]<=2 && mae<=.05;
    }
    free(p); free(q); fclose(src); fclose(dst);

@@ -596,6 +596,26 @@
        /* Some legacy (non-modifiers) consumers need the tiling to be set on
         * the BO.  In this case, we have a dedicated allocation.
         */
+--- a/src/intel/vulkan/anv_formats.c
++++ b/src/intel/vulkan/anv_formats.c
+@@ -2151,6 +2151,8 @@
+          }
+          break;
+       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
++         if (!physical_device->vk.supported_extensions.EXT_external_memory_host)
++            goto unsupported;
+          /* This memory handle has no restrictions on driverUUID nor deviceUUID,
+           * and therefore requires explicit memory layout.
+           */
+@@ -2439,6 +2441,8 @@
+       pExternalBufferProperties->externalMemoryProperties = opaque_fd_dma_buf_props;
+       return;
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
++      if (!physical_device->vk.supported_extensions.EXT_external_memory_host)
++         goto unsupported;
+       pExternalBufferProperties->externalMemoryProperties = userptr_props;
+       return;
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID:
 --- a/src/intel/vulkan/anv_instance.c
 +++ b/src/intel/vulkan/anv_instance.c
 @@ -30,6 +30,18 @@
@@ -802,7 +822,7 @@
        device->has_local = true;
        device->local_major = major(st.st_rdev);
        device->local_minor = minor(st.st_rdev);
-@@ -3323,12 +3342,23 @@
+@@ -3323,12 +3342,30 @@
                             device->vram_non_mappable.size != 0;
  
     get_device_extensions(device, &device->vk.supported_extensions);
@@ -818,7 +838,14 @@
     device->memory.heaps_budget =
        get_physical_device_budget(device->local_major, device->local_minor);
  
-+   device->vk.properties.apiVersion = VK_API_VERSION_1_1;
++   /* Cap the GPU-P backend independently of upstream ANV. Keep 1.1 if
++    * any mandatory 1.2 feature or promoted extension dependency is absent. */
++   const struct vk_features *f = &device->vk.supported_features;
++   const bool core12 = f->subgroupBroadcastDynamicId && f->imagelessFramebuffer &&
++      f->uniformBufferStandardLayout && f->shaderSubgroupExtendedTypes &&
++      f->separateDepthStencilLayouts && f->hostQueryReset && f->timelineSemaphore &&
++      f->samplerMirrorClampToEdge && f->drawIndirectCount;
++   device->vk.properties.apiVersion = core12 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
 +   device->vk.properties.conformanceVersion = (VkConformanceVersion){0};
 +   device->vk.properties.maxMemoryAllocationSize = 256ull << 20;
 +   snprintf(device->vk.properties.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE,

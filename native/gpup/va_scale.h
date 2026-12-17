@@ -148,7 +148,8 @@ static Status scale_end(struct session *s, unsigned ctx) {
                           &v->src, out->addr, &v->dst, &v->plan, &v->overlay));
    v->blends += !!v->overlay.pixels;
    s->views[dst] = v->dst;
-   s->sdr[dst] = v->plan.color == VIDEO_PQ709 || (v->plan.color == VIDEO_KEEP && s->sdr[src]);
+   s->sdr[dst] = v->plan.color == VIDEO_PQ709 || v->plan.color == VIDEO_HLG709 ||
+                 (v->plan.color == VIDEO_KEEP && s->sdr[src]);
    s->valid[dst] = true;
    return VA_STATUS_SUCCESS;
 }

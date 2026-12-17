@@ -80,17 +80,26 @@ def pq(x):
     t = (x * .0203)**(2610/16384)
     return ((3424/4096 + 2413/128*t) / (1 + 2392/128*t))**(2523/32)
 
-def reference(r, g, b, hdr):
+def reference(r, g, b, trc):
+    import math
+    def hlg(x):
+        return math.sqrt(3*x) if x <= 1/12 else .17883277*math.log(12*x-.28466892)+.55991073
     kr, kb = .2126, .0722
-    if hdr:
+    if trc != 'bt709':
         kr, kb = .2627, .0593
-        r, g, b = (pq(.627404*r + .329283*g + .043313*b),
-                   pq(.069097*r + .919540*g + .011363*b),
-                   pq(.016391*r + .088013*g + .895596*b))
+        r, g, b = (.627404*r + .329283*g + .043313*b,
+                   .069097*r + .919540*g + .011363*b,
+                   .016391*r + .088013*g + .895596*b)
+        if trc == 'arib-std-b67':
+            y = kr*r + (1-kr-kb)*g + kb*b
+            gain = .203 * (.203*y)**(-1/6) if y else 0
+            r, g, b = [hlg(x*gain) for x in (r,g,b)]
+        else:
+            r, g, b = [pq(x) for x in (r,g,b)]
     y = kr*r + (1-kr-kb)*g + kb*b
     return 64+876*y, 512+448*(b-y)/(1-kb), 512+448*(r-y)/(1-kr)
 
-for primaries, trc, matrix in [('bt709','bt709','bt709'), ('bt2020','smpte2084','bt2020nc')]:
+for primaries, trc, matrix in [('bt709','bt709','bt709'), ('bt2020','smpte2084','bt2020nc'), ('bt2020','arib-std-b67','bt2020nc')]:
     cmd = sys.argv[2:] + [
         '-init_hw_device', 'vaapi=va:/dev/dri/renderD128', '-filter_hw_device', 'va',
         '-f', 'rawvideo', '-pix_fmt', 'p010le', '-s', '320x192', '-r', '24',
@@ -104,7 +113,7 @@ for primaries, trc, matrix in [('bt709','bt709','bt709'), ('bt2020','smpte2084',
         sys.exit(f'{trc}: invalid P010 size or padding')
     peak = 0
     for i, (r,g,b,a) in enumerate(colors):
-        color = reference(r, g, b, trc == 'smpte2084')
+        color = reference(r, g, b, trc)
         for j, base in enumerate(src):
             actual = dst[i*stride+j]
             row = j//320 if j < n else 2*((j-n)//320)

@@ -67,7 +67,13 @@ static VAStatus submit(VAProcPipelineParameterBuffer *p, VAProcPipelineParameter
    return rc;
 }
 
-static double gray_pq(double code) {
+static double gray_hdr(double code, int hlg) {
+   if (hlg) {
+      double v = (code-16)/219;
+      double e = v <= .5 ? v*v/3 : (exp((v-.55991073)/.17883277)+.28466892)/12;
+      double l = 1000*pow(e,1.2);
+      return 16+219*pow(l/(l+100),1/2.4);
+   }
    double t = pow((code-16)/219, 32./2523);
    double l = pow(fmax(0,t-3424./4096)/(2413./128-2392./128*t),16384./2610);
    return 16+219*pow(l/(l+.01),1./2.4);
@@ -89,9 +95,9 @@ static void check(VASurfaceID dst, int ten, int rot, int mirror, int matrix, int
             int v = (yy >= H/2) ^ (mirror == VA_MIRROR_VERTICAL);
             for (int r = 0; r < rot; r++) { int tmp = u; u = v; v = !tmp; }
             int c = p ? 1+(x&1) : 0;
-            double l = pattern(64+u*160,32+v*96,0,matrix==9);
-            double val = pattern(64+u*160,32+v*96,c,matrix==9);
-            if (matrix == 9 && !c) val = gray_pq(l);
+            double l = pattern(64+u*160,32+v*96,0,matrix>=9);
+            double val = pattern(64+u*160,32+v*96,c,matrix>=9);
+            if (matrix >= 9 && !c) val = gray_hdr(l,matrix==18);
             if (matrix == 6 || matrix == 1 || (layer && x<64 && yy<64)) {
                double kr = matrix == 6 ? .299 : .2126, kb = matrix == 6 ? .114 : .0722;
                double a = (l-16)/219, r = a+2*(1-kr)*24/224, b = a-2*(1-kb)*32/224;
@@ -133,13 +139,13 @@ int main(void) {
    VARectangle crop = {32,16,256,160}, full = {0,0,W,H};
    VABlendState alpha = {.flags=VA_BLEND_PREMULTIPLIED_ALPHA};
    VAProcPipelineParameterBuffer overlay = {.surface=sub,.blend_state=&alpha,.output_region=&full};
-   int matrices[] = {0,6,1,9};
+   int matrices[] = {0,6,1,9,18};
    for (int ten = 0; ten <= 1; ten++) {
       VASurfaceID dst = surface(ten ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420);
-      for (int m = 0; m < 4; m++) {
-         int mat = matrices[m], pq = mat == 9;
-         VASurfaceID src = surface(pq || !ten ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420);
-         fill(src,pq || !ten,pq,0);
+      for (int m = 0; m < 5; m++) {
+         int mat = matrices[m], hdr = mat >= 9;
+         VASurfaceID src = surface(hdr || !ten ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420);
+         fill(src,hdr || !ten,hdr,0);
          if (!m) {
             VARectangle bad[] = {{1,0,256,160},{0,0,255,160},{0,0,256,0},{66,0,256,160}};
             for (unsigned j=0; j<sizeof bad/sizeof bad[0]; j++) {
@@ -154,15 +160,15 @@ int main(void) {
                .surface=src, .surface_region=&crop, .output_region=&full,
                .surface_color_standard=VAProcColorStandardExplicit,
                .output_color_standard=VAProcColorStandardExplicit,
-               .input_color_properties={.colour_primaries=pq?9:1,.transfer_characteristics=pq?16:1,
-                  .matrix_coefficients=mat?mat:1,.color_range=VA_SOURCE_RANGE_REDUCED},
+               .input_color_properties={.colour_primaries=hdr?9:1,.transfer_characteristics=mat==18?18:hdr?16:1,
+                  .matrix_coefficients=hdr?9:mat?mat:1,.color_range=VA_SOURCE_RANGE_REDUCED},
                .output_color_properties={.colour_primaries=1,.transfer_characteristics=1,
                   .matrix_coefficients=mat==1?6:1,.color_range=VA_SOURCE_RANGE_REDUCED},
                .rotation_state=r,.mirror_state=j,
             };
-            if (pq && !r && !j) {
+            if (mat==18 && !r && !j) {
                VAProcPipelineParameterBuffer hlg = p;
-               hlg.input_color_properties.transfer_characteristics = 18;
+               hlg.input_color_properties.matrix_coefficients = 10;
                VA(vaBeginPicture(display,ctx,dst));
                if (submit(&hlg,NULL) != VA_STATUS_ERROR_UNSUPPORTED_FILTER ||
                    vaEndPicture(display,ctx) == VA_STATUS_SUCCESS) return 6;
@@ -189,7 +195,7 @@ int main(void) {
          VA(submit(&pass,NULL));
          VA(vaEndPicture(display,ctx));
          VA(vaSyncSurface(display,next));
-         check(next,ten,3,2,9,1);
+         check(next,ten,3,2,18,1);
       }
       VA(vaDestroySurfaces(display,&next,1));
       VA(vaDestroySurfaces(display,&dst,1));
