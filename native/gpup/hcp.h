@@ -156,8 +156,7 @@ static unsigned hevc_decode(struct session *s, const VAPictureParameterBufferHEV
                return 0;
             const VAPictureHEVC *r = p->ReferenceFrames + k;
             if (r->flags & (VA_PICTURE_HEVC_INVALID | VA_PICTURE_HEVC_FIELD_PIC) ||
-                !r->picture_id || r->picture_id > MAX_SURFACES || r->picture_id == s->target ||
-                !s->valid[r->picture_id])
+                !decode_reference(s,r->picture_id))
                return 0;
             if (slot[k] == 0xff) {
                if (refs == 8)

@@ -149,7 +149,66 @@ static void test_rate(void) {
    }
 }
 
+// Chromium allocates 64-aligned reconstructions before importing the visible
+// GBM frame. A regular file is sufficient for descriptor validation here.
+// No GPU work is submitted and neither plane is mapped.
+static void test_av1_import(void) {
+   struct session *s=calloc(1,sizeof *s);
+   assert(s && !pthread_mutex_init(&s->lock,NULL));
+   for (unsigned i=1;i<=MAX_SURFACES;i++) s->destinations[i].fd=-1;
+   struct VADriverContext ctx={.pDriverData=s};
+   VASurfaceID ids[2]={0};
+   VAImage image;
+   assert(!surfaces(&ctx,VA_RT_FORMAT_YUV420,1280,768,ids,1,NULL,0));
+   assert(derive_image(&ctx,ids[0],&image)==VA_STATUS_ERROR_OPERATION_FAILED);
+   assert(derive_image(&ctx,VA_INVALID_SURFACE,&image)==VA_STATUS_ERROR_INVALID_SURFACE);
+   char path[]="./av1-input-XXXXXX";
+   int fd=mkstemp(path);
+   assert(fd>=0 && !unlink(path));
+   unsigned size=align_to(1280*(736+384),UNIT);
+   assert(!ftruncate(fd,size));
+   uintptr_t handle=fd;
+   VASurfaceAttribExternalBuffers d={
+      .pixel_format=VA_FOURCC_NV12,.width=1280,.height=720,.data_size=size,
+      .num_planes=2,.pitches={1280,1280},.offsets={0,1280*736},
+      .num_buffers=1,.buffers=&handle,
+   };
+   VASurfaceAttrib attrs[]={
+      {.type=VASurfaceAttribMemoryType,
+       .value={.type=VAGenericValueTypeInteger,.value.i=VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME}},
+      {.type=VASurfaceAttribExternalBufferDescriptor,
+       .value={.type=VAGenericValueTypePointer,.value.p=&d}},
+   };
+   s->enc.active=true;
+   s->enc.width=1280;
+   s->enc.height=768;
+   assert(surfaces(&ctx,VA_RT_FORMAT_YUV420,1280,720,ids+1,1,attrs,2)==VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE);
+   s->enc.av1=true;
+   assert(surfaces(&ctx,VA_RT_FORMAT_YUV420,1280,640,ids+1,1,attrs,2)==VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE);
+   d.offsets[1]-=1280;
+   assert(surfaces(&ctx,VA_RT_FORMAT_YUV420,1280,720,ids+1,1,attrs,2)==VA_STATUS_ERROR_INVALID_PARAMETER);
+   d.offsets[1]+=1280;
+   assert(!surfaces(&ctx,VA_RT_FORMAT_YUV420,1280,720,ids+1,1,attrs,2));
+   close(fd);
+   assert(!begin(&ctx,ENCODE_CTX,ids[1]) && s->enc.external);
+   assert(s->views[ids[1]].layout.height==720 && s->height==768);
+   // The client may start decoding before dropping the encoder pool.
+   struct active_config cfg={.kind=AV1_CONFIG,.attrs={{VAConfigAttribRTFormat,VA_RT_FORMAT_YUV420}}};
+   select_decode_layout(s,&cfg,1280,720);
+   assert(s->height==720 && !s->tenbit && s->views[ids[0]].layout.height==768);
+   s->valid[ids[0]]=true;
+   assert(!decode_reference(s,ids[0]));
+   cfg.attrs[0].value=VA_RT_FORMAT_YUV420_10;
+   select_decode_layout(s,&cfg,1280,720);
+   assert(s->tenbit && !s->views[ids[1]].layout.tenbit);
+   assert(!drop_surfaces(&ctx,ids,2));
+   assert(derive_image(&ctx,ids[0],&image)==VA_STATUS_ERROR_INVALID_SURFACE);
+   pthread_mutex_destroy(&s->lock);
+   free(s);
+}
+
 int main(void) {
+   test_av1_import();
    test_combined();
    test_rate();
    test_qindex();

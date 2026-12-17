@@ -106,7 +106,7 @@ static unsigned av1_decode(struct session *s, const VADecPictureParameterBufferA
       if (index > 7 || (unsigned)p->wm[i-1].wmtype > 3)
          return 0;
       unsigned id = p->ref_frame_map[index];
-      if (!id || id > MAX_SURFACES || !s->valid[id] || id == s->target)
+      if (!decode_reference(s,id))
          return 0;
       ids[i] = id;
       cur->saved[i-1] = s->av1[id].hint;

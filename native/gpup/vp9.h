@@ -75,7 +75,7 @@ static unsigned vp9_decode(struct session *s, const VADecPictureParameterBufferV
    uint8_t ids[3] = {0};
    for (unsigned i = 0; !key && i < 3; i++) {
       unsigned id = p->reference_frames[indices[i]];
-      if (!id || id > MAX_SURFACES || id == s->target || !s->valid[id])
+      if (!decode_reference(s,id))
          return 0;
       ids[i] = id;
    }

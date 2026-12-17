@@ -113,6 +113,12 @@ struct session {
       uint8_t *data;
    } dl[DOWNLOADS];
 };
+// Only the active decoder owns these addresses and prediction data.
+// Frames retained after context teardown remain usable by VA consumers.
+static bool decode_reference(const struct session *s, unsigned id) {
+   return id && id <= MAX_SURFACES && id != s->target && s->valid[id] &&
+          !s->scaled[id] && s->frames[id].alloc.v;
+}
 #include "mfx.h"
 #include "hcp.h"
 #include "vp9.h"
@@ -492,10 +498,16 @@ static Status surfaces_locked(V c, unsigned format, unsigned w, unsigned h, VASu
    // Keep hardware reference indices in [1, MAX_SURFACES]. A second
    // pool can have a different format, size, pitch and chroma-plane offset.
    bool primary = !s->width || (width == s->width && height == s->height && tenbit == s->tenbit);
+   // AV1 reconstruction pools use 64-pixel superblocks. The imported
+   // source has its own pitch and extent, checked again against the
+   // picture parameters and encoder allocation in av1_encode.h.
+   bool av1_input = external && s->enc.active && s->enc.av1 &&
+                    align_to(width,64)==align_to(s->enc.width,64) &&
+                    align_to(height,64)==align_to(s->enc.height,64);
    if (linear && !primary) return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
    unsigned first = rgb ? YUV_SLOTS + 1 : primary ? 1 : MAX_SURFACES + 1;
    unsigned last = rgb ? VA_SLOTS : (external || linear) ? MAX_SURFACES : YUV_SLOTS;
-   if (external && (rgb || n!=1 || (s->width && !primary) || h>2160))
+   if (external && (rgb || n!=1 || (!primary && !av1_input) || h>2160))
       return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
    if (external) first=1;
    unsigned available = 0;
@@ -577,13 +589,29 @@ static Status drop_surfaces(V c, VASurfaceID *ids, int n) {
    pthread_mutex_unlock(&s->lock);
    return rc;
 }
-static Status create(V c, VAConfigID id, int w, int h, int flags, VASurfaceID *targets, int n,
-                     VAContextID *ctx) {
+// An empty render-target list lets the decoder allocate on demand.
+// Pending encoder reconstructions and exported pictures retain their
+// own views and must not dictate the geometry of the next decoder.
+static void select_decode_layout(struct session *s, const struct active_config *cfg,
+                                 unsigned w, unsigned h) {
+   unsigned width=align_to(w,16), height=align_to(h,16);
+   bool ten=ten_bit_config(cfg->kind);
+   if (cfg->kind==AV1_CONFIG) {
+      unsigned format=cfg->attrs[0].value;
+      ten=format==VA_RT_FORMAT_YUV420_10 ||
+          ((format & VA_RT_FORMAT_YUV420_10) && s->width==width &&
+           s->height==height && s->tenbit);
+   }
+   s->width=width;
+   s->height=height;
+   s->tenbit=ten;
+}
+// Keep pool selection and context creation serialized with surface and
+// context destruction on other VA clients sharing this display.
+static Status create_locked(V c, const struct active_config *cfg, int w, int h, int n,
+                            VAContextID *ctx) {
    SESSION;
-   struct active_config cfg;
-   Status config_rc=get_config(c,id,&cfg);
-   if (config_rc) return config_rc;
-   id=cfg.kind;
+   VAConfigID id=cfg->kind;
    if (id == SCALE_CONFIG) {
       const struct drm_state *drm = c->drm_state;
       REQ(drm && drm->fd >= 0);
@@ -610,9 +638,9 @@ static Status create(V c, VAConfigID id, int w, int h, int flags, VASurfaceID *t
       s->enc.active = true;
       s->enc.rate.av1 = s->enc.av1;
       s->enc.rate.vp9 = s->enc.vp9;
-      for (int i = 0; i < cfg.count; i++)
-         if (cfg.attrs[i].type == VAConfigAttribRateControl)
-            s->enc.rate.cbr = cfg.attrs[i].value == VA_RC_CBR;
+      for (int i = 0; i < cfg->count; i++)
+         if (cfg->attrs[i].type == VAConfigAttribRateControl)
+            s->enc.rate.cbr = cfg->attrs[i].value == VA_RC_CBR;
       s->enc.rate.active = s->enc.rate.cbr || id == AV1_AVBR_CONFIG || id == AVC_AVBR_CONFIG || id == HEVC_AVBR_CONFIG || id == HEVC10_AVBR_CONFIG;
       s->enc.width = align_to(w, 16);
       s->enc.crop_right = (s->enc.width - w) / 2;
@@ -620,18 +648,8 @@ static Status create(V c, VAConfigID id, int w, int h, int flags, VASurfaceID *t
       *ctx = ENCODE_CTX;
       return 0;
    }
-   // VA permits a decoder to be created before its first surface. Some
-   // clients supply an empty render target list and allocate on demand.
    REQ(s->gpu.fd < 0 && w > 0 && w <= 3840 && h > 0 && h <= 2176 && n >= 0);
-   if (!n) {
-      bool busy=false;
-      for (unsigned i=1; i<=MAX_SURFACES; i++) busy |= s->used[i];
-      if (!busy) {
-         s->width=align_to(w,16);
-         s->height=align_to(h,16);
-         s->tenbit=ten_bit_config(id) || (id==AV1_CONFIG && cfg.attrs[0].value==VA_RT_FORMAT_YUV420_10);
-      }
-   }
+   if (!n) select_decode_layout(s,cfg,w,h);
    REQ(align_to(w, 16) == s->width && align_to(h, 16) == s->height);
    REQ(id == AV1_CONFIG || (id >= AVC_CONFIG && id <= VP9_10_CONFIG && ten_bit_config(id) == s->tenbit));
    s->codec = id == HEVC8_CONFIG ? HEVC_CONFIG : id;
@@ -660,6 +678,17 @@ static Status create(V c, VAConfigID id, int w, int h, int flags, VASurfaceID *t
    REQ(drm && drm->fd >= 0 && !init_hw(&s->gpu, drm->fd, POOL + extra, 4));
    *ctx = 1;
    return 0;
+}
+static Status create(V c, VAConfigID id, int w, int h, int flags, VASurfaceID *targets, int n,
+                     VAContextID *ctx) {
+   SESSION;
+   struct active_config cfg;
+   Status config_rc=get_config(c,id,&cfg);
+   if (config_rc) return config_rc;
+   pthread_mutex_lock(&s->lock);
+   Status rc=create_locked(c,&cfg,w,h,n,ctx);
+   pthread_mutex_unlock(&s->lock);
+   return rc;
 }
 static Status destroy_locked(V c, VAContextID id) {
    SESSION;
@@ -768,7 +797,7 @@ static Status begin(V c, VAContextID ctx, VASurfaceID id) {
    if (ctx >= SCALE_CTX && ctx < SCALE_CTX + VPP_COUNT) {
       struct scale_ctx *v = &s->vpp[ctx - SCALE_CTX];
       REQ(v->hw && id && id <= YUV_SLOTS && s->used[id] &&
-          (id>MAX_SURFACES || s->destinations[id].fd<0) &&
+          (id>MAX_SURFACES || !s->destinations[id].tiled) &&
           (!s->frames[id].alloc.v || s->scaled[id] == ctx));
       v->overlay = (struct caption){0};
       v->layer = 0;
@@ -805,10 +834,18 @@ static Status begin(V c, VAContextID ctx, VASurfaceID id) {
       s->enc.have_picture = s->enc.have_slice = false;
       return 0;
    }
-   REQ(ctx == 1 && id && id <= MAX_SURFACES && s->used[id] && !s->scaled[id] && s->gpu.mem && !s->gpu.failed);
+   REQ(ctx == 1 && id && id <= MAX_SURFACES && s->used[id] && s->gpu.mem && !s->gpu.failed);
    const struct video_layout *target=&s->views[id].layout;
    REQ(target->pitch == s->pitch && target->width == s->width && target->height == s->height &&
        target->tenbit == s->tenbit && target->size == s->surface && target->uv == s->uv*s->pitch);
+   // Chromium can return a completed VPP probe surface to the decoder.
+   // Drop only its old GPU mapping, never the exported PRIME storage.
+   if (s->scaled[id]) {
+      struct scale_ctx *v = &s->vpp[s->scaled[id] - SCALE_CTX];
+      REQ(v->target != id && v->input != id);
+      if (unbind_frame(v->hw, &s->frames[id])) return VA_STATUS_ERROR_OPERATION_FAILED;
+      s->scaled[id] = 0;
+   }
    int backing=s->destinations[id].tiled ? s->destinations[id].fd : -1;
    if (bind_picture(&s->gpu,&s->frames[id],s->surface,backing))
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -870,7 +907,14 @@ static Status end(V c, VAContextID id) {
    SESSION;
    if (id >= SCALE_CTX && id < SCALE_CTX + VPP_COUNT) {
       pthread_mutex_lock(&s->lock);
+      unsigned dst = s->vpp[id - SCALE_CTX].target;
       Status rc = scale_end(s, id);
+      // A VPP output can already have an exported linear PRIME handle.
+      // Publish the completed picture before reporting success to the client.
+      if (!rc && dst <= MAX_SURFACES) {
+         rc = finish_target(c, dst);
+         if (rc) s->valid[dst] = false;
+      }
       pthread_mutex_unlock(&s->lock);
       return rc;
    }
@@ -936,6 +980,18 @@ static Status formats(V c, VAImageFormat *f, int *n) {
    f[0] = nv;
    f[1] = ten;
    return 0;
+}
+// VAImage cannot directly represent a tiled reconstruction or an opaque
+// PRIME destination. libva specifies OPERATION_FAILED for a surface without
+// a direct CPU mapping, so clients can use CreateImage and PutImage.
+static Status derive_image(V c, VASurfaceID id, VAImage *img) {
+   SESSION;
+   if (!img) return VA_STATUS_ERROR_INVALID_PARAMETER;
+   if (!id || id > VA_SLOTS) return VA_STATUS_ERROR_INVALID_SURFACE;
+   pthread_mutex_lock(&s->lock);
+   bool exists = s->used[id];
+   pthread_mutex_unlock(&s->lock);
+   return exists ? VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_ERROR_INVALID_SURFACE;
 }
 static Status image(V c, VAImageFormat *f, int w, int h, VAImage *img) {
    SESSION;
@@ -1294,6 +1350,7 @@ VAStatus __vaDriverInit_1_22(V c) {
    t->vaSyncSurface2 = sync2;
    t->vaQueryImageFormats = formats;
    t->vaCreateImage = image;
+   t->vaDeriveImage = derive_image;
    t->vaDestroyImage = drop_image;
    t->vaGetImage = download;
    t->vaPutImage = put_image;

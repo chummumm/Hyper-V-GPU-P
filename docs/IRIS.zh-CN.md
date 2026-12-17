@@ -108,17 +108,32 @@ done
 
 #### 不启动显示服务器的 Chromium
 
-只需要兼容级 WebGPU 计算与绘制时，可在已安装这套 Mesa 的客机上使用纯无头模式。用独立浏览器进程访问本机测试页面。下面假定在仓库根目录提供的本地 HTTP 服务监听 8000 端口。
+纯无头运行时，浏览器需要编入 Headless GBM，并且实际打开客机的 DRM 渲染节点。驱动负责处理浏览器传进来的图像。两个条件都要满足。
+
+| 实测浏览器 | 纯无头视频结果 |
+| --- | --- |
+| Debian Chromium 156 和 Chrome for Testing 159.0.8154.107 | H.264、VP9、AV1 使用软件解码，HEVC 样片未播出 |
+| Chrome for Testing 161.0.8219.4 Beta | H.264、HEVC、VP9、AV1 硬解，H.264、VP9、AV1 硬编 |
+| Chromium 162.0.8222.0 快照 | VP9、AV1 硬解和硬编。该构建未提供本次 MP4 样片所需的编解码支持 |
+
+以下示例对应上表中的 161 测试版。假定已安装本项目同一份驱动的 GL、GBM、VA 入口与配套依赖，测试用户能访问渲染节点，已在仓库根目录提供本机 HTTP 服务。`CHROME` 指向解包后的浏览器可执行文件。使用单独的浏览器进程，保留沙箱。节点号按本机实际情况填写。
 
 ```bash
-chromium --headless --enable-gpu --use-angle=gl-egl \
+lib=/opt/gpup/lib
+env LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  LIBVA_DRIVERS_PATH="$lib" GBM_BACKENDS_PATH="$lib" \
+  "$CHROME" --headless --enable-gpu --use-angle=gl-egl \
+  --render-node-override=/dev/dri/renderD128 \
+  --enable-features=AcceleratedVideoEncoder \
   --use-webgpu-adapter=opengles --force-webgpu-compat \
-  http://127.0.0.1:8000/tests/gpup/iris.html
+  http://127.0.0.1:8000/tests/webcodecs.html
 ```
 
-在本次测试的 Chromium 156 中，兼容模式拿到非回退的 Intel 适配器，计算、绘制和画布像素检查通过，`core=false`。同一客机纯无头强制开启 Vulkan 与 GL 互操作仍拿不到 Core 适配器。[GPU 初始化](https://github.com/chromium/chromium/blob/main/gpu/ipc/service/gpu_init.cc)还会检查 Ozone 平台能力，[Wayland](https://github.com/chromium/chromium/blob/main/ui/ozone/platform/wayland/ozone_platform_wayland.cc) 和 [Headless](https://github.com/chromium/chromium/blob/main/ui/ozone/platform/headless/ozone_platform_headless.cc) 的声明不同。仅凭 GPU 功能列表中的 enabled 无法确认网页确实获得了适配器。
+- 只做播放时可省略最后三项功能参数，保留 `--render-node-override`。161 在缺少节点参数时回退到软件解码。可对照 Chromium 的 [Headless GBM 初始化](https://github.com/chromium/chromium/blob/main/ui/ozone/platform/headless/headless_surface_factory.cc)。
+- 通过 [WebCodecs 页面](../tests/webcodecs.html)检查编码后的颜色和移动标记。再核对媒体事件中的 `VaapiVideoEncodeAccelerator`、`VaapiVideoDecoder` 和驱动完成计数。浏览器功能列表里显示 enabled 不能证明某段视频使用了硬件。
+- 将 URL 换成 `/tests/gpup/iris.html` 可测 WebGL 2 和兼容级 WebGPU。使用 GL 合成的纯无头测试得到 Intel 适配器，`core=false`。需要 WebGPU Core 时仍使用上面的离屏 Wayland 命令。Chromium 在 [GPU 初始化](https://github.com/chromium/chromium/blob/main/gpu/ipc/service/gpu_init.cc)时检查 Ozone 的 Vulkan 互操作能力，[WebGPU 后端选择](https://github.com/chromium/chromium/blob/main/gpu/command_buffer/service/webgpu_decoder_impl.cc)还会检查实际上下文。
 
-纯无头视频测试中 H.264、VP9、AV1 回退到软件，HEVC 播放失败，早期强启硬编曾导致 GPU 进程退出。需要 WebGPU Core 或视频硬件加速时请使用上方的离屏 Wayland 方案。该方案保留浏览器沙箱。
+浏览器可能先用视频处理单元试写一张画面，再将同一张画面交给解码器。驱动在两者之间保留已导出的 PRIME 存储，重新绑定 GPU 地址。硬解完成计数中的 `downloads=0` 表示驱动没有下载解码画面到 CPU。线性输出仍可能需要 GPU 转排，画布验证也会主动读回像素，不能据此推断全链路零拷贝。
 
 ## 已验证与限制
 

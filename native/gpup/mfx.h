@@ -47,7 +47,7 @@ static unsigned decode(struct session *s, const VAPictureParameterBufferH264 *p,
    unsigned refs = 0;
    while (refs < 16 && !(ref[refs].flags & VA_PICTURE_H264_INVALID)) {
       unsigned id = ref[refs].picture_id;
-      if (!id || id > MAX_SURFACES || id == s->target || !s->valid[id])
+      if (!decode_reference(s,id))
          return 0;
       ++refs;
    }
