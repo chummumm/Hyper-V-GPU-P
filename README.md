@@ -4,6 +4,8 @@
 
 [下载发行包](https://github.com/chummumm/Hyper-V-GPU-P/releases/latest) · [安装与内核构建](docs/NATIVE.zh-CN.md) · [用户态构建与应用配置](docs/IRIS.zh-CN.md) · [验证结果和限制](docs/VALIDATION.zh-CN.md) · [English](docs/README.en.md)
 
+v0.2.0 支持在一次 VA-API 视频处理请求中组合裁剪、旋转、镜像、缩放、位深转换、HDR10 转 SDR 和位图字幕。处理方式由画面参数决定。[支持范围](docs/NATIVE.zh-CN.md#gpu-缩放和-hdr10-转-sdr) · [升级方法](docs/NATIVE.zh-CN.md#安装发行包)
+
 ## 驱动结构
 
 | 组件 | 作用 |
