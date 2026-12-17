@@ -59,26 +59,28 @@ replace_exact("u.f = f / total;", "u.f = (f + (ibb->p010_filter ? 1.0f/512 : 0.0
 replace_exact('gen4_surface_format(buf->bpp, buf->depth)',
               '(buf->format ? buf->format : gen4_surface_format(buf->bpp, buf->depth))')
 replace_exact('igt_assert(src->bpp == dst->bpp);',
-              'igt_assert(src->bpp == dst->bpp || (src->format && src->bpp == 2 * dst->bpp));')
+              'igt_assert(src->bpp == dst->bpp || ibb->vpp);')
 replace_exact('= GEN4_MAPFILTER_NEAREST;',
               '= ibb->linear ? GEN4_MAPFILTER_LINEAR : GEN4_MAPFILTER_NEAREST;', 2)
 replace_exact('binding_table[1] = gen9_bind_buf(ibb, src, 0, false);',
               '''binding_table[1] = gen9_bind_buf(ibb, src, 0, false);
         if (ibb->uv)
-                binding_table[2] = gen9_bind_buf(ibb, ibb->uv, 0, false);''')
+                binding_table[2] = gen9_bind_buf(ibb, ibb->uv, 0, false);
+        if (ibb->caption)
+                binding_table[3] = gen9_bind_buf(ibb, ibb->caption, 0, false);''')
 replace_exact('2 << GEN6_3DSTATE_WM_BINDING_TABLE_ENTRY_COUNT_SHIFT',
-              '(ibb->uv ? 3u : 2u) << GEN6_3DSTATE_WM_BINDING_TABLE_ENTRY_COUNT_SHIFT')
-# Larger PQ programs get a dedicated 4 KiB instruction page, separate from
+              '(ibb->caption ? 4u : ibb->uv ? 3u : 2u) << GEN6_3DSTATE_WM_BINDING_TABLE_ENTRY_COUNT_SHIFT')
+# VPP programs get a dedicated 4 KiB instruction page, separate from
 # the 2 KiB of dynamic state and the batch. Y and UV each have their own base.
 replace_exact('return intel_bb_copy_data(ibb, kernel, size, 64);',
-              '''if (ibb->uv) {
+              '''if (ibb->vpp) {
                 assert(size <= 4096);
                 memcpy(ibb->mem + PQ_PROGRAM, kernel, size);
                 return PQ_PROGRAM;
         }
         return intel_bb_copy_data(ibb, kernel, size, 64);''')
 replace_exact('/* intruction buffer size */\n\tintel_bb_out(ibb, 1 << 12 | 1);',
-              '/* instruction buffer size */\n\tintel_bb_out(ibb, (ibb->uv ? PQ_PROGRAM : 0) + 4096 + 1);')
+              '/* instruction buffer size */\n\tintel_bb_out(ibb, (ibb->vpp ? PQ_PROGRAM : 0) + 4096 + 1);')
 Path('igt-state.inc').write_text(out)
 
 # Only the fixed Xe-LPG square test kernel. Do not accept caller-supplied ISA.

@@ -3,9 +3,18 @@
 #include <stdint.h>
 #include <stdbool.h>
 struct gpu;
-enum caption_space { CAPTION_UNSUPPORTED, CAPTION_BT709, CAPTION_HDR10 };
+struct gpup_frame;
+// The VPP plan contains only value types. No VA pointers survive RenderPicture.
+enum video_color { VIDEO_KEEP, VIDEO_PQ709, VIDEO_601_709, VIDEO_709_601, VIDEO_COLORS };
+enum caption_color { SUB_NONE, SUB_709, SUB_601, SUB_PQ, SUB_COLORS };
+struct video_plan {
+   enum video_color color;
+   enum caption_color caption;
+   unsigned x, y, width, height;
+   unsigned rotation, mirror;
+   bool linear;
+};
 struct caption {
-   enum caption_space space;
    // Rows outside [first, end) are implicitly all zero.
    unsigned first, end;
    uint8_t *pixels;
@@ -26,5 +35,6 @@ struct video_view {
 int gpup_extend_planes(struct gpu *g, int prime, const struct video_view *src, uintptr_t target,
                        const struct video_view *dst);
 struct gpu *gpup_scale_open(int fd);
-int gpup_scale_planes(struct gpu *g, int prime, const struct video_view *src, uintptr_t target,
-                      const struct video_view *dst, bool linear, bool pq, const struct caption *overlay);
+int gpup_scale_planes(struct gpu *g, const struct gpup_frame *input, bool resident,
+                      const struct video_view *src, uintptr_t target,
+                      const struct video_view *dst, const struct video_plan *plan, const struct caption *overlay);

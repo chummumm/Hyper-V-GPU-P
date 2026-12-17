@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Only progressive full-frame scaling. Never silently treat PQ as SDR.
+// Progressive VA processing. The background establishes the output colour space.
 #pragma once
+#include "video_plan.h"
 
 
 static Status scale_filters(V c, VAContextID ctx, VAProcFilterType *list, unsigned *count) {
@@ -50,6 +51,9 @@ static Status pipeline_caps(V c, VAContextID ctx, VABufferID *ids, unsigned coun
       .pipeline_flags = VA_PROC_PIPELINE_FAST, .filter_flags = VA_FILTER_SCALING_FAST | VA_FILTER_SCALING_HQ,
       .input_color_standards = colors, .num_input_color_standards = sizeof colors / sizeof colors[0],
       .output_color_standards = colors, .num_output_color_standards = sizeof colors / sizeof colors[0],
+      .rotation_flags = (1u << VA_ROTATION_NONE) | (1u << VA_ROTATION_90) |
+                        (1u << VA_ROTATION_180) | (1u << VA_ROTATION_270),
+      .mirror_flags = (1u << VA_MIRROR_HORIZONTAL) | (1u << VA_MIRROR_VERTICAL),
       .blend_flags = VA_BLEND_GLOBAL_ALPHA | VA_BLEND_PREMULTIPLIED_ALPHA,
       .input_pixel_format = formats, .num_input_pixel_formats = 3,
       .output_pixel_format = formats, .num_output_pixel_formats = 2,
@@ -69,31 +73,9 @@ static bool full_view(struct video_view *v, const VARectangle *r) {
    return true;
 }
 
-// Choose the subtitle transfer function from the video layer. The second
-// layer is a premultiplied BGRA canvas and may carry no colour metadata.
-static enum caption_space caption_space_for(const VAProcPipelineParameterBuffer *p) {
-   const VAProcColorProperties *c = &p->input_color_properties;
-   if (c->color_range == VA_SOURCE_RANGE_FULL)
-      return CAPTION_UNSUPPORTED;
-   if (p->surface_color_standard == VAProcColorStandardExplicit &&
-       c->colour_primaries == 9 && c->matrix_coefficients == 9 &&
-       c->transfer_characteristics == 16 && c->color_range == VA_SOURCE_RANGE_REDUCED)
-      return CAPTION_HDR10;
-   if (c->transfer_characteristics == 16 || c->transfer_characteristics == 18)
-      return CAPTION_UNSUPPORTED;
-   if (p->surface_color_standard == VAProcColorStandardNone ||
-       p->surface_color_standard == VAProcColorStandardBT709)
-      return CAPTION_BT709;
-   if (p->surface_color_standard == VAProcColorStandardExplicit &&
-       c->colour_primaries == 1 && c->matrix_coefficients == 1 && c->transfer_characteristics == 1)
-      return CAPTION_BT709;
-   return CAPTION_UNSUPPORTED;
-}
-
-static Status scale_params(struct session *s, unsigned ctx, VABufferID *ids, int count) {
+static Status scale_layer(struct session *s, unsigned ctx, VABufferID k) {
    struct scale_ctx *v = &s->vpp[ctx - SCALE_CTX];
-   REQ(v->hw && v->target && count == 1);
-   unsigned k = ids[0];
+   REQ(v->hw && v->target);
    REQ(k && k < SLOTS && s->b[k].data && s->b[k].type == VAProcPipelineParameterBufferType &&
        s->b[k].bytes == sizeof(VAProcPipelineParameterBuffer));
    const VAProcPipelineParameterBuffer *p = (void *)s->b[k].data;
@@ -102,7 +84,7 @@ static Status scale_params(struct session *s, unsigned ctx, VABufferID *ids, int
    if (tonemap && (v->input || !hdr10_filter(s,p->filters,p->num_filters)))
       return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
    REQ(!p->num_forward_references && !p->num_backward_references &&
-       !p->rotation_state && !p->mirror_state && !p->num_additional_outputs &&
+       !p->num_additional_outputs &&
        !(p->pipeline_flags & ~VA_PROC_PIPELINE_FAST) &&
        (p->filter_flags == VA_FILTER_SCALING_DEFAULT || p->filter_flags == VA_FILTER_SCALING_FAST ||
         p->filter_flags == VA_FILTER_SCALING_HQ) && !p->output_hdr_metadata);
@@ -110,9 +92,8 @@ static Status scale_params(struct session *s, unsigned ctx, VABufferID *ids, int
       const VABlendState *b = p->blend_state;
       const VARectangle *r = p->output_region;
       struct caption a = s->captions[p->surface];
-      a.space = v->overlay.space;
-      REQ(!v->layer && a.pixels && a.space != CAPTION_UNSUPPORTED &&
-          v->src.layout.tenbit == v->dst.layout.tenbit &&
+      if (v->plan.caption == SUB_NONE) return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
+      REQ(!v->layer && a.pixels && !p->rotation_state && !p->mirror_state &&
           !p->surface_region && r && !r->x && !r->y &&
           r->width == v->dst.width && r->height == v->dst.height &&
           b && !(b->flags & ~(VA_BLEND_GLOBAL_ALPHA | VA_BLEND_PREMULTIPLIED_ALPHA)));
@@ -125,38 +106,27 @@ static Status scale_params(struct session *s, unsigned ctx, VABufferID *ids, int
       v->overlay = a;
       return 0;
    }
-   REQ(!p->blend_state && s->frames[p->surface].size && s->scaled[p->surface] != ctx);
+   REQ(!p->blend_state && s->frames[p->surface].size);
    v->src = s->views[p->surface];
    v->dst = s->views[v->target];
-   REQ(full_view(&v->src, p->surface_region) && full_view(&v->dst, p->output_region));
-   const VAProcColorProperties *in = &p->input_color_properties, *out = &p->output_color_properties;
-   bool ten = v->dst.layout.tenbit;
-   if (ten && !v->src.layout.tenbit)
-      return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
-   // Require explicit ISO colour codes. A generic BT.2020 label alone
-   // cannot distinguish SDR, HLG and PQ content.
-   bool pq = p->surface_color_standard == VAProcColorStandardExplicit &&
-             p->output_color_standard == VAProcColorStandardExplicit &&
-             v->src.layout.tenbit && !ten && in->colour_primaries == 9 &&
-             in->transfer_characteristics == 16 && in->matrix_coefficients == 9 &&
-             out->colour_primaries == 1 && out->transfer_characteristics == 1 &&
-             out->matrix_coefficients == 1 && in->color_range == VA_SOURCE_RANGE_REDUCED &&
-             out->color_range == VA_SOURCE_RANGE_REDUCED && p->filter_flags != VA_FILTER_SCALING_FAST;
-   if (tonemap && !pq) return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
-   if (!pq) {
-      REQ(p->surface_color_standard == p->output_color_standard &&
-          in->color_range == out->color_range && in->matrix_coefficients == out->matrix_coefficients &&
-          in->colour_primaries == out->colour_primaries &&
-          in->transfer_characteristics == out->transfer_characteristics);
-      if (!ten && (in->transfer_characteristics == 16 || in->transfer_characteristics == 18 ||
-                    p->surface_color_standard == VAProcColorStandardBT2020))
-         return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
-   }
-   v->overlay.space = ten ? caption_space_for(p) : CAPTION_BT709;
-   v->pq = pq;
-   v->linear = !(p->filter_flags & VA_FILTER_SCALING_FAST);
+   REQ(full_view(&v->dst, p->output_region));
+   Status rc = plan_video(&v->plan, p, &v->src, &v->dst);
+   if (rc) return rc;
    v->input = p->surface;
    return 0;
+}
+
+static Status scale_params(struct session *s, unsigned ctx, VABufferID *ids, int count) {
+   REQ(ids && count > 0 && count <= 2);
+   for (int i = 0; i < count; i++) {
+      Status rc = scale_layer(s, ctx, ids[i]);
+      if (rc) {
+         // Never publish a partial picture when the second layer fails.
+         s->vpp[ctx - SCALE_CTX].target = 0;
+         return rc;
+      }
+   }
+   return VA_STATUS_SUCCESS;
 }
 
 static Status scale_end(struct session *s, unsigned ctx) {
@@ -174,11 +144,11 @@ static Status scale_end(struct session *s, unsigned ctx) {
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
    s->scaled[dst]=ctx;
    REQ(s->scaled[dst] == ctx && out->size == v->dst.layout.size);
-   REQ(!gpup_scale_planes(v->hw, s->frames[src].prime, &v->src, out->addr,
-                          &v->dst, v->linear, v->pq, &v->overlay));
+   REQ(!gpup_scale_planes(v->hw, &s->frames[src], s->scaled[src] == ctx,
+                          &v->src, out->addr, &v->dst, &v->plan, &v->overlay));
    v->blends += !!v->overlay.pixels;
    s->views[dst] = v->dst;
-   s->sdr[dst] = v->pq || s->sdr[src];
+   s->sdr[dst] = v->plan.color == VIDEO_PQ709 || (v->plan.color == VIDEO_KEEP && s->sdr[src]);
    s->valid[dst] = true;
    return VA_STATUS_SUCCESS;
 }

@@ -16,6 +16,8 @@ cd "$1"
  "$root/tests/gpup/prime-pool.c" -l:libgbm.so.1 -l:libva.so.2 -o prime-pool.so
 "${CC:-cc}" -O2 -Wall -Werror "$root/tests/gpup/check-scale.c" -lm -o check-scale
 "${CC:-cc}" -O2 -Wall -Werror "$root/tests/gpup/check-pq.c" -lm -o check-pq
+"${CC:-cc}" -O2 -Wall -Werror -I"${VA:-/usr/include}" "$root/tests/gpup/check-vpp.c" \
+ -l:libva.so.2 -l:libva-drm.so.2 -lm -o check-vpp
 for test in nodes engines state; do
   "${CC:-cc}" -O2 -Wall -Werror -Wno-unused-function -I"$root/native/gpup" \
     -I"$root/kernel/gpup" -isystem "${DRMINC:-/usr/include/libdrm}" -I"$DXG" \

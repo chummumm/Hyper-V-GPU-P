@@ -6,6 +6,7 @@
 #include "copy.h"
 #include "transfer.h"
 #include "video_scale.h"
+#include <va/va.h>
 #include <i915_drm.h>
 #include "gen9_render.h"
 #include "xe2_render.h"
@@ -23,8 +24,8 @@ struct intel_bb {
    uint8_t *mem;
    unsigned vertex_count;
    bool triangle;
-   bool scale, linear, p010_filter;
-   const struct intel_buf *uv;
+   bool scale, linear, p010_filter, vpp;
+   const struct intel_buf *uv, *caption;
 };
 
 #define igt_assert assert
@@ -73,7 +74,8 @@ static uint64_t intel_bb_offset_reloc_with_delta(struct intel_bb *b,unsigned han
    assert(delta==0 && pos>=2048 && pos+8<=4096);
    assert((handle==2 && addr==b->source) ||
           (handle==3 && addr==b->dest) ||
-          (handle==4 && b->uv && addr==b->uv->addr.offset));
+          (handle==4 && b->uv && addr==b->uv->addr.offset) ||
+          (handle==5 && b->caption && addr==b->caption->addr.offset));
    return addr;
 }
 static void intel_bb_emit_reloc(struct intel_bb *b,unsigned h,unsigned r,unsigned w,
@@ -84,6 +86,11 @@ static void intel_bb_emit_reloc(struct intel_bb *b,unsigned h,unsigned r,unsigne
    intel_bb_out(b,va>>32);
 }
 enum { PQ_PROGRAM = 16384 };
+struct vpp_program {
+   const uint32_t (*code)[4];
+   unsigned size;
+   uint8_t constants[20];
+};
 #include "pq-state.inc"
 #include "igt-state.inc"
 
@@ -315,53 +322,84 @@ static int caption_texture(struct render_context *ctx, const struct caption *c, 
    return 0;
 }
 
+// Substitute only the immediate words verified by the shader generator.
+// Map output to source by undoing mirroring first, then clockwise rotation.
+// Saturate before scaling into the crop so bilinear taps cannot bleed in
+// from outside it. Luma and chroma have different half-texel margins.
+static void set_coordinates(uint32_t code[][4], const uint8_t *slots,
+                            const struct video_plan *p, const struct video_view *src,
+                            unsigned plane) {
+   for (unsigned axis = 0; axis < 2; axis++) {
+      unsigned input = axis ^ (p->rotation & 1);
+      bool reverse = p->rotation == VA_ROTATION_180 ||
+                     p->rotation == (axis ? VA_ROTATION_90 : VA_ROTATION_270);
+      reverse ^= p->mirror == (input ? VA_MIRROR_VERTICAL : VA_MIRROR_HORIZONTAL);
+      unsigned count = (axis ? p->height : p->width) >> plane;
+      unsigned start = (axis ? p->y : p->x) >> plane;
+      float full = (axis ? src->height : src->width) >> plane;
+      float slope = count > 1 ? (float)count / (count - 1) : 0;
+      if (reverse) slope = -slope;
+      const float values[] = {input ? 0 : slope, input ? slope : 0, (1 - slope) * .5f,
+                              (count - 1) / full, (start + .5f + (p->linear ? 1.0f/512 : 0)) / full};
+      for (unsigned j = 0; j < 5; j++)
+         memcpy(&code[*slots++][3], &values[j], sizeof(float));
+   }
+}
+
 // Input is a completed decoder or VPP PRIME object. The output is a separate
 // Tile4 allocation on this render context, ready for a subsequent VA consumer.
-static int process_planes(struct gpu *g, bool extend, int prime, const struct video_view *src, uintptr_t target,
-                      const struct video_view *dst, bool linear, bool pq, const struct caption *overlay) {
+static int process_planes(struct gpu *g, bool extend, int prime, uintptr_t source,
+                          const struct video_view *src, uintptr_t target,
+                          const struct video_view *dst, const struct video_plan *plan, const struct caption *overlay) {
    if (g->failed || g->pending || g->span < SECOND_STATE + PQ_PROGRAM + 4096 ||
-       (pq && (!src->layout.tenbit || dst->layout.tenbit || !linear)) ||
-       !target || !valid_view(src) || !valid_view(dst) ||
-       (dst->layout.tenbit && !src->layout.tenbit))
+       !target || !valid_view(src) || !valid_view(dst))
       return -1;
    struct render_context *ctx = (struct render_context *)g;
-   struct gpup_frame *frame = get_image(g, &ctx->cache, prime, src->layout.size);
-   if (!frame || frame->addr == target)
-      return -1;
+   if (!source) {
+      struct gpup_frame *frame = get_image(g, &ctx->cache, prime, src->layout.size);
+      if (!frame) return -1;
+      source = frame->addr;
+   }
+   if (source == target) return -1;
    struct intel_buf layer = {0};
    // Keep the NV12 shader's subpixel offset even for an empty canvas.
    bool blend = overlay->pixels && (!dst->layout.tenbit ||
                                     (overlay->first < overlay->end && overlay->alpha > 0.0f));
-   if (blend && (pq || src->layout.tenbit != dst->layout.tenbit ||
-                 overlay->space == CAPTION_UNSUPPORTED || caption_texture(ctx, overlay, &layer)))
+   bool dual = plan->color != VIDEO_KEEP;
+   bool transform = !extend && (plan->rotation || plan->mirror ||
+                               plan->width != src->width || plan->height != src->height);
+   if (blend && (!plan->caption || caption_texture(ctx, overlay, &layer)))
       return -1;
+   if (dual) layer.handle = 5;
+   bool custom = !extend && (dual || transform || blend || src->layout.tenbit != dst->layout.tenbit ||
+                              (plan->linear && dst->layout.tenbit));
    unsigned len[2];
    for (unsigned i = 0; i < 2; i++) {
-      struct intel_buf in = plane(src, frame->addr, pq ? 0 : i, 2), out = plane(dst, target, i, 3);
-      struct intel_buf uv = plane(src, frame->addr, 1, 4);
+      struct intel_buf in = plane(src, source, dual ? 0 : i, 2), out = plane(dst, target, i, 3);
+      struct intel_buf uv = plane(src, source, 1, 4);
       uint8_t *state = g->mem + (i ? SECOND_STATE : FIRST_STATE);
       memset(state, 0, 4096);
       struct intel_bb b = {.handle=1, .devid=0x7d67, .batch_offset=(uintptr_t)state,
                            .source=in.addr.offset, .dest=out.addr.offset, .mem=state,
-                           .scale=!extend, .linear=linear, .p010_filter=linear && dst->layout.tenbit,
-                           .uv=pq ? &uv : blend ? &layer : NULL};
+                           .scale=!extend, .linear=plan->linear, .vpp=custom,
+                           .p010_filter=plan->linear && dst->layout.tenbit && !transform,
+                           .uv=dual ? &uv : blend ? &layer : NULL,
+                           .caption=dual && blend ? &layer : NULL};
       const uint32_t (*kernel)[4] = gen12p71_render_copy;
       unsigned bytes = sizeof gen12p71_render_copy;
-      if (blend && overlay->space == CAPTION_HDR10) {
-         kernel = i ? pq_hdr10_uv : pq_hdr10_y;
-         bytes = i ? sizeof pq_hdr10_uv : sizeof pq_hdr10_y;
-      } else if (blend && dst->layout.tenbit) {
-         kernel = i ? pq_blend10_uv : pq_blend10_y;
-         bytes = i ? sizeof pq_blend10_uv : sizeof pq_blend10_y;
-      } else if (blend) {
-         kernel = i ? pq_blend_uv : pq_blend_y;
-         bytes = i ? sizeof pq_blend_uv : sizeof pq_blend_y;
-      } else if (pq) {
-         kernel = i ? pq_uv : pq_y;
-         bytes = i ? sizeof pq_uv : sizeof pq_y;
-      } else if (linear && dst->layout.tenbit) {
-         kernel = pq_p010;
-         bytes = sizeof pq_p010;
+      uint32_t patched[256][4];
+      if (custom) {
+         const struct vpp_program *prog = &programs[plan->color][src->layout.tenbit][dst->layout.tenbit]
+                                                  [blend ? plan->caption : SUB_NONE][transform][i];
+         if (!prog->code || prog->size > sizeof patched) return -1;
+         kernel = prog->code;
+         bytes = prog->size;
+         if (transform) {
+            memcpy(patched, kernel, bytes);
+            set_coordinates(patched, prog->constants, plan, src, dual ? 0 : i);
+            if (dual) set_coordinates(patched, prog->constants + 10, plan, src, 1);
+            kernel = patched;
+         }
       }
       _gen9_render_op(&b, &in, 0, 0, out.width, out.height, &out, 0, 0,
                       NULL, NULL, kernel, bytes);
@@ -379,12 +417,17 @@ int gpup_extend_planes(struct gpu *g, int prime, const struct video_view *src, u
    // to the final row instead of stretching the visible image.
    if (dst->width < src->width || dst->height < src->height ||
        dst->layout.tenbit != src->layout.tenbit) return -1;
-   return process_planes(g, true, prime, src, target, dst, false, false, &(struct caption){0});
+   return process_planes(g, true, prime, 0, src, target, dst, &(struct video_plan){0}, &(struct caption){0});
 }
 
-int gpup_scale_planes(struct gpu *g, int prime, const struct video_view *src, uintptr_t target,
-                      const struct video_view *dst, bool linear, bool pq, const struct caption *overlay) {
-   return process_planes(g, false, prime, src, target, dst, linear, pq, overlay);
+int gpup_scale_planes(struct gpu *g, const struct gpup_frame *input, bool resident,
+                      const struct video_view *src, uintptr_t target,
+                      const struct video_view *dst, const struct video_plan *plan, const struct caption *overlay) {
+   // Only a completed picture owned by this very render context can
+   // bypass PRIME import. A device address is not portable across queues.
+   if (input->size != src->layout.size || (resident && (!input->alloc.v || !input->addr))) return -1;
+   return process_planes(g, false, input->prime, resident ? input->addr : 0,
+                         src, target, dst, plan, overlay);
 }
 
 // Sample the same Tile4 GEM object from both planes. Only the separate

@@ -20,13 +20,13 @@ int main(int argc, char **argv) {
    if (argc != 10) return 2;
    int sw = dim(argv[1]), sh = dim(argv[2]), dw = dim(argv[3]), dh = dim(argv[4]);
    int ib = atoi(argv[5]), ob = atoi(argv[6]), linear = !strcmp(argv[7],"linear");
-   if ((ib != 1 && ib != 2) || (ob != 1 && ob != 2) || ob > ib)
+   if ((ib != 1 && ib != 2) || (ob != 1 && ob != 2))
       return 2;
    FILE *in = fopen(argv[8],"rb"), *out = fopen(argv[9],"rb");
    size_t is = sw * sh * 3 / 2 * ib, os = dw * dh * 3 / 2 * ob;
    uint8_t *a = malloc(is), *b = malloc(os);
    if (!in || !out || !a || !b) return 2;
-   unsigned count = 0, worst = 0;
+   unsigned count = 0, worst = 0, sampler_peak = 0;
    uint64_t different = 0, total = 0, ties = 0, other_side = 0;
    double err = 0;
    for (;;) {
@@ -62,7 +62,7 @@ int main(int argc, char **argv) {
                         for (int c = 0; c < step; c++) {
                            int offset = (step == 1 ? 0 : dw*dh) + j*dw + i*step + c;
                            int expected = sample(a,base+xx*step+c+yy*sw,ib);
-                           if (ib != ob) expected = (expected + 128) / 257;
+                           if (ib != ob) expected = ib == 1 ? expected * 256 : (int)fmin(255, (expected + 128) / 256);
                            distance += abs((int)sample(b,offset,ob)-expected);
                         }
                         if (distance < best) {
@@ -78,7 +78,7 @@ int main(int argc, char **argv) {
                   for (int c = 0; c < step; c++) {
                      int dst = (step == 1 ? 0 : dw*dh) + j*dw + i*step + c;
                      int expected = sample(a,off+c,ib);
-                     if (ib != ob) expected = (expected + 128) / 257;
+                     if (ib != ob) expected = ib == 1 ? expected * 256 : (int)fmin(255, (expected + 128) / 256);
                      unsigned delta = abs((int)sample(b,dst,ob)-expected);
                      if (delta > worst) worst = delta;
                      different += !!delta;
@@ -91,7 +91,8 @@ int main(int argc, char **argv) {
                   int u = base + x*step + c, v = base + x1*step + c;
                   double row0 = sample(a,u+y*sw,ib)*(1-fx) + sample(a,v+y*sw,ib)*fx;
                   double row1 = sample(a,u+y1*sw,ib)*(1-fx) + sample(a,v+y1*sw,ib)*fx;
-                  double ref = (row0*(1-fy) + row1*fy) / (ib == ob ? 1 : 257);
+                  double ref = row0*(1-fy) + row1*fy;
+                  if (ib != ob) ref = ib == 1 ? ref*256 : fmin(255,ref/256);
                   int expected = (int)floor(ref + 0.5);
                   int offset = (step == 1 ? 0 : dw*dh) + j*dw + i*step + c;
                   int actual = sample(b,offset,ob);
@@ -99,6 +100,15 @@ int main(int argc, char **argv) {
                      if (actual & 63) return 4;
                      actual >>= 6;
                      expected = (int)floor(ref / 64 + 0.5);
+                     if (ib == 1) {
+                        // The Xe sampler has 8 fractional bits. Report the
+                        // ideal error as well as checking each hardware tap.
+                        double sx = round(fx*256)/256, sy = round(fy*256)/256;
+                        double a0 = sample(a,u+y*sw,ib)*(1-sx) + sample(a,v+y*sw,ib)*sx;
+                        double a1 = sample(a,u+y1*sw,ib)*(1-sx) + sample(a,v+y1*sw,ib)*sx;
+                        unsigned gap = abs(actual - (int)lround((a0*(1-sy)+a1*sy)*4));
+                        if (gap > sampler_peak) sampler_peak = gap;
+                     }
                   }
                   unsigned delta = abs(actual-expected);
                   if (delta > worst) worst = delta;
@@ -111,11 +121,13 @@ int main(int argc, char **argv) {
       }
    }
    if (!count || ferror(in) || fgetc(out) != EOF || ferror(out)) return 3;
+   if (linear && ib < ob) printf("sampler_peak=%u ",sampler_peak);
    if (ties) printf("midpoint_samples=%llu alternative_components=%llu ",
                     (unsigned long long)ties,(unsigned long long)other_side);
    printf("frames=%u samples=%llu differing=%llu max=%u MAE=%.6f\n",count,
           (unsigned long long)total,(unsigned long long)different,worst,err/total);
    free(a); free(b);
    fclose(in); fclose(out);
+   if (linear && ib < ob) return sampler_peak > 1 || worst > 4 || err/total > 0.25;
    return linear ? (worst > 2 || err/total > 0.25) : worst != 0;
 }

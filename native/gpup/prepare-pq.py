@@ -3,7 +3,7 @@
 """Build Xe-LPG shaders for scaling, tone mapping and subtitle compositing.
 
 The IGT prologue interpolates normalized UV coordinates for 16 pixels.
-Two sampler reads use the same coordinates on the full Y and half UV planes.
+Build only valid stage sequences. Crop constants are filled at submission.
 All color operations run on the GPU. No runtime compiler or lookup image.
 """
 from pathlib import Path
@@ -78,65 +78,14 @@ def hdr10_caption():
         op('mul', dst, reg, 26)
 
 def round_p010(dst, reg):
-    op('mul', reg, reg, 65535/64)
+    # Saturated colour conversions can reach UNORM 1.0. Clamp to code
+    # 1023 before rounding so the low six storage bits are always zero.
+    op('mul', reg, reg, 65535/(64*1023), sat=True)
+    op('mul', reg, reg, 1023.0)
     op('rnde', reg, reg)
     op('mul', dst, reg, 64/65535)
 
-def shader(plane):
-    chroma = plane.endswith('uv')
-    hdr10 = plane.startswith('hdr10')
-    blend = plane.startswith('blend') or hdr10
-    tenbit = hdr10 or plane.startswith('blend10')
-    p010 = plane == 'p010'
-
-    lines.clear()
-    lines.append(prologue)
-    # The sampler truncates fractional texel coordinates. Move exact centers
-    # just past the boundary to absorb interpolation roundoff (less than
-    # 1/512 texel even at width 3840). Edge coordinates are clamped.
-    for coord in ([] if p010 or tenbit else [113, 115]):
-        op("add", coord, coord, 2**-21)
-    if p010:
-        # Filter in UNORM16, then round *once* to ten bits and explicitly
-        # clear the low six bits before storing the P010 components.
-        lines.append('(W) send.smpl (16|M0) r12 r113 null:0 0x0 0x08840001')
-        for dst, reg in [(113,12), (115,14)]:
-            round_p010(dst, reg)
-        return finish()
-    for slot, reg in [(1, 12), (2, 20)]:
-        lines.append(f'(W) send.smpl (16|M0) r{reg} r113 null:0 0x0 0x0884000{slot}')
-    if blend:
-        # Slot 1 is one plane of NV12 or P010. Slot 2 is premultiplied BGRA,
-        # returned by the sampler as RGBA. Apply limited-range offsets
-        # only in proportion to coverage, including on the chroma grid.
-        if hdr10:
-            hdr10_caption()
-        kr, kb = (0.2627, 0.0593) if hdr10 else (0.2126, 0.0722)
-        # Limited-range code values are 4x larger in P010 and occupy
-        # the high ten bits of a 16-bit UNORM component.
-        unit = 256 / 65535 if tenbit else 1 / 255
-        dot(28, [20,22,24], [kr,1-kr-kb,kb], 0.0)
-        op('mul', 30, 26, -1.0)
-        op('add', 30, 30, 1.0)
-        if chroma:
-            for dst, base, component, k in [(113,12,24,kb), (115,14,20,kr)]:
-                gain = 112 * unit / (1-k)
-                dot(dst, [component,28,26], [gain,-gain,128*unit], 0.0)
-                op('mul', 32, base, 30)
-                op('add', dst, dst, 32, sat=True)
-        else:
-            dot(113, [28,26], [219*unit,16*unit], 0.0)
-            op('mul', 32, 12, 30)
-            op('add', 113, 113, 32, sat=True)
-            op('mov', 115, 0.0)
-        if tenbit:
-            round_p010(113, 113)
-            if chroma:
-                round_p010(115, 115)
-        return finish()
-    for reg, offset, span in [(12, 64, 876), (20, 512, 896), (22, 512, 896)]:
-        op('mul', reg, reg, 65535 / (64 * span))
-        op('add', reg, reg, -offset / span)
+def map_hdr10():
     # Non-constant luminance BT.2020 Y'CbCr.
     dot(28, [12,22], [1.0,1.4746], 0.0, True)
     dot(30, [12,20,22], [1.0,-0.1645531268,-0.5713531268], 0.0, True)
@@ -155,15 +104,6 @@ def shader(plane):
     for channel in [34,36,38]:
         op('mul', channel, channel, 42, sat=True)
         power(channel, 1 / 2.4)
-    dot(44, [34,36,38], [0.2126,0.7152,0.0722], 0.0)
-    if chroma:
-        for dst, color, k in [(113,38,0.0722), (115,34,0.2126)]:
-            gain = 112 / (255 * (1-k))
-            dot(dst, [color,44], [gain,-gain], 128 / 255)
-    else:
-        dot(113, [44], [219 / 255], 16 / 255)
-        op('mov', 115, 0.0)
-    return finish()
 
 def finish():
     op('mov', 117, 0.0)
@@ -171,16 +111,152 @@ def finish():
     lines.append('(W) send.rc (16|M0) null r113 null:0 0x0 0x10031000 {EOT}')
     return '\n'.join(lines)+'\n'
 
+# The two axes each consume five immediates. Keep output coordinates
+# untouched so captions always remain in the output coordinate system.
+markers = []
+
+def coefficient():
+    v = 1001.0 + len(markers)
+    markers.append(struct.pack('<f', v))
+    return v
+
+def sample(slot, reg, transform):
+    if transform:
+        for dst in (80, 82):
+            op('mul', dst, 113, coefficient())
+            op('mul', 84, 115, coefficient())
+            op('add', dst, dst, 84)
+            op('add', dst, dst, coefficient(), sat=True)
+            op('mul', dst, dst, coefficient())
+            op('add', dst, dst, coefficient())
+    coord = 80 if transform else 113
+    lines.append(f'(W) send.smpl (16|M0) r{reg} r{coord} null:0 0x0 0x0884000{slot}')
+
+BT601 = (0.299, 0.114)
+BT709 = (0.2126, 0.0722)
+BT2020 = (0.2627, 0.0593)
+
+def unit(ten):
+    return 256 / 65535 if ten else 1 / 255
+
+def convert(color, src10, dst10, chroma):
+    if color == 'VIDEO_KEEP':
+        if src10 != dst10:
+            for reg in ([12, 14] if chroma else [12]):
+                op('mul', reg, reg, unit(dst10) / unit(src10), sat=True)
+        return
+    for reg, offset, span in [(12, 16, 219), (20, 128, 224), (22, 128, 224)]:
+        op('mul', reg, reg, 1 / (unit(src10) * span))
+        op('add', reg, reg, -offset / span)
+    if color == 'VIDEO_PQ709':
+        map_hdr10()
+        kr, kb = BT709
+    else:
+        kr, kb = BT601 if color == 'VIDEO_601_709' else BT709
+        kg = 1 - kr - kb
+        dot(34, [12,22], [1.0,2*(1-kr)], 0.0)
+        dot(36, [12,20,22], [1.0,-2*kb*(1-kb)/kg,-2*kr*(1-kr)/kg], 0.0)
+        dot(38, [12,20], [1.0,2*(1-kb)], 0.0)
+        kr, kb = BT709 if color == 'VIDEO_601_709' else BT601
+    dot(44, [34,36,38], [kr,1-kr-kb,kb], 0.0)
+    u = unit(dst10)
+    if chroma:
+        for dst, component, k in [(12,38,kb), (14,34,kr)]:
+            gain = 112 * u / (1-k)
+            dot(dst, [component,44], [gain,-gain], 128*u, True)
+    else:
+        dot(12, [44], [219*u], 16*u, True)
+
+def composite(space, dst10, chroma):
+    # Premultiplied BGRA sampled as RGBA. Apply limited range offsets
+    # in proportion to coverage, including on the chroma grid.
+    if space == 'SUB_PQ':
+        hdr10_caption()
+    kr, kb = {'SUB_PQ': BT2020, 'SUB_709': BT709, 'SUB_601': BT601}[space]
+    u = unit(dst10)
+    dot(28, [20,22,24], [kr,1-kr-kb,kb], 0.0)
+    op('mul', 30, 26, -1.0)
+    op('add', 30, 30, 1.0)
+    if chroma:
+        for base, component, k in [(12,24,kb), (14,20,kr)]:
+            gain = 112 * u / (1-k)
+            dot(32, [component,28,26], [gain,-gain,128*u], 0.0)
+            op('mul', base, base, 30)
+            op('add', base, base, 32, sat=True)
+    else:
+        dot(32, [28,26], [219*u,16*u], 0.0)
+        op('mul', 12, 12, 30)
+        op('add', 12, 12, 32, sat=True)
+
+def shader(color, src10, dst10, space, transform, chroma):
+    lines.clear()
+    markers.clear()
+    lines.append(prologue)
+    # Center the sampler bin. Transformed inputs have per-plane offsets.
+    if not transform and not dst10:
+        for coord in (113, 115):
+            op('add', coord, coord, 2**-21)
+    sample(1, 12, transform)
+    dual = color != 'VIDEO_KEEP'
+    if dual:
+        sample(2, 20, transform)
+    convert(color, src10, dst10, chroma)
+    if space != 'SUB_NONE':
+        sample(3 if dual else 2, 20, False)
+        composite(space, dst10, chroma)
+    for dst, reg in [(113, 12), (115, 14)]:
+        if dst == 115 and not chroma:
+            op('mov', dst, 0.0)
+        elif dst10:
+            round_p010(dst, reg)
+        else:
+            op('mov', dst, reg)
+    return finish()
+
+def variants():
+    from itertools import product
+    for color, src10, dst10 in product(
+            ['VIDEO_KEEP', 'VIDEO_PQ709', 'VIDEO_601_709', 'VIDEO_709_601'], range(2), range(2)):
+        if color == 'VIDEO_PQ709' and not src10:
+            continue
+        spaces = ['SUB_NONE']
+        if color != 'VIDEO_709_601':
+            spaces.append('SUB_709')
+        if color in ('VIDEO_KEEP', 'VIDEO_709_601'):
+            spaces.append('SUB_601')
+        if color == 'VIDEO_KEEP' and src10 and dst10:
+            spaces.append('SUB_PQ')
+        for space, transform, chroma in product(spaces, range(2), range(2)):
+            yield color, src10, dst10, space, transform, chroma
+
+def assemble(name, source, out):
+    asm = Path(f'{name}.asm')
+    asm.write_text(source)
+    binary = asm.with_suffix('.bin')
+    subprocess.run([os.getenv('IGA64', 'iga64'), '-p=12p71', '-Xauto-deps', '-a',
+                    str(asm), '-o', str(binary)], check=True)
+    data = binary.read_bytes()
+    assert 0 < len(data) <= 4096 and len(data) % 16 == 0
+    assert len(markers) in (0, 10, 20)
+    offsets = []
+    for word in markers:
+        assert data.count(word) == 1 and data.index(word) % 16 == 12
+        offsets.append(str(data.index(word) // 16))
+    print(f'static const uint32_t {name}[][4] = {{', file=out)
+    for row in struct.iter_unpack('<4I', data):
+        print('   {'+', '.join(hex(x) for x in row)+'},', file=out)
+    print('};', file=out)
+    return '{'+name+', sizeof '+name+', {'+(', '.join(offsets) or '0')+'}}'
+
 with Path('pq-state.inc').open('w') as out:
-    for plane in ['y', 'uv', 'blend_y', 'blend_uv', 'p010', 'blend10_y', 'blend10_uv', 'hdr10_y', 'hdr10_uv']:
-        asm = Path(f'pq-{plane}.asm')
-        asm.write_text(shader(plane))
-        binary = asm.with_suffix('.bin')
-        subprocess.run([os.getenv('IGA64', 'iga64'), '-p=12p71', '-Xauto-deps', '-a',
-                        str(asm), '-o', str(binary)], check=True)
-        data = binary.read_bytes()
-        assert 0 < len(data) <= 4096 and len(data) % 16 == 0
-        print(f'static const uint32_t pq_{plane}[][4] = {{',file=out)
-        for row in struct.iter_unpack('<4I', data):
-            print('   {'+', '.join(hex(x) for x in row)+'},', file=out)
-        print('};', file=out)
+    programs = {}
+    entries = []
+    for variant in variants():
+        source = shader(*variant)
+        if source not in programs:
+            programs[source] = assemble(f'vpp_{len(programs)}', source, out)
+        key = ''.join(f'[{i}]' for i in variant)
+        entries.append(f'   {key} = {programs[source]},')
+    print('static const struct vpp_program programs[VIDEO_COLORS][2][2][SUB_COLORS][2][2] = {', file=out)
+    print(*entries, sep='\n', file=out)
+    print('};', file=out)

@@ -66,6 +66,14 @@ PY
   fi
 }
 test_scale "$1/b1.264" 320 192 160 96 12 linear nv12
+test_scale "$1/b1.264" 320 192 320 192 12 linear p010le
+test_scale "$1/b1.264" 320 192 400 240 12 linear p010le
+for dir in clock cclock clock_flip cclock_flip; do
+  "${hw[@]}" -i "$1/b1.264" -vf "transpose_vaapi=dir=$dir,hwdownload,format=nv12" -f rawvideo "$d/dst"
+  "${ff[@]}" -i "$1/b1.264" -vf "transpose=dir=$dir,format=nv12" -f rawvideo "$d/ref"
+  cmp "$d/dst" "$d/ref"
+  echo "transpose $dir exact"
+done
 test_scale "$1/m1.264" 640 360 448 252 24 nearest nv12
 test_scale "$2/p10.hevc" 320 192 512 288 12 linear nv12
 test_scale "$2/b10.hevc" 640 360 432 244 24 nearest p010le

@@ -78,7 +78,7 @@ struct session {
       struct video_view src, dst;
       struct caption overlay;
       unsigned blends;
-      bool linear, pq;
+      struct video_plan plan;
    } vpp[VPP_COUNT];
    struct caption captions[VA_SLOTS + 1];
    uint64_t serial;
@@ -718,11 +718,14 @@ static Status destroy_locked(V c, VAContextID id) {
       gpup_3d_counters(v->hw, &stats);
       fprintf(stderr, "native-VA scale frames=%lu imports=%lu hits=%lu evictions=%lu mode=%s\n",
               stats.completions, stats.imports, stats.reuse, stats.evictions,
-              v->pq ? "pq709" : v->linear ? "linear" : "nearest");
+              v->plan.color == VIDEO_PQ709 ? "pq709" : v->plan.linear ? "linear" : "nearest");
       int rc = 0;
       for (unsigned i = 1; i <= VA_SLOTS; i++)
          if (s->scaled[i] == id) {
             rc |= unbind_frame(v->hw, &s->frames[i]);
+            // A future context may reuse the same numeric ID. The external
+            // PRIME handle survives, but this local GPU binding does not.
+            s->scaled[i] = 0;
          }
       rc |= gpup_3d_close(v->hw);
       if (v->blends)
