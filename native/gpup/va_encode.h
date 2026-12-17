@@ -67,7 +67,7 @@ static Status encode_end(V c, struct session *s) {
    REQ(p->pic_fields.bits.entropy_coding_mode_flag && !p->pic_fields.bits.weighted_pred_flag &&
        !p->pic_fields.bits.pic_scaling_matrix_present_flag && !sl->disable_deblocking_filter_idc);
    REQ(p->CurrPic.picture_id && p->CurrPic.picture_id <= VA_SLOTS && s->used[p->CurrPic.picture_id]);
-   REQ(key || (s->enc.hw && s->enc.hw->frame < 120 && !sl->num_ref_idx_l0_active_minus1 &&
+   REQ(key || (s->enc.hw && !sl->num_ref_idx_l0_active_minus1 &&
                sl->RefPicList0[0].picture_id == s->enc.previous));
    REQ(p->coded_buf && p->coded_buf < SLOTS);
    struct buffer *out = &s->b[p->coded_buf];
@@ -80,6 +80,9 @@ static Status encode_end(V c, struct session *s) {
    }
    struct gpup_encoder *e = s->enc.hw;
    REQ(e->h == s->enc.height && e->w == s->enc.width);
+   // WebCodecs permits long gaps between explicit IDR requests. Refresh
+   // the self-contained stream before reaching VDEnc's POC limit.
+   if (e->frame == e->gop) key = true;
    if (key) {
       e->frame = 0;
       if (s->enc.rate.num)
@@ -96,7 +99,9 @@ static Status encode_end(V c, struct session *s) {
    const uint8_t *bytes;
    const struct gpup_frame *input = &s->frames[s->enc.input];
    const struct video_layout *layout = &s->views[s->enc.input].layout;
-   int length = gpup_encode_prime(e, input->prime, input->size, layout->pitch, layout->uv, &bytes);
+   int fd = s->enc.external ? s->destinations[s->enc.input].fd : input->prime;
+   e->linear_input = s->enc.external && !s->destinations[s->enc.input].tiled;
+   int length = gpup_encode_prime(e, fd, layout->size, layout->pitch, layout->uv, &bytes);
    s->enc.input = 0;
    REQ(length > 0);
    VACodedBufferSegment *segment = (void *)out->data;
@@ -106,7 +111,7 @@ static Status encode_end(V c, struct session *s) {
    }
    *segment = (VACodedBufferSegment){.size = length, .buf = segment + 1, .status = qp};
    memcpy(segment->buf, bytes, length);
-   if (s->enc.rate.active) rate_feedback(&s->enc.rate, qp, length, key);
+   rate_finish(&s->enc.rate, qp, key, segment, out->bytes - sizeof *segment);
    s->enc.previous = p->CurrPic.picture_id;
    s->enc.count++;
    s->enc.keys += key;

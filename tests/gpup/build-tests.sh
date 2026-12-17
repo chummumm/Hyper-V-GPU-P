@@ -26,7 +26,9 @@ cat >recovery.ninja <<NINJA
 include build.ninja
 build recovery.o: cc $root/tests/gpup/recovery.c
 build av1-pack.o: cc $root/tests/gpup/av1-pack.c
+build vp9-pack.o: cc $root/tests/gpup/vp9-pack.c
 NINJA
-ninja -f recovery.ninja recovery.o av1-pack.o
+ninja -f recovery.ninja recovery.o av1-pack.o vp9-pack.o
 "${CC:-cc}" -pthread recovery.o gfx.o -lm -o recovery
 "${CC:-cc}" -pthread av1-pack.o gfx.o -lm -o av1-pack
+"${CC:-cc}" vp9-pack.o -o vp9-pack

@@ -42,6 +42,7 @@ struct hevc_request {
 };
 struct av1_enc_request {
    VASurfaceID older;
+   unsigned seg_map_size;
    VAEncSequenceParameterBufferAV1 seq;
    VAEncPictureParameterBufferAV1 pic;
    VAEncTileGroupBufferAV1 slice;
@@ -90,6 +91,7 @@ struct session {
    struct {
       struct gpup_encoder *hw;
       VASurfaceID input, previous;
+      bool external;
       unsigned width, height, count, keys, crop_right;
       bool active, have_picture, have_slice, hevc, av1, tenbit;
       struct av1_enc_request a1;
@@ -101,7 +103,7 @@ struct session {
    atomic_uint images;
    unsigned uploads, gpu_uploads;
    struct readback rd, linear_out;
-   struct va_target { int fd; bool tiled; } destinations[MAX_SURFACES+1];
+   struct va_target { int fd; bool tiled, imported; } destinations[MAX_SURFACES+1];
    unsigned submitted[3];
    struct {
       VAImage img;
@@ -159,13 +161,13 @@ static Status entry(V c, VAProfile p, VAEntrypoint *e, int *n) {
 }
 static Status attrs(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n) {
    if (p == VAProfileAV1Profile0 && e == VAEntrypointEncSliceLP) {
-      const VAConfigAttribValEncAV1Ext1 filters = {.bits = {.interpolation_filter=1}};
+      const VAConfigAttribValEncAV1Ext1 filters = {.bits = {.interpolation_filter=1, .min_segid_block_size_accepted=16}};
       const VAConfigAttribValEncAV1Ext2 limits = {.bits = {
          .tile_size_bytes_minus1=3, .obu_size_bytes_minus1=3, .tx_mode_support=4}};
       for (int i=0; i<n; i++) {
          switch (a[i].type) {
          case VAConfigAttribRTFormat: a[i].value = VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10; break;
-         case VAConfigAttribRateControl: a[i].value = VA_RC_CQP | VA_RC_AVBR; break;
+         case VAConfigAttribRateControl: a[i].value = VA_RC_CQP | VA_RC_AVBR | VA_RC_CBR; break;
          case VAConfigAttribEncMaxRefFrames: a[i].value = 2; break;
          case VAConfigAttribEncMaxSlices: a[i].value = 1; break;
          case VAConfigAttribPredictionDirection: a[i].value = VA_PREDICTION_DIRECTION_PREVIOUS; break;
@@ -212,7 +214,7 @@ static Status attrs(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n) 
       for (int i = 0; i < n; i++) {
          switch (a[i].type) {
          case VAConfigAttribRTFormat: a[i].value = VA_RT_FORMAT_YUV420; break;
-         case VAConfigAttribRateControl: a[i].value = VA_RC_CQP | VA_RC_AVBR; break;
+         case VAConfigAttribRateControl: a[i].value = VA_RC_CQP | VA_RC_AVBR | VA_RC_CBR; break;
          case VAConfigAttribEncMaxRefFrames:
          case VAConfigAttribEncMaxSlices: a[i].value = 1; break;
          case VAConfigAttribEncPackedHeaders:
@@ -247,7 +249,8 @@ static Status config_kind(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, i
       for (int i = 0; i < n; i++) {
          if (a[i].type == VAConfigAttribRateControl) {
             REQ(!mode && (a[i].value == VA_RC_CQP ||
-                          a[i].value == VA_RC_AVBR));
+                          a[i].value == VA_RC_AVBR || (a[i].value == VA_RC_CBR &&
+                          (p == VAProfileH264High || p == VAProfileAV1Profile0))));
             mode = a[i].value;
             continue;
          }
@@ -569,7 +572,10 @@ static Status create(V c, VAConfigID id, int w, int h, int flags, VASurfaceID *t
       s->enc.tenbit = ten_bit_config(id);
       s->enc.active = true;
       s->enc.rate.av1 = s->enc.av1;
-      s->enc.rate.active = id == AV1_AVBR_CONFIG || id == AVC_AVBR_CONFIG || id == HEVC_AVBR_CONFIG || id == HEVC10_AVBR_CONFIG;
+      for (int i = 0; i < cfg.count; i++)
+         if (cfg.attrs[i].type == VAConfigAttribRateControl)
+            s->enc.rate.cbr = cfg.attrs[i].value == VA_RC_CBR;
+      s->enc.rate.active = s->enc.rate.cbr || id == AV1_AVBR_CONFIG || id == AVC_AVBR_CONFIG || id == HEVC_AVBR_CONFIG || id == HEVC10_AVBR_CONFIG;
       s->enc.width = align_to(w, 16);
       s->enc.crop_right = (s->enc.width - w) / 2;
       s->enc.height = h;
@@ -647,7 +653,7 @@ static Status destroy_locked(V c, VAContextID id) {
               s->enc.count - s->enc.keys);
       const struct frame_rate *r = &s->enc.rate;
       if (r->active)
-         fprintf(stderr, "native-VA AVBR target=%u fps=%u/%u window=%u qp=%u..%u\n",
+         fprintf(stderr, "native-VA %s target=%u fps=%u/%u window=%u qp=%u..%u\n", r->cbr ? "CBR" : "AVBR",
                  r->bps, r->num, r->den, r->window, r->lowest, r->highest);
       memset(&s->enc, 0, sizeof s->enc);
       REQ(!rc);
@@ -734,12 +740,20 @@ static Status begin(V c, VAContextID ctx, VASurfaceID id) {
       return 0;
    }
    if (ctx == ENCODE_CTX) {
-      REQ(s->enc.active && id && id <= VA_SLOTS && s->used[id] && s->valid[id] &&
-          s->frames[id].size);
+      REQ(s->enc.active && id && id <= YUV_SLOTS && s->used[id]);
+      // An imported surface may be produced by another process. Keep it in
+      // the producer's layout. Internal decoder reconstructions stay tiled.
+      s->enc.external = id <= MAX_SURFACES && s->destinations[id].imported && !s->valid[id];
+      if (s->enc.external) {
+         REQ(!s->enc.hevc && s->destinations[id].fd >= 0);
+      } else {
+         REQ(s->valid[id] && s->frames[id].size && s->frames[id].size == s->views[id].layout.size);
+      }
       const struct video_layout *layout = &s->views[id].layout;
       if (s->enc.av1) {
          if (!s->enc.hw) s->enc.tenbit = layout->tenbit;
          s->enc.a1.pending.bit_length = 0;
+         s->enc.a1.seg_map_size = 0;
          s->enc.a1.prefix_len = s->enc.a1.header_len = 0;
       } else {
          REQ(layout->width == s->enc.width && layout->height == align_to(s->enc.height,16));

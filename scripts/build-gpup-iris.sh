@@ -63,11 +63,13 @@ if grep -Eq 'STATIC_TLS|RPATH|RUNPATH' driver.dynamic ||
    echo "Runtime ABI mismatch, inspect driver.dynamic and driver.symbols" >&2
    exit 1
 fi
-for sym in __vaDriverInit_1_22 vk_icdGetInstanceProcAddr clIcdGetPlatformIDsKHR _mesa_glapi_set_context; do
+for sym in __vaDriverInit_1_22 gbmint_get_backend vk_icdGetInstanceProcAddr clIcdGetPlatformIDsKHR _mesa_glapi_set_context; do
    grep -Eq "GLOBAL +DEFAULT +[0-9]+ +$sym(@|$)" driver.symbols || { echo "Missing $sym" >&2; exit 1; }
 done
 ln lib/gpup.so "lib/$name"
 ln lib/gpup.so lib/gpup_drv_video.so
+# Keep the media allocator opt-in. Compositors need the DRI backend.
+ln lib/gpup.so lib/gpup_gbm.so
 # A relative path keeps the private ICD manifest relocatable.
 cp "$src/gpup_icd.json" lib/
 cd "$out/drm"

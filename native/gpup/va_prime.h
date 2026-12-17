@@ -58,7 +58,7 @@ static Status prime_target(struct session *s, const void *ptr, unsigned type, un
    }
    int own=fcntl(fd,F_DUPFD_CLOEXEC,3);
    if (own<0) return VA_STATUS_ERROR_ALLOCATION_FAILED;
-   *target=(struct va_target){.fd=own,.tiled=tiled};
+   *target=(struct va_target){.fd=own,.tiled=tiled,.imported=true};
    return VA_STATUS_SUCCESS;
 }
 

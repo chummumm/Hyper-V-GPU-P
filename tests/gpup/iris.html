@@ -46,6 +46,7 @@
   let a=await navigator.gpu?.requestAdapter();
   r.standard=!!a; if(!a) a=await navigator.gpu?.requestAdapter({featureLevel:"compatibility"});
   if(a){
+    r.core=a.features.has("core-features-and-limits");
     r.gpu=[a.info.vendor,a.info.architecture,a.info.isFallbackAdapter];
     const d=await a.requestDevice(),h=GPUBufferUsage;
     const x=d.createBuffer({size:256,usage:h.STORAGE|h.COPY_SRC});
@@ -71,6 +72,21 @@
     await read.mapAsync(GPUMapMode.READ);
     r.webgpuDraw=new Uint8Array(read.getMappedRange()).every((x,j)=>x===(j%2?255:0));
     read.unmap();tex.destroy();
+    // Sample before yielding. The next presentation invalidates the image.
+    const view=document.createElement("canvas");
+    view.width=64;view.height=32;document.body.appendChild(view);
+    const context=view.getContext("webgpu"),format=navigator.gpu.getPreferredCanvasFormat();
+    context.configure({device:d,format});
+    const screen=d.createRenderPipeline({layout:'auto',vertex:{module,entryPoint:'vs'},
+        fragment:{module,entryPoint:'fs',targets:[{format}]}});
+    const out=d.createCommandEncoder();
+    const draw=out.beginRenderPass({colorAttachments:[{view:context.getCurrentTexture().createView(),
+       loadOp:'clear',clearValue:[1,0,0,1],storeOp:'store'}]});
+    draw.setPipeline(screen);draw.draw(3);draw.end();d.queue.submit([out.finish()]);
+    const dst=document.createElement("canvas").getContext("2d",{willReadFrequently:true});
+    dst.drawImage(view,0,0);
+    r.canvasPixel=[...dst.getImageData(32,16,1,1).data];
+    context.unconfigure();
     y.unmap();d.destroy();
   }
  }catch(e){r.gpuError=e.name;}

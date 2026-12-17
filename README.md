@@ -18,7 +18,7 @@ flowchart LR
 
 - 原生路径无需 D3D12、DXCore、Intel WSL 计算助手或 `/dev/dxg`。保留系统加载器和所需运行库。Plex 的 musl 运行库与系统 glibc 分开，加载同一份驱动。
 - 已实测 Wayland 窗口的 Vulkan 纹理绘制与呈现、Chromium 硬件合成、WebGL 2、WebGPU 兼容模式、四种视频硬解、三种帧间硬编码和 Plex HDR10 转 SDR。
-- 仅覆盖所列硬件和测试。实验 Vulkan 后端尚未通过一致性认证。浏览器使用 GL 路径，原生无头、浏览器硬编码和 WebGPU Core 仍有限制。
+- 仅覆盖所列硬件和测试。实验 Vulkan 后端尚未通过一致性认证。Chromium 仍用 GL 合成。[Wayland 实验配置](docs/IRIS.zh-CN.md#chromium)可使用 WebGPU Core、H.264 和 AV1 硬编码。纯无头视频和 VP9 硬编码未打通。
 
 ## 旧版 D3D12 兼容路径
 

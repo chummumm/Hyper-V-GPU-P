@@ -63,6 +63,10 @@ static unsigned av1_batch(struct gpup_encoder *e, uintptr_t input, const struct 
       .SurfacePitch=e->pitch-1, .TileWalk=TW_YMAJOR, .TiledSurface=true,
       .YOffsetforUCb=e->uv, .YOffsetforVCr=e->uv};
    EMIT(VDENC_SRC_SURFACE_STATE, src, src.SurfaceState=surf;
+        if (e->linear_input) {
+           src.SurfaceState.TiledSurface=false;
+           src.SurfaceState.TileWalk=TW_XMAJOR;
+        }
         src.SurfaceState.Colorspaceselection=1; src.SurfaceState.ChromaDownsampleFilterControl=7);
    if (tenbit) surf.SurfaceFormat=VDENC_P010_VARIANT;
    EMIT(VDENC_REF_SURFACE_STATE, ref, ref.SurfaceState=surf);

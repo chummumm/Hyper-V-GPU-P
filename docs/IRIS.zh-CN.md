@@ -11,7 +11,7 @@
 | VA-API | libva 按驱动名加载同一文件，支持视频解码、处理和编码 |
 | 媒体 OpenCL | 仅支持已列出的预编译程序和表面共享，详情见[原生媒体测试](NATIVE.zh-CN.md) |
 
-`gpup.so`、`gpup_drv_video.so`、`libgallium-26.3.2.so` 是同一个文件的硬链接。它们在同一文件系统中共享一个 inode。系统和媒体服务可以使用不同的加载库。各进程仍分别创建 GPU 上下文。合并不会自动把进程间传输变成零拷贝。
+`gpup.so`、`gpup_drv_video.so`、`gpup_gbm.so`、`libgallium-26.3.2.so` 是同一个文件的硬链接。它们在同一文件系统中共享一个 inode。系统和媒体服务可以使用不同的加载库。各进程仍分别创建 GPU 上下文。合并不会自动把进程间传输变成零拷贝。
 
 Iris 和 ANV 用同一个 WDDM 后端把 GEM 对象绑定到指定的 GPU 虚拟地址，提交到 GPU-P，等待宿主完成后再更新 DRM 同步对象。内核保留一个渲染节点和 `cardN`。原生路径无需 `/dev/dxg`、D3D12 或 DXCore。
 
@@ -65,9 +65,33 @@ Plex 的 musl 服务与系统 glibc 使用同一个 GPU 驱动。按[媒体环�
 
 Debian 的 Chromium 启动器可以读取 [/etc/chromium.d/zz-intel-gpup](../compat/wayland/zz-gpup-iris)。将该片段安装为管理员所有、权限 0644 的文件即可。它只在原生驱动和 Wayland 会话中自动选择 OpenGL ES 和 WebGPU 兼容模式。显式指定图形后端或无头模式时不会追加这两个选项。
 
+#### 用原版 Chromium 试用 WebGPU Core 和视频硬编
+
+以下说明适用于测试过的 Debian Chromium 156 和此版本驱动。启动参数只影响本次启动。保留现有配置，使用独立的浏览器进程。已有 Chromium 实例可能直接接收新窗口，忽略新进程的 GPU 参数。
+
+- 只用硬编时，在 Wayland 会话中给客户端设置 `GBM_BACKENDS_PATH=/opt/gpup/lib` 并启用 `--enable-features=AcceleratedVideoEncoder`。媒体分配器使用同一个驱动文件的 `gpup_gbm.so` 入口。不要对 Weston 设置此变量。
+- 同时使用 WebGPU Core 时，Chromium 的 [Linux GPU 进程](https://chromium.googlesource.com/chromium/src/+/main/content/common/gpu_pre_sandbox_hook_linux.cc)只读取指定位置的 ICD 清单。测试时在临时挂载命名空间中使用了 Intel ANV 的标准清单路径 `/etc/vulkan/icd.d/intel_icd.x86_64.json`。使用上文的清单内容，令 `library_path` 指向同一份 `/opt/gpup/lib/gpup.so`。仅在专用客机上使用，保留其他驱动的清单。已有同名文件时不要覆盖，也不要同时注册同一设备两次。
+- 下面的命令假设已经安装以上驱动、配套加载库和 Intel ICD 清单。使用普通用户启动。无需改浏览器文件或关闭沙箱。
+
+```bash
+gpup-wayland env GBM_BACKENDS_PATH=/opt/gpup/lib \
+  VK_DRIVER_FILES=/etc/vulkan/icd.d/intel_icd.x86_64.json \
+  chromium --use-webgpu-adapter=vulkan \
+  --enable-features=ForceEnableWebGpuInterop,AcceleratedVideoEncoder
+```
+
+合成仍走 GL。WebGPU 通过 Vulkan 调用 ANV，复用 Iris 持有的渲染设备描述符。两个后端分开分配 GPU 虚拟地址。ANV 在此构建中不启动磁盘缓存工作线程。不要再强制启用 Vulkan 合成，早期对照出现过 GPU 进程退出。
+
+在 localhost 打开[图形页](../tests/gpup/iris.html)，检查 `core`、`webgpu`、`webgpuDraw`、非回退 Intel 适配器和 `canvasPixel=[0,255,0,255]`。再打开 [WebCodecs 页](../tests/webcodecs.html)，用 Chromium 的媒体事件确认 `VaapiVideoEncodeAccelerator`。还应检查每帧颜色和标记，单看浏览器显示的加速开关不足以判断编码是否成功。
+
+- WebGPU Core 计算、离屏绘图和画布像素回读通过。未做完整一致性测试。测试配置中 Wayland 会记录 Vulkan 窗口实现不兼容的提示，GL 合成和上述 WebGPU 检查仍通过。
+- H.264 High 与 AV1 Main 8 位在 720p、1080p 均通过 64 帧测试，720p 另测 145 帧。独立软件解码的 546 帧颜色和移动标记均正确。H.264 支持帧级码率反馈和可选填充，最长 120 帧自动刷新。AV1 的单 tile 合并帧头路径使用整帧量化值，不保留逐区域质量差异。线性 NV12 的 DMA-BUF 可以直接供编码器读取。画布转 NV12 仍可能产生转换或复制。
+- VP9 Profile 0 和 2 仅开放 VA 解码。离线 `vp9-pack` 只验证静态概率模式的压缩帧头输入，未提交硬件任务。尚缺概率上下文更新、参考帧和编码命令的联调。
+- 纯 `--headless` 下四种样片都没有完成 VA 硬解帧。H.264、VP9、AV1 回退到软件，HEVC 播放失败。强启编码时出现 GPU 进程退出。无桌面环境建议继续使用离屏 Wayland。
+
 ## 已验证与限制
 
 - 同一份 Mesa 26.3.2 构建在两台 Debian 13 客机上通过。系统 Mesa 分别为 25.0.7 与 26.1.6。两台均通过 [EGL 像素测试](../tests/gpup/iris.c)，100 次绘制各核对 128×128 个像素。
 - 标准 vkcube 在 Weston 的 Wayland 窗口绘制带纹理的立方体。两台均验证 320×240、800×600、1280×720、1920×1080。另在 1280×720 连续呈现 176 和 179 帧，抓取合成后的两帧核对纹理与转角。使用虚拟输出，未验证物理显示器直出。
-- Chromium 使用 GL 合成和 WebGPU 兼容模式。[Debian 启动片段](../compat/wayland/zz-gpup-iris)在匹配的 Wayland 会话中选择 OpenGL ES 适配器和兼容模式。两台均验证了沙箱、硬件合成、WebGL 2、4× MSAA、32 次模板绘制、非回退 WebGPU 计算和绘制。H.264、HEVC、VP9、AV1 四段 720p 视频的媒体事件均为 VaapiVideoDecoder。纯 `--headless`、WebGPU Core 和 Chromium 硬编码还未打通。
+- Chromium 使用 GL 合成和 WebGPU 兼容模式。[Debian 启动片段](../compat/wayland/zz-gpup-iris)在匹配的 Wayland 会话中选择 OpenGL ES 适配器和兼容模式。两台均验证了沙箱、硬件合成、WebGL 2、4× MSAA、32 次模板绘制、非回退 WebGPU 计算和绘制。H.264、HEVC、VP9、AV1 四段 720p 视频的媒体事件均为 VaapiVideoDecoder。以下新增的 Core 与硬编测试仅在一台客机完成。
 - 单机 Plex 复测五段实片各 12 秒，含一段 SDR、四段 4K HDR10 转 SDR，全部使用 VA 硬解和 H.264 硬编码。四段 HDR 使用 GPU 缩放和 OpenCL 转色。独立软件解码合计 1,440 帧。另做 H.264、HEVC、AV1 编码与转码的 MP4 和 MKV 回读，共 12 组 288 帧。未据此推断长时间稳定性、所有客户端表现或全链路零拷贝。

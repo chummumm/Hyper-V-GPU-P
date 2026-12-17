@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 struct gpu;
+int iris_gpup_dup_render_fd(void);
 bool gpup_drm_fd(int fd);
 struct gpu *gpup_open_device(int fd);
 void gpup_close_device(struct gpu *g);

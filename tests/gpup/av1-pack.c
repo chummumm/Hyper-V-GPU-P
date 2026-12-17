@@ -101,7 +101,57 @@ static void test_qindex(void) {
    assert(!av1_set_qindex(&r,1));
 }
 
+static void test_combined(void) {
+   struct av1_enc_request r={.header_len=6,.header={0x32}};
+   r.seq.seq_fields.bits.enable_cdef=1;
+   VAEncPictureParameterBufferAV1 *p=&r.pic;
+   p->frame_width_minus_1=1279;
+   p->frame_height_minus_1=719;
+   p->picture_flags.bits.enable_frame_obu=1;
+   p->refresh_frame_flags=255;
+   p->tile_cols=p->tile_rows=1;
+   p->base_qindex=110;
+   assert(av1_frame_obu(&r) && av1_set_qindex(&r,90));
+   p->picture_flags.bits.enable_frame_obu=1;
+   p->picture_flags.bits.frame_type=1;
+   p->refresh_frame_flags=1;
+   p->segments.seg_flags.bits.segmentation_enabled=1;
+   p->segments.seg_flags.bits.segmentation_update_map=1;
+   p->segments.segment_number=2;
+   r.seg_map_size=1;
+   assert(!av1_frame_obu(&r));
+   r.seg_map_size=80*48;
+   p->segments.feature_mask[1]=2;
+   assert(!av1_frame_obu(&r));
+   p->segments.feature_mask[1]=1;
+   assert(av1_frame_obu(&r) && av1_set_qindex(&r,111));
+}
+
+static void test_rate(void) {
+   for (unsigned av1=0; av1<2; av1++) {
+      struct frame_rate rate={.active=true,.cbr=true,.av1=av1,.bps=24000,
+                              .num=30,.den=1,.window=1000,.lo=10,.hi=51};
+      uint8_t data[160]={0};
+      VACodedBufferSegment seg={.buf=data,.size=150};
+      rate_finish(&rate,26,true,&seg,sizeof data);
+      assert(seg.size==150);
+      seg.size=10;
+      rate_finish(&rate,26,false,&seg,sizeof data);
+      assert(seg.size==50 && data[10]==(av1?0x7a:0) && data[49]==(av1?0:128));
+      data[25]=0x55;
+      seg.size=10;
+      rate_finish(&rate,26,false,&seg,25);
+      assert(seg.size==25 && data[25]==0x55);
+      rate.no_stuffing=true;
+      seg.size=10;
+      rate_finish(&rate,26,false,&seg,sizeof data);
+      assert(seg.size==10);
+   }
+}
+
 int main(void) {
+   test_combined();
+   test_rate();
    test_qindex();
    struct gpup_encoder e={.ds_size=UNIT*16,.ds8_size=UNIT*8,.mv_size=UNIT*64,
       .ds_w=960,.ds_h=576,.ds_pitch=1024,.ds8_pitch=512,.uv=2176};

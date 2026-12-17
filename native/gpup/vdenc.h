@@ -12,7 +12,7 @@ struct gpup_encoder {
    unsigned w, h, pitch, uv, surface, ds_w, ds_h, ds_pitch, ds_size, mv_size;
    unsigned ds8_pitch, ds8_size;
    unsigned qp, gop, frame, idr, crop_right;
-   bool bt709;
+   bool bt709, linear_input;
    unsigned fps_num, fps_den;
    struct import_cache cache;
    struct gpu *pad_hw;
@@ -127,7 +127,8 @@ static unsigned encode_batch(struct gpup_encoder *e, uintptr_t input) {
       EMIT(MFX_SURFACE_STATE, ss, ss.Width=e->w-1; ss.Height=(i ? e->h : 16*mbh)-1;
            ss.SurfaceID=i ? MFX_SourceInputPicture : MFX_ReferencePicture;
            ss.SurfaceFormat=MFX_PLANAR_420_8; ss.InterleaveChroma=1; ss.SurfacePitch=e->pitch-1;
-           ss.TiledSurface=1; ss.TileWalk=TW_YMAJOR; ss.YOffsetforUCb=ss.YOffsetforVCr=e->uv);
+           ss.TiledSurface=!(i && e->linear_input);
+           ss.TileWalk=ss.TiledSurface ? TW_YMAJOR : TW_XMAJOR; ss.YOffsetforUCb=ss.YOffsetforVCr=e->uv);
    EMIT(MFX_PIPE_BUF_ADDR_STATE, b,
         b.PostDeblockingDestinationAddress=dpb+slot*e->surface;
         b.StreamOutDataDestinationAddress=base+ENC_STATUS;
@@ -159,7 +160,11 @@ static unsigned encode_batch(struct gpup_encoder *e, uintptr_t input) {
       .Width=e->w-1, .Height=e->h-1, .SurfaceFormat=VDENC_PLANAR_420_8,
       .SurfacePitch=e->pitch-1, .TileWalk=TW_YMAJOR, .TiledSurface=true,
       .YOffsetforUCb=e->uv, .YOffsetforVCr=e->uv};
-   EMIT(VDENC_SRC_SURFACE_STATE, src, src.SurfaceState=surf; src.SurfaceState.Colorspaceselection=1);
+   EMIT(VDENC_SRC_SURFACE_STATE, src, src.SurfaceState=surf;
+        if (e->linear_input) {
+           src.SurfaceState.TiledSurface=false;
+           src.SurfaceState.TileWalk=TW_XMAJOR;
+        } src.SurfaceState.Colorspaceselection=1);
    surf.Height=16*mbh-1;
    EMIT(VDENC_REF_SURFACE_STATE, ref, ref.SurfaceState=surf);
    surf.Width=e->ds_w-1; surf.Height=e->ds_h-1; surf.SurfacePitch=e->ds_pitch-1;

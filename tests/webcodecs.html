@@ -18,8 +18,8 @@ function canvas(readback) {
   return element.getContext("2d", { willReadFrequently: readback });
 }
 
-async function check(codec, format) {
-  const frames = format ? 64 : 12;
+async function check(codec, format, software) {
+  const frames = software ? 64 : 12;
   const config = {
     codec, width, height, framerate: 30, bitrate: 3000000,
     bitrateMode: "constant", latencyMode: "realtime",
@@ -81,7 +81,7 @@ async function check(codec, format) {
     }
   });
   try {
-    decoder.configure({ ...decoderConfig, hardwareAcceleration: format ? "prefer-software" : "prefer-hardware" });
+    decoder.configure({ ...decoderConfig, hardwareAcceleration: software ? "prefer-software" : "prefer-hardware" });
     for (const chunk of chunks) decoder.decode(chunk);
     await decoder.flush();
     if (failure) throw failure;
@@ -92,11 +92,12 @@ async function check(codec, format) {
   return { status: pass ? "pass" : "fail", decoded, badColor, badMarker };
 }
 
-for (const [codec, format] of [["avc1.64001f"], ["av01.0.05M.08"],
-                               ["avc1.64001f", "avc"], ["avc1.64001f", "annexb"]]) {
-  const key = format ? codec + " software decode " + format : codec;
+for (const [codec, format, software] of [["avc1.64001f"], ["av01.0.05M.08"],
+                               ["avc1.64001f", "avc", true], ["avc1.64001f", "annexb", true],
+                               ["av01.0.05M.08", null, true], ["vp09.00.31.08", null, true]]) {
+  const key = software ? codec + " software decode" + (format ? " " + format : "") : codec;
   try {
-    results.codecs[key] = await check(codec, format);
+    results.codecs[key] = await check(codec, format, software);
   } catch (e) {
     results.codecs[key] = { status: "fail", error: String(e) };
   }

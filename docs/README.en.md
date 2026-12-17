@@ -4,7 +4,7 @@ GPU-P support for Linux guests on Hyper-V, tested primarily with Debian 13 x86-6
 
 The [native build](IRIS.zh-CN.md) pins Mesa 26.3.2. One `gpup.ko` provides the render node. One `gpup.so` contains Iris, ANV, VA-API and a limited OpenCL media ICD. Run `scripts/build-gpup.sh NEW_OUTPUT` with the [native prerequisites](NATIVE.zh-CN.md). The graphics and video code consume the same Mesa source tree. The musl service uses compatible runtime libraries and a hard link to the system driver. No D3D12, DXCore, Intel WSL compute helper or application binary changes are required for this path.
 
-The experimental Vulkan backend has rendered a textured cube to Wayland windows using the standard loader. It exposes a single render queue and has no conformance certification. The Chromium tests use GL and compatibility WebGPU. Full WebGPU, Chromium hardware encoding and an all-GPU path in pure headless mode remain unverified.
+The experimental Vulkan backend has rendered a textured cube to Wayland windows using the standard loader. It exposes a single render queue and has no conformance certification. Chromium uses GL compositing. The [opt-in Wayland tests](IRIS.zh-CN.md#chromium) exercised a non-fallback WebGPU Core adapter with the GPU sandbox enabled. Compute, render, canvas readback and hardware WebCodecs encoding of H.264 and AV1 passed on the test guest. These are targeted checks. VP9 hardware encoding and media acceleration in pure headless mode remain unavailable.
 
 ## Legacy D3D12 path
 

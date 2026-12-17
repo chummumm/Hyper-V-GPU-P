@@ -100,7 +100,32 @@
     /**
      * List into the list of bufmgr.
      */
-@@ -585,7 +587,7 @@
+@@ -234,6 +236,24 @@
+    .prev = &global_bufmgr_list,
+ };
+ 
++/* Iris and ANV are linked into one driver. Only share an existing,
++ * live GPU-P render file, with an independent lifetime for ANV. */
++int
++iris_gpup_dup_render_fd(void)
++{
++   int fd = -1;
++   simple_mtx_lock(&global_bufmgr_list_mutex);
++   list_for_each_entry(struct iris_bufmgr, bm, &global_bufmgr_list, link) {
++      if (bm->pv) {
++         fd = os_dupfd_cloexec(bm->fd);
++         break;
++      }
++   }
++   simple_mtx_unlock(&global_bufmgr_list_mutex);
++   return fd;
++}
++
++
+ static void bo_free(struct iris_bo *bo);
+ 
+ static struct iris_bo *
+@@ -585,7 +605,7 @@
  
     switch (iris_bufmgr_get_device_info(bo->bufmgr)->kmd_type) {
     case INTEL_KMD_TYPE_I915:
@@ -109,7 +134,7 @@
           busy = iris_i915_bo_busy_gem(bo);
        else
           busy = iris_bo_busy_syncobj(bo);
-@@ -1876,7 +1878,7 @@
+@@ -1876,7 +1896,7 @@
  
     switch (iris_bufmgr_get_device_info(bo->bufmgr)->kmd_type) {
     case INTEL_KMD_TYPE_I915:
@@ -118,7 +143,7 @@
           ret = iris_i915_bo_wait_gem(bo, timeout_ns);
        else
           ret = iris_bo_wait_syncobj(bo, timeout_ns);
-@@ -1907,6 +1909,10 @@
+@@ -1907,6 +1927,10 @@
  static void
  iris_bufmgr_destroy_global_vm(struct iris_bufmgr *bufmgr)
  {
@@ -129,7 +154,7 @@
     switch (bufmgr->devinfo.kmd_type) {
     case INTEL_KMD_TYPE_I915:
        /* Nothing to do in i915 */
-@@ -2419,6 +2425,7 @@
+@@ -2419,6 +2443,7 @@
     return true;
  }
  
@@ -137,7 +162,7 @@
  static bool
  iris_bufmgr_init_global_vm(struct iris_bufmgr *bufmgr)
  {
-@@ -2484,10 +2491,16 @@
+@@ -2484,10 +2509,18 @@
     iris_bufmgr_get_meminfo(bufmgr, devinfo);
     bufmgr->kmd_backend = iris_kmd_backend_get(devinfo->kmd_type);
  
@@ -146,6 +171,8 @@
 -   if (!iris_bufmgr_init_global_vm(bufmgr))
 -      goto error_init_vm;
 +   if (gpup_drm_fd(bufmgr->fd)) {
++      if (devinfo->gtt_size <= (1ull << 39) + (1ull << 32))
++         goto error_init_vm;
 +      bufmgr->pv = gpup_open_device(bufmgr->fd);
 +      if (!bufmgr->pv)
 +         goto error_init_vm;
@@ -158,7 +185,43 @@
  
     bufmgr->enable_efficient_64bit = devinfo->verx10 >= 350 &&
                                      driQueryOptionb(options, "intel_enable_efficient_64bit");
-@@ -2702,7 +2715,10 @@
+@@ -2499,13 +2532,18 @@
+    /* The STATE_BASE_ADDRESS size field can only hold 1 page shy of 4GB */
+    const uint64_t _4GB_minus_1 = _4GB - PAGE_SIZE;
+ 
++   /* WDDM shares one process address space with ANV. Its 32-bit
++    * state and low heap occupy [0, 3 GiB). Keep Iris shaders in the
++    * remaining GiB, and place general BOs above ANV's high heap. */
++   const uint64_t shader_min = bufmgr->pv ? 3 * (_4GB / 4) : PAGE_SIZE;
++   const uint64_t other_min = bufmgr->pv ? (1ull << 39) : IRIS_MEMZONE_OTHER_START;
+    const struct {
+       uint64_t start;
+       uint64_t size;
+    } vma[IRIS_MEMZONE_COUNT] = {
+       [IRIS_MEMZONE_SHADER] = {
+-         .start = PAGE_SIZE,
+-         .size  = _4GB_minus_1 - PAGE_SIZE
++         .start = shader_min,
++         .size  = _4GB_minus_1 - shader_min
+       },
+       [IRIS_MEMZONE_BINDER] = {
+          .start = IRIS_MEMZONE_BINDER_START + IRIS_SCRATCH_ZONE_SIZE,
+@@ -2535,12 +2573,12 @@
+                   - IRIS_BORDER_COLOR_POOL_SIZE
+       },
+       [IRIS_MEMZONE_OTHER] = {
+-         .start = IRIS_MEMZONE_OTHER_START,
++         .start = other_min,
+ 
+          /* Leave the last 4GB out of the high vma range, so that no state
+           * base address + size can overflow 48 bits.
+           */
+-         .size  = (devinfo->gtt_size - _4GB) - IRIS_MEMZONE_OTHER_START,
++         .size  = (devinfo->gtt_size - _4GB) - other_min,
+       },
+    };
+ 
+@@ -2702,7 +2740,10 @@
        }
     }
  
@@ -480,16 +543,23 @@
     struct anv_vm_bind bind = {
        .address = range->addr,
        .size = range->size,
-@@ -926,7 +941,7 @@
+@@ -926,10 +941,12 @@
     }
  
     anv_device_set_physical(device, physical_device);
 -   device->kmd_backend = anv_kmd_backend_get(device->info->kmd_type);
 +   device->kmd_backend = physical_device->is_gpup ? anv_gpup_backend() : anv_kmd_backend_get(device->info->kmd_type);
  
-    /* XXX(chadv): Can we dup() physicalDevice->fd here? */
-    device->fd = open(physical_device->path, O_RDWR | O_CLOEXEC);
-@@ -942,7 +957,7 @@
+-   /* XXX(chadv): Can we dup() physicalDevice->fd here? */
+-   device->fd = open(physical_device->path, O_RDWR | O_CLOEXEC);
++   /* The physical device already owns the authorized GPUP render fd. */
++   device->fd = physical_device->is_gpup ?
++      fcntl(physical_device->local_fd, F_DUPFD_CLOEXEC, 0) :
++      open(physical_device->path, O_RDWR | O_CLOEXEC);
+    if (device->fd == -1) {
+       result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+       goto fail_device;
+@@ -942,7 +959,7 @@
  
     switch (device->info->kmd_type) {
     case INTEL_KMD_TYPE_I915:
@@ -498,7 +568,7 @@
        break;
     case INTEL_KMD_TYPE_XE:
        device->vk.check_status = anv_xe_device_check_status;
-@@ -2060,7 +2075,7 @@
+@@ -2060,7 +2077,7 @@
     if (result != VK_SUCCESS)
        goto fail;
  
@@ -507,6 +577,35 @@
        /* Some legacy (non-modifiers) consumers need the tiling to be set on
         * the BO.  In this case, we have a dedicated allocation.
         */
+--- a/src/intel/vulkan/anv_instance.c
++++ b/src/intel/vulkan/anv_instance.c
+@@ -30,6 +30,18 @@
+    anv_debug = parse_debug_string(os_get_option("ANV_DEBUG"), debug_control);
+ }
+ 
++/* The render-only guest may not expose PCI sysfs. Reuse the live
++ * Iris render device when present, otherwise use normal libdrm discovery. */
++static VkResult
++gpup_enumerate(struct vk_instance *instance)
++{
++   struct vk_physical_device *pdevice;
++   VkResult result = anv_physical_device_try_create(instance, NULL, &pdevice);
++   if (result == VK_SUCCESS)
++      list_addtail(&pdevice->link, &instance->physical_devices.list);
++   return result;
++}
++
+ VkResult anv_EnumerateInstanceVersion(
+     uint32_t*                                   pApiVersion)
+ {
+@@ -121,6 +133,7 @@
+       return vk_error(NULL, result);
+    }
+ 
++   instance->vk.physical_devices.enumerate = gpup_enumerate;
+    instance->vk.physical_devices.try_create_for_drm = anv_physical_device_try_create;
+    instance->vk.physical_devices.destroy = anv_physical_device_destroy;
+ 
 --- a/src/intel/vulkan/anv_kmd_backend.h
 +++ b/src/intel/vulkan/anv_kmd_backend.h
 @@ -133,6 +133,7 @@
@@ -528,8 +627,34 @@
  #include "anv_api_version.h"
  #include "anv_measure.h"
  
-@@ -3038,14 +3040,15 @@
-    if (!is_virtio) {
+@@ -3011,14 +3013,18 @@
+    struct anv_instance *instance =
+       container_of(vk_instance, struct anv_instance, vk);
+ 
+-   const char *primary_path = drm_device->nodes[DRM_NODE_PRIMARY];
+-   const char *path = drm_device->nodes[DRM_NODE_RENDER];
++   const char *primary_path = drm_device ? drm_device->nodes[DRM_NODE_PRIMARY] : NULL;
++   const char *path = drm_device ? drm_device->nodes[DRM_NODE_RENDER] : "";
++   if (!path)
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
+    VkResult result;
+    int fd;
+    int master_fd = -1;
+    int ret;
+ 
+-   fd = open(path, O_RDWR | O_CLOEXEC);
++   fd = drm_device ? open(path, O_RDWR | O_CLOEXEC) : iris_gpup_dup_render_fd();
++   if (fd < 0 && !drm_device)
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
+    if (fd < 0) {
+       if (errno == ENOMEM) {
+          return vk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+@@ -3035,17 +3041,18 @@
+    }
+ 
+    bool is_virtio = ret > 0;
+-   if (!is_virtio) {
++   if (drm_device && !is_virtio) {
        if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)) ||
           drm_device->bustype != DRM_BUS_PCI ||
 -         drm_device->deviceinfo.pci->vendor_id != 0x8086) {
@@ -546,7 +671,7 @@
        result = VK_ERROR_INCOMPATIBLE_DRIVER;
        goto fail_fd;
     }
-@@ -3105,9 +3108,14 @@
+@@ -3105,9 +3112,14 @@
     snprintf(device->path, ARRAY_SIZE(device->path), "%s", path);
  
     device->info = devinfo;
@@ -562,7 +687,7 @@
     if (result != VK_SUCCESS)
        goto fail_base;
  
-@@ -3128,7 +3136,7 @@
+@@ -3128,7 +3140,7 @@
      * kernel ever starts supporting that feature on previous generations,
      * we'll need to edit genxml prior to enabling here.
      */
@@ -571,7 +696,7 @@
        intel_gem_supports_protected_context(fd, device->info.kmd_type);
  
     device->has_huc = intel_gem_supports_huc(fd, device->info.kmd_type);
-@@ -3170,14 +3178,14 @@
+@@ -3170,14 +3182,14 @@
  
     /* Check if we can read the GPU timestamp register from the CPU */
     uint64_t u64_ignore;
@@ -589,7 +714,7 @@
        if (device->info.kmd_type == INTEL_KMD_TYPE_XE) {
           if (ANV_DEBUG(SPARSE_TRTT))
              device->sparse_type = ANV_SPARSE_TYPE_TRTT;
-@@ -3189,7 +3197,7 @@
+@@ -3189,7 +3201,7 @@
        }
     }
     if (device->sparse_type == ANV_SPARSE_TYPE_NOT_SUPPORTED) {
@@ -598,7 +723,7 @@
           device->sparse_type = ANV_SPARSE_TYPE_FAKE;
     }
  
-@@ -3245,8 +3253,11 @@
+@@ -3245,8 +3257,11 @@
        device->info.ver < 20 || device->info.kmd_type == INTEL_KMD_TYPE_I915 ||
        device->drirc.features.scratch_page;
  
@@ -611,16 +736,22 @@
  
     device->info.no_jay = device->drirc.perf.disable_jay;
  
-@@ -3277,7 +3288,7 @@
+@@ -3275,9 +3290,12 @@
  
-    anv_physical_device_init_disk_cache(device);
+    anv_physical_device_init_va_ranges(device);
+ 
+-   anv_physical_device_init_disk_cache(device);
++   /* Do not start a Vulkan disk cache worker during device discovery.
++    * Clients may still create and persist explicit pipeline caches. */
++   if (!device->is_gpup)
++      anv_physical_device_init_disk_cache(device);
  
 -   if (instance->vk.enabled_extensions.KHR_display) {
 +   if (!device->is_gpup && instance->vk.enabled_extensions.KHR_display) {
        master_fd = open(primary_path, O_RDWR | O_CLOEXEC);
        if (master_fd >= 0) {
           /* fail if we don't have permission to even render on this device */
-@@ -3289,12 +3300,13 @@
+@@ -3289,17 +3307,18 @@
     }
     device->master_fd = master_fd;
  
@@ -637,7 +768,22 @@
  
     /* Gather major/minor before WSI. */
     struct stat st;
-@@ -3323,12 +3335,23 @@
+ 
+-   if (stat(primary_path, &st) == 0) {
++   if (primary_path && stat(primary_path, &st) == 0) {
+       device->has_master = true;
+       device->master_major = major(st.st_rdev);
+       device->master_minor = minor(st.st_rdev);
+@@ -3309,7 +3328,7 @@
+       device->master_minor = 0;
+    }
+ 
+-   if (stat(path, &st) == 0) {
++   if (fstat(fd, &st) == 0) {
+       device->has_local = true;
+       device->local_major = major(st.st_rdev);
+       device->local_minor = minor(st.st_rdev);
+@@ -3323,12 +3342,23 @@
                             device->vram_non_mappable.size != 0;
  
     get_device_extensions(device, &device->vk.supported_extensions);
@@ -720,6 +866,37 @@
        break;
     case INTEL_KMD_TYPE_XE:
        anv_xe_destroy_engine(device, queue);
+--- a/src/intel/vulkan/anv_va.c
++++ b/src/intel/vulkan/anv_va.c
+@@ -119,6 +119,9 @@
+       address = va_add(&device->va.general_state_pool, address,
+                        2 * _1Gb - address);
+       address = va_add(&device->va.low_heap, address, _1Gb);
++      /* Leave Iris shader, surface and dynamic pools untouched. */
++      if (device->is_gpup)
++         address += 16 * _1Gb;
+ 
+       /* The binding table pool has to be located directly in front of the
+        * surface states.
+@@ -155,6 +158,9 @@
+       address = va_add(&device->va.general_state_pool, address,
+                        2 * _1Gb - address);
+       address = va_add(&device->va.low_heap, address, _1Gb);
++      /* Leave Iris shader, surface and dynamic pools untouched. */
++      if (device->is_gpup)
++         address += 16 * _1Gb;
+ 
+       /* The binding table pool has to be located directly in front of the
+        * surface states.
+@@ -220,6 +226,8 @@
+    uint64_t trtt_end = (1uLL << 48) - 4 * _1Gb;
+    uint64_t addressable_top = MIN2(device->gtt_size, trtt_start) - 4 * _1Gb;
+ 
++   if (device->is_gpup)
++      addressable_top = MIN2(addressable_top, (1ull << 39) - _4Gb);
+    uint64_t user_heaps_size = addressable_top - address;
+    address = va_add(&device->va.high_heap, address, user_heaps_size);
+    assert(address <= trtt_start);
 --- a/src/intel/vulkan/anv_wsi.c
 +++ b/src/intel/vulkan/anv_wsi.c
 @@ -58,6 +58,7 @@
@@ -811,18 +988,18 @@
  #endif
  
     if (!(p_atomic_read_relaxed(&utctx->enabled_traces) &
-@@ -1081,6 +1083,11 @@
- {
+@@ -1082,6 +1084,11 @@
     if (!util_dynarray_num_elements(&utctx->flushed_traces, struct u_trace_flush *))
        return;
-+
+ 
 +   queue_init(utctx);
 +   if (!utctx->queue.jobs) {
 +      return;
 +   }
- 
++
     struct u_trace_flush *last =
        *util_dynarray_last_ptr(&utctx->flushed_traces, struct u_trace_flush *);
+    last->eof = eof;
 --- a/src/util/u_thread.h
 +++ b/src/util/u_thread.h
 @@ -50,7 +50,7 @@

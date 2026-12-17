@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
-// Frame-level average bitrate feedback. No pixel access, trial encode,
-// filler, frame drops, look-ahead or promise of a per-frame peak limit.
+// Frame-level bitrate feedback. CBR uses a bounded reservoir and optional
+// filler for low complexity frames. No look-ahead or frame dropping.
 #pragma once
 #include <math.h>
 struct frame_rate {
-   bool active, ready, av1;
+   bool active, ready, av1, cbr, no_stuffing;
+   unsigned cpb, initial_bits;
+   double debt;
    unsigned bps, num, den, window, initial, lo, hi;
    double base_qp, balance;
    unsigned last_qp, lowest, highest;
@@ -29,6 +31,17 @@ static bool rate_misc(struct frame_rate *r, const struct buffer *b) {
       r->den = den;
       return true;
    }
+   if (m->type == VAEncMiscParameterTypeHRD && r->cbr) {
+      VAEncMiscParameterHRD hrd;
+      if (b->bytes < sizeof *m + sizeof hrd) return false;
+      memcpy(&hrd, m->data, sizeof hrd);
+      if (hrd.initial_buffer_fullness > hrd.buffer_size) return false;
+      if (r->cpb != hrd.buffer_size || r->initial_bits != hrd.initial_buffer_fullness)
+         r->ready = false;
+      r->cpb = hrd.buffer_size;
+      r->initial_bits = hrd.initial_buffer_fullness;
+      return true;
+   }
    VAEncMiscParameterRateControl rc;
    if (!r->active || m->type != VAEncMiscParameterTypeRateControl ||
        b->bytes < sizeof *m + sizeof rc) return false;
@@ -48,7 +61,8 @@ static bool rate_misc(struct frame_rate *r, const struct buffer *b) {
    if (rc.rc_flags.bits.reset || rc.bits_per_second != r->bps || r->lo != lo || r->hi != hi)
       r->ready = false;
    r->bps = rc.bits_per_second;
-   r->window = rc.window_size ? rc.window_size : 60;
+   r->window = rc.window_size ? rc.window_size : (r->cbr ? 1000 : 60);
+   r->no_stuffing = rc.rc_flags.bits.disable_bit_stuffing;
    r->initial = rc.initial_qp;
    r->lo = lo;
    r->hi = hi;
@@ -67,13 +81,17 @@ static unsigned rate_target_qp(struct frame_rate *r, unsigned width, unsigned he
       // A starting estimate only. Learn from coded bytes after each submit.
       double guess = (r->av1 ? 110.0 : 26.0) + rate_step(r) * log2(0.17 * width * height / frame_budget(r));
       r->base_qp = bounded(r->initial ? r->initial : guess, r->lo, r->hi);
-      r->balance = 0;
+      r->debt = r->balance = 0;
       r->last_qp = 0;
       r->ready = true;
    }
    // Balance is measured in target frame sizes. Spread an IDR's cost
    // over multiple frames and bound the quality change during scene cuts.
    double horizon = bounded(r->window / 2.0, 6.0, 30.0);
+   if (r->cbr) {
+      double room = r->cpb ? r->cpb - r->initial_bits : (double)r->bps * r->window / 2000.0;
+      horizon = bounded(room / frame_budget(r), 1, 30);
+   }
    double allowance = bounded(1.0 - r->balance / horizon, 0.40, 1.80);
    double qp = r->base_qp - rate_step(r) * log2(allowance);
    double jump = r->av1 ? 12 : 3;
@@ -82,7 +100,7 @@ static unsigned rate_target_qp(struct frame_rate *r, unsigned width, unsigned he
 }
 static void rate_feedback(struct frame_rate *r, unsigned qp, unsigned bytes, bool key) {
    double fraction = bytes * 8.0 / frame_budget(r);
-   double limit = bounded(r->window, 8, 120);
+   double limit = bounded(r->cbr ? r->window * 0.001 * r->num / r->den : r->window, 8, 120);
    r->balance = bounded(r->balance + fraction - 1, -limit, limit);
    // Learn P-frame complexity separately from the larger intra frames.
    if (!key || r->window == 1) {
@@ -93,4 +111,34 @@ static void rate_feedback(struct frame_rate *r, unsigned qp, unsigned bytes, boo
    r->last_qp = qp;
    if (!r->lowest || qp < r->lowest) r->lowest = qp;
    if (qp > r->highest) r->highest = qp;
+}
+
+// Account for the coded payload separately from transport padding. A large
+// picture borrows from subsequent frames. Never pad beyond a VA buffer.
+static void rate_finish(struct frame_rate *r, unsigned qp, bool key, VACodedBufferSegment *seg, unsigned capacity) {
+   if (!r->active) return;
+   rate_feedback(r, qp, seg->size, key);
+   if (!r->cbr) return;
+   double budget = frame_budget(r);
+   double limit = r->cpb ? r->cpb : (double)r->bps * r->window / 1000.0;
+   r->debt = bounded(r->debt + seg->size * 8.0 - budget, -budget, fmax(limit, budget));
+   if (r->no_stuffing || r->debt > -48 || capacity < seg->size) return;
+   unsigned n = (unsigned)fmin(-r->debt / 8, capacity - seg->size);
+   if (n < 6) return;
+   uint8_t *p = (uint8_t *)seg->buf + seg->size;
+   if (r->av1) {
+      // OBU_PADDING with a four-byte LEB128 length.
+      p[0] = 0x7a;
+      unsigned length = n - 5;
+      for (unsigned i = 1; i <= 4; i++, length >>= 7)
+         p[i] = (length & 127) | (i == 4 ? 0 : 128);
+      memset(p + 5, 0, n - 5);
+   } else {
+      // Annex B filler_data_rbsp.
+      memcpy(p, "\0\0\0\1\014", 5);
+      memset(p + 5, 0xff, n - 6);
+      p[n - 1] = 0x80;
+   }
+   r->debt += 8.0 * n;
+   seg->size += n;
 }
