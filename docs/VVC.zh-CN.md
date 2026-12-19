@@ -1,6 +1,6 @@
 # H.266 / VVC 硬件解码
 
-v0.10.0 在 VA-API 上提供 `VAProfileVVCMain10` 的 `VAEntrypointVLD` 入口。解码命令已用 FFmpeg 的真实参数离线回放。**尚未在 VVCP 硬件上验证输出画面或稳定性。** 驱动没有 H.266 编码入口。
+从 v0.10.0 起，驱动在 VA-API 上提供 `VAProfileVVCMain10` 的 `VAEntrypointVLD` 入口。解码命令已用 FFmpeg 的真实参数离线回放。**尚未在 VVCP 硬件上验证输出画面或稳定性。** 驱动没有 H.266 编码入口。
 
 ## 设备与客户端
 

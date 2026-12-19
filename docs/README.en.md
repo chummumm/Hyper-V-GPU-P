@@ -1,8 +1,10 @@
 # Hyper-V GPU-P
 
-This experimental Linux guest driver uses one Intel GPU partition per Hyper-V guest. The hardware baseline for v0.10.0 is an Arrow Lake-S iGPU (`8086:7D67`) on Windows 11 with Debian 13 amd64 guests.
+This experimental Linux guest driver uses one Intel GPU partition per Hyper-V guest. The hardware baseline for v0.12.0 is an Arrow Lake-S iGPU (`8086:7D67`) on Windows 11 with Debian 13 amd64 guests.
 
-Release `v0.10.0` pairs DKMS 0.5.0 with one unified library. It automatically selects among 106 PCI IDs from Xe-LP (including Alder Lake-N) through Xe3P. Run `gpup-probe --list` for the offline catalog or `gpup-probe --report /dev/dri/renderD128` for detected routes. The new paths have only been tested offline. [VVC Main 10](VVC.zh-CN.md) decode targets 29 Lunar Lake, Panther Lake and Nova Lake IDs, subject to an available decode engine and a VA-API capable VVC client. Wildcat Lake, Arrow Lake and Alder Lake-N do not expose VVC. No VVC encoder is advertised.
+Release `v0.12.0` pairs DKMS 0.6.0 with one unified library. It automatically selects among 106 PCI IDs from Xe-LP (including Alder Lake-N) through Xe3P. Run `gpup-probe --list` for the offline catalog or `gpup-probe --report /dev/dri/renderD128` for detected routes. Other PCI IDs have only been tested offline. [VVC Main 10](VVC.zh-CN.md) decode targets 29 Lunar Lake, Panther Lake and Nova Lake IDs, subject to an available decode engine and a VA-API capable VVC client. Wildcat Lake, Arrow Lake and Alder Lake-N do not expose VVC. No VVC encoder is advertised.
+
+The package bundles LLVM 21 and a Rusticl build with pinned Mesa libclc builtins. The media OpenCL path continues to use the bundled Intel compiler. See the [build instructions](PRODUCTION.zh-CN.md#构建与打包) for source revisions and prerequisites.
 
 [Download](https://github.com/chummumm/Hyper-V-GPU-P/releases/latest) · [Installation and kernel source](NATIVE.zh-CN.md) · [Mesa build and application setup](IRIS.zh-CN.md) · [Validation matrix](VALIDATION.zh-CN.md)
 
@@ -10,16 +12,16 @@ Release `v0.10.0` pairs DKMS 0.5.0 with one unified library. It automatically se
 - `gpup.so` combines Iris OpenGL, ANV Vulkan, GBM, VA-API and an experimental OpenCL implementation. Driver aliases are hard links. Preserve them when copying the package.
 - The same Debian package installs Rusticl and its private LLVM runtime, the Intel media compiler, musl service libraries and all project launchers. APT supplies standard dependencies, including FFmpeg, Weston and monitoring tools.
 
-Download the [Debian 13 amd64 package](https://github.com/chummumm/Hyper-V-GPU-P/releases/download/v0.10.0/hyperv-gpup_0.10.0_amd64.deb) and [checksum](https://github.com/chummumm/Hyper-V-GPU-P/releases/download/v0.10.0/SHA256SUMS). Run these commands in the download directory.
+Download the [Debian 13 amd64 package](https://github.com/chummumm/Hyper-V-GPU-P/releases/download/v0.12.0/hyperv-gpup_0.12.0_amd64.deb) and [checksum](https://github.com/chummumm/Hyper-V-GPU-P/releases/download/v0.12.0/SHA256SUMS). Run these commands in the download directory.
 
 ```bash
 sha256sum -c SHA256SUMS
-sudo apt install ./hyperv-gpup_0.10.0_amd64.deb "linux-headers-$(uname -r)"
+sudo apt install ./hyperv-gpup_0.12.0_amd64.deb "linux-headers-$(uname -r)"
 dkms status -m gpup
 modinfo -F signer gpup
 ```
 
-The package replaces both earlier compiler and Rusticl packages. DKMS builds the module for this guest. The `linux-headers-amd64` dependency follows Debian's standard kernel upgrades. Check the target kernel and signature before rebooting. Secure Boot requires an enrolled signing key. On first install, load the module with `sudo modprobe gpup`. When upgrading, wait for the GPU to become idle before reloading it. Check for module version `0.5.0` in `/sys/module/gpup/version`. See the [deployment guide](PRODUCTION.zh-CN.md) and [ABI](UAPI.zh-CN.md).
+The package replaces both earlier compiler and Rusticl packages. DKMS builds the module for this guest. The `linux-headers-amd64` dependency follows Debian's standard kernel upgrades. Check the target kernel and signature before rebooting. Secure Boot requires an enrolled signing key. On first install, load the module with `sudo modprobe gpup`. When upgrading, wait for the GPU to become idle before reloading it. Check for module version `0.6.0` in `/sys/module/gpup/version`. See the [deployment guide](PRODUCTION.zh-CN.md) and [ABI](UAPI.zh-CN.md).
 
 Use `gpup-run` for the graphics and media environment or `gpup-rusticl` for general OpenCL workloads. Run `gpup-video info` to check video support. For an offscreen Wayland session use `gpup-wayland chromium` as an ordinary user with access to the render node. The package registers the Vulkan manifest and VA driver name. On the dedicated guest, `/etc/ld.so.conf.d/00-gpup.conf` prioritizes the matching graphics libraries in `/opt/gpup/lib` without replacing distro files. It leaves service settings and browser files untouched.
 
@@ -44,6 +46,6 @@ The second command uses Vulkan and libplacebo for single-layer Dolby Vision. It 
 
 The media OpenCL implementation uses the bundled Intel ocloc and IGC. `gpup-run` sets `GPUP_OCLOC` and `GPUP_OCLOC_LIBDIR`. The optional `GPUP_CL_CACHE_DIR` must be a private directory owned by the application user with mode 0700. See [setup and limits](NATIVE.zh-CN.md#opencl-与视频帧共享). Only use this ICD with trusted programs. It supports a subset of buffer operations and VA image sharing.
 
-Hardware encode and decode cover selected H.264, HEVC, VP9 and AV1 profiles. Vulkan reports 1.3, with two logical queues on one render engine and no conformance claim. WebGPU Core was tested on Wayland. Pure headless browser support varies by build. The package excludes proprietary host drivers and application files.
+Hardware encode and decode cover selected H.264, HEVC, VP9 and AV1 profiles. On the test iGPU Vulkan reports 1.4 with DKMS 0.6.0, the page-list transport and sufficient memory quotas. Each Vulkan device gets an independent DRM client on the same authorized render node, including when multiple WebGPU devices share a browser process. The legacy EXT path and the KHR and core interfaces support LOW where the WDDM context priority can be set and read back. MSAA images can use Tile64. Two logical families share a render engine. The 183 selected CTS cases passed. Full conformance has not been certified. WebGPU Core was tested on Wayland. Pure headless browser support varies by build. The package excludes proprietary host drivers and application files.
 
 See [LICENSE](../LICENSE) and [NOTICE](../NOTICE.md).

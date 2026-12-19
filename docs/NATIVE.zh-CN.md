@@ -2,17 +2,17 @@
 
 ## 安装发行包
 
-适用于已分配一个 Intel 核显分区的 Debian 13 amd64 客机。支持列表与实测范围见[设备表](BACKENDS.zh-CN.md)。从 [v0.10.0](https://github.com/chummumm/Hyper-V-GPU-P/releases/tag/v0.10.0) 下载 `hyperv-gpup_0.10.0_amd64.deb` 与 `SHA256SUMS`。在该目录执行以下命令。
+适用于已分配一个 Intel 核显分区的 Debian 13 amd64 客机。支持列表与实测范围见[设备表](BACKENDS.zh-CN.md)。从 [v0.12.0](https://github.com/chummumm/Hyper-V-GPU-P/releases/tag/v0.12.0) 下载 `hyperv-gpup_0.12.0_amd64.deb` 与 `SHA256SUMS`。在该目录执行以下命令。
 
 ```bash
 sha256sum -c SHA256SUMS
-sudo apt install ./hyperv-gpup_0.10.0_amd64.deb "linux-headers-$(uname -r)"
+sudo apt install ./hyperv-gpup_0.12.0_amd64.deb "linux-headers-$(uname -r)"
 dkms status -m gpup
 modinfo -F version gpup
 modinfo -F signer gpup
 ```
 
-一个包包含图形、视频、媒体 OpenCL、Rusticl、运行时编译器和 DKMS 源码。安装时编译 `gpup.ko`，模块版本为 `0.5.0`。APT 同时安装 Debian 的 FFmpeg、Weston 和诊断工具。标准内核更新会带上对应头文件并触发 DKMS。重启前核对目标内核的模块，详见[部署说明](PRODUCTION.zh-CN.md#安装-debian-包)。
+一个包包含图形、视频、媒体 OpenCL、Rusticl、运行时编译器和 DKMS 源码。安装时编译 `gpup.ko`，模块版本为 `0.6.0`。APT 同时安装 Debian 的 FFmpeg、Weston 和诊断工具。标准内核更新会带上对应头文件并触发 DKMS。重启前核对目标内核的模块，详见[部署说明](PRODUCTION.zh-CN.md#安装-debian-包)。
 
 已开启 Secure Boot 的客机需要信任本机 DKMS 签名证书。确认没有其他驱动占用该 GPU 分区。首次安装可以执行以下命令。
 
@@ -32,9 +32,9 @@ gpup-video info
 ```bash
 export WSL_SRC=/path/to/WSL2-Linux-Kernel
 export BUILD="$PWD/build"
-scripts/prepare-gpup.sh "$WSL_SRC" "$BUILD/gpup-0.5.0"
-make -C "/lib/modules/$(uname -r)/build" M="$BUILD/gpup-0.5.0" modules
-modinfo "$BUILD/gpup-0.5.0/gpup.ko"
+scripts/prepare-gpup.sh "$WSL_SRC" "$BUILD/gpup-0.6.0"
+make -C "/lib/modules/$(uname -r)/build" M="$BUILD/gpup-0.6.0" modules
+modinfo "$BUILD/gpup-0.6.0/gpup.ko"
 ```
 
 用户态使用[统一构建入口](IRIS.zh-CN.md#构建)。构建需要 GCC 14 或兼容工具链、Ninja、Python 3、Mesa 生成工具所需的 Python 包、libdrm 与 libva 2.22 头文件。准备 [Mesa 和 IGT 2.0](../NOTICE.md) 源码以及 Intel IGC 2.43.9 中的 `iga64`。另需 [Intel ocloc 26.44.40734.8](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8) 和 IGC 2.43.9+23453 的 OpenCL 编译库。构建时组装像素着色器并编译计算程序。离线生成脚本校验整个计算内核的指令摘要，工具版本不匹配时停止构建。内置操作运行时无需组装器或编译器。应用提交的 OpenCL C 程序另需下文的运行时编译环境。IGT 使用 [Debian 上游归档](https://deb.debian.org/debian/pool/main/i/intel-gpu-tools/intel-gpu-tools_2.0.orig.tar.xz)，SHA-256 为 `ab060a2652509e3bbaeb19d8b227c3b063074c9a905a37508830360435d2bb8f`。状态生成脚本依赖该版本的函数布局。
@@ -59,6 +59,8 @@ modinfo "$BUILD/gpup-0.5.0/gpup.ko"
 [微软的引擎说明](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/)指出多个引擎可能共用底层资源。[Intel 枚举](https://github.com/intel/gmmlib/blob/intel-gmmlib-22.10.2/Source/inc/umKmInc/UmKmEnum.h)有虚拟编号，[i915 文档](https://docs.kernel.org/6.9/gpu/i915.html)说明各引擎用途。编号表只适用于实测配置。通用节点 0–5 均通过了 8 次队列信号测试。并发运行两路硬转码、独立视频读回、Vulkan 复制和固定计算，结果与各自对照一致。测试没有测量物理单元占用率。
 
 ## 视频流水线
+
+跨引擎等待按生产队列的生命周期和完成值复用。同一个消费者已排队等待更大的值时，后续命令可省掉重复请求。队列重建后获得新标识。完成检查和最终结果同步仍保留。位图字幕在上一张纹理仍在使用时可按需分配第二张纹理，复用前检查内容、透明度和预乘方式。应用指定的码率保持不变。
 
 同一 VA 显示连接内的解码、视频处理和编码队列默认共用一个 WDDM 设备。每个队列仍有独立的命令区和完成标记。在画面仍有有效映射时，后续阶段直接复用地址，减少导入、映射和驻留请求。若应用先关闭处理上下文，剩余画面仍能通过 PRIME 导入。驱动不会跨转码进程缓存画面。
 

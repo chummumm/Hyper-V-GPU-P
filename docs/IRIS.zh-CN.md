@@ -1,6 +1,6 @@
 # 统一原生驱动与 Mesa 26.3.2
 
-历史实机结果来自 Debian 13 x86-64、Intel Arrow Lake-S `8086:7D67` 和本项目的 [gpup.ko](NATIVE.zh-CN.md)。v0.10.0 使用[分代设备表](BACKENDS.zh-CN.md)，下文实测结果不能外推到新设备。本次选择 [Mesa 26.3.2 稳定版](https://docs.mesa3d.org/relnotes/26.3.2.html)。固定的是这次构建的上游源码。升级时应一起更新补丁和加载库并复测。系统的 Mesa 软件包可以继续由发行版管理。
+历史实机结果来自 Debian 13 x86-64、Intel Arrow Lake-S `8086:7D67` 和本项目的 [gpup.ko](NATIVE.zh-CN.md)。v0.12.0 使用[分代设备表](BACKENDS.zh-CN.md)，下文实测结果不能外推到新设备。本次选择 [Mesa 26.3.2 稳定版](https://docs.mesa3d.org/relnotes/26.3.2.html)。固定的是这次构建的上游源码。升级时应一起更新补丁和加载库并复测。系统的 Mesa 软件包可以继续由发行版管理。
 
 Iris 为 GPU-P 着色器指令在分配末尾保留额外的零页，并按映射粒度向上取整。上传器看到的可用长度保持不变。此修改针对着色器末尾的预取，不改变纹理或视频帧的有效尺寸。
 
@@ -27,9 +27,15 @@ gpup-video decode10 output10.mp4 frame-data.p010
 
 `gpup.so`、`gpup_drv_video.so`、`gpup_gbm.so`、`libgallium-26.3.2.so` 是同一个文件的硬链接。它们在同一文件系统中共享一个 inode。系统和媒体服务可以使用不同的加载库。各进程仍分别创建 GPU 上下文。合并不会自动把进程间传输变成零拷贝。
 
-Iris 和 ANV 用同一个 WDDM 后端把 GEM 对象绑定到指定的 GPU 虚拟地址，提交到 GPU-P，等待宿主完成后再更新 DRM 同步对象。内核保留一个渲染节点和 `cardN`。
+## 图形能力及限制
 
-- 当前 ANV 在目标核显上报告 Vulkan 1.3，提供同一渲染引擎上的两条逻辑队列，使用独立上下文。仅验证了[部分 CTS 用例](../tests/gpup/cts.txt)。具体条件见 [Mesa 补丁](../mesa/iris/mesa-26.3.2.patch)。GPU-P 没有 ANV 需要的稀疏空页映射。驱动给命令缓冲区额外分配已映射的预取空间，向应用报告的可写长度保持不变。稀疏绑定、导入用户指针和性能查询不受支持。单次分配上限 256 MiB。
+Iris 和 ANV 用同一个 WDDM 后端把 GEM 对象绑定到指定的 GPU 虚拟地址。每个 Vulkan 逻辑设备都有独立的地址空间、资源和失效状态。`dup` 只复制文件描述符，多个地址分配器共用同一文件时可能覆盖彼此的映射。DKMS 0.6.0 可以通过原有渲染连接[创建独立客户端](UAPI.zh-CN.md)，ANV 和 GBM 不再要求应用按路径重新打开设备。该操作再次检查调用者的读写权限。旧模块仍需按路径打开，沙箱只提供一个已打开文件时，旧模块只能支持一个使用该文件的 ANV 设备。
+
+- **版本协商**　ANV 在 `7D67` 和 DKMS 0.6.0 上实测 Vulkan 1.4。初始化会核对 [1.4 的核心能力和限额](../mesa/iris/core14.patch)。支持分块页列表、单文件和全局配额均至少 1 GiB 时，图形单对象上限可达 1 GiB。旧模块按 256 MiB 处理，报告其实际支持的较低 API 版本。`conformanceVersion` 保持为零。这里只验证了 [CTS 子集](../tests/gpup/cts.txt)。
+- **调度**　通用队列族有两条队列，计算和传输专用的队列族另有一条。各自使用独立 WDDM 上下文，共用同一个渲染引擎。旧版 `VK_EXT_global_priority`、KHR 和核心接口使用同一路径。实测支持 LOW 和 MEDIUM。LOW 会下调对应上下文一级并读回。没有降级能力时只报告 MEDIUM，未启用优先级查询的旧应用请求 LOW 时按提示处理。显式启用查询后不能请求列表外的级别。驱动不申请 HIGH 或 REALTIME。
+- **图像布局**　内部最优平铺图像沿用硬件布局选择，4× MSAA 在 509×277、720p、1080p 和 4K 的命令中均实测使用 Tile64。当前共享堆缺少辅助页表和压缩元数据，因此不对外提供依赖这些数据的 modifier。`VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT` 配合 `OPTIMAL` 交换时只接受[指定格式](../mesa/iris/gpup_external.h)的二维单层、单 mip、单采样图像，线性行距按 256 字节对齐，仅支持采样与传输。其他布局要按实际 modifier、平面偏移和行距显式协商。只接受同一 GPU-P 设备的原生对象。
+- **GBM**　媒体缓冲区可以直接创建。首次需要 EGL 显示或窗口表面时，再创建设备关联的 DRI 后端，使用独立的句柄空间。GBM 像素图通过 DMA-BUF 导入，避免按 DRI 内部结构解释另一种对象。`NV12` 和 `P010` 视频平面在所测路径中可以由 EGL 与 Vulkan 直接读取。
+- **地址限制**　GPU-P 未提供 ANV 需要的稀疏空页映射。驱动为命令预取保留映射空间，应用可写长度保持不变。稀疏绑定、用户指针导入和性能查询不受支持。
 - 在 Wayland 下，Vulkan WSI 将线性 DMA-BUF 交给合成器。交换链可能包含 GPU 内部的复制。提交后同步等待限制了并行度。未验证 Vulkan 一致性、任意游戏、X11 呈现或完整桌面。
 - 接口没有提供 i915 的 HWCONFIG 表。源码为 `7D67` 和 `46D1` 指定拓扑，其他型号保留 Mesa 平台默认值。125 及以上目标使用 192 KiB URB 预算，只有 `7D67` 有历史实测结果。768 KiB 离线占位值曾引发浏览器绘制超时。关闭 CCS 压缩和辅助页表。
 - Iris 停用后台预编译、磁盘着色器缓存和线程化上下文。没有编译队列时忽略调整线程数的请求。文件描述符比较使用 Mesa 的 KCMP_FILE 路径，避免 Chromium 沙箱不接受的 F_DUPFD_QUERY。无需修改浏览器或关闭沙箱。
@@ -61,7 +67,7 @@ gpup-wayland tests/gpup/check-stack.sh /opt/gpup/lib /etc/vulkan/icd.d/intel_icd
 gpup-wayland chromium
 ```
 
-[检查脚本](../tests/gpup/check-stack.sh)验证各个驱动名称对应同一个文件，核对 ICD 目标、核显名称、Vulkan 1.3 和 Mesa 版本，再用 vkcube 绘制三个分辨率。验证单独的构建目录时，保留 `gpup-build/lib/` 下的硬链接，通过 `GPUP_PREFIX` 指定含 `lib/` 的目录。切勿直接覆写进程正在映射的库。
+[检查脚本](../tests/gpup/check-stack.sh)验证各个驱动名称对应同一个文件，核对 ICD 目标、核显名称、Vulkan 1.3 或 1.4 和 Mesa 版本，再用 vkcube 绘制三个分辨率。验证单独的构建目录时，保留 `gpup-build/lib/` 下的硬链接，通过 `GPUP_PREFIX` 指定含 `lib/` 的目录。切勿直接覆写进程正在映射的库。
 
 ### 系统 Vulkan 清单
 
@@ -100,7 +106,7 @@ Debian 的 Chromium 启动器可以读取 [/etc/chromium.d/zz-intel-gpup](../com
 
 以下说明适用于测试过的 Debian Chromium 156 和此版本驱动。启动参数只影响本次启动。保留现有配置，使用独立的浏览器进程。已有 Chromium 实例可能直接接收新窗口，忽略新进程的 GPU 参数。
 
-- 只用硬编时，在 Wayland 会话中给客户端设置 `GBM_BACKENDS_PATH=/opt/gpup/lib` 并启用 `--enable-features=AcceleratedVideoEncoder`。媒体分配器使用同一个驱动文件的 `gpup_gbm.so` 入口。配套 GBM 的默认目录也有 `gbm/gpup_gbm.so` 相对链接，此时可省略搜索路径变量。需要窗口表面的合成器单独选择 `GBM_BACKEND=dri`。脚本只为 Weston 设置它，使用不带面板和锁屏的桌面外壳，避免连续销毁窗口时触发 kiosk-shell 崩溃。
+- 只用硬编时，在 Wayland 会话中给客户端设置 `GBM_BACKENDS_PATH=/opt/gpup/lib` 并启用 `--enable-features=AcceleratedVideoEncoder`。媒体分配器使用同一个驱动文件的 `gpup_gbm.so` 入口。配套 GBM 的默认目录也有 `gbm/gpup_gbm.so` 相对链接，此时可省略搜索路径变量。配套 GBM 会按需选择窗口后端，无需设置 `GBM_BACKEND`。脚本使用不带面板和锁屏的桌面外壳，避免连续销毁窗口时触发 kiosk-shell 崩溃。
 - 同时使用 WebGPU Core 时，先按[系统 Vulkan 清单](#系统-vulkan-清单)完成配置和校验。
 - 下面的命令假设已经安装以上驱动、配套加载库和 Intel ICD 清单。使用普通用户启动。无需改浏览器文件或关闭沙箱。
 
@@ -111,7 +117,9 @@ gpup-wayland env GBM_BACKENDS_PATH=/opt/gpup/lib \
   --enable-features=ForceEnableWebGpuInterop,AcceleratedVideoEncoder
 ```
 
-合成仍走 GL。WebGPU 通过 Vulkan 调用 ANV，复用 Iris 持有的渲染设备描述符。两个后端分开分配 GPU 虚拟地址。ANV 在此构建中不启动磁盘缓存工作线程。不要再强制启用 Vulkan 合成，早期对照出现过 GPU 进程退出。
+合成仍走 GL。WebGPU 通过 Vulkan 调用 ANV，按[设备隔离规则](#图形能力及限制)取得渲染文件。ANV 在此构建中不启动磁盘缓存工作线程。不要再强制启用 Vulkan 合成，早期对照出现过 GPU 进程退出。
+
+可在私有磁盘工作目录运行 `gpup-wayland python3 -B /path/to/tests/gpup/browser.py --video`。该测试使用临时用户配置和本地页面，检查像素、硬件适配器、Core 模式下两个设备的独立性、VA 硬编帧数和三路免下载硬解。测试日志保存在当前目录下的 `chrome.log`。加 `--default` 可独立检查发行版已有的启动配置，此时可能没有 WebGPU Core 或硬编。
 
 在 localhost 打开[图形页](../tests/gpup/iris.html)，检查 `core`、`webgpu`、`webgpuDraw`、非回退 Intel 适配器和 `canvasPixel=[0,255,0,255]`。再打开 [WebCodecs 页](../tests/webcodecs.html)，用 Chromium 的媒体事件确认 `VaapiVideoEncodeAccelerator`。还应检查每帧颜色和标记，单看浏览器显示的加速开关不足以判断编码是否成功。
 
