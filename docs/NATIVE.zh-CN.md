@@ -1,67 +1,29 @@
 # 安装与内核构建
 
-下文安装示例对应 v0.9.0 发行包。当前源码的 DKMS 版本为 0.5.0，新增平台请使用[源码构建](#构建)及[同版打包说明](PRODUCTION.zh-CN.md#构建与打包)。支持列表和实测范围见[设备表](BACKENDS.zh-CN.md)。
-
 ## 安装发行包
 
-推荐使用[Debian 包与独立加载配置](PRODUCTION.zh-CN.md)。以下为 tar.xz 手动安装方式，两种方式择一。
-
-适用于已经分配 Intel `8086:7D67` GPU 分区的 Debian 13 amd64 客机。准备匹配的内核头文件、DKMS、FFmpeg、vainfo，以及应用所需的 libva、GLVND、Vulkan Loader 和 Wayland 运行库。离屏 Wayland 还需要 Weston。以下为首次安装示例。若已有驱动占用设备，应先安排维护窗口，避免强制卸载使用中的模块或覆盖已加载的库。
-
-1. 从 [Releases](https://github.com/chummumm/Hyper-V-GPU-P/releases/latest) 下载压缩包和 `SHA256SUMS`，在下载目录执行以下命令。核对客机的完整内核版本与模块的 `vermagic`。
+适用于已分配一个 Intel 核显分区的 Debian 13 amd64 客机。支持列表与实测范围见[设备表](BACKENDS.zh-CN.md)。从 [v0.10.0](https://github.com/chummumm/Hyper-V-GPU-P/releases/tag/v0.10.0) 下载 `hyperv-gpup_0.10.0_amd64.deb` 与 `SHA256SUMS`。在该目录执行以下命令。
 
 ```bash
-grep "  hyper-v-gpu-p-0.9.0-debian13-amd64.tar.xz$" SHA256SUMS | sha256sum -c -
-tar -xJpf hyper-v-gpu-p-0.9.0-debian13-amd64.tar.xz
-cd hyper-v-gpu-p-0.9.0-debian13-amd64
-sha256sum -c FILES.sha256
-uname -r
-ls modules
+sha256sum -c SHA256SUMS
+sudo apt install ./hyperv-gpup_0.10.0_amd64.deb "linux-headers-$(uname -r)"
+dkms status -m gpup
+modinfo -F version gpup
+modinfo -F signer gpup
 ```
 
-2. 选择一种安装方法。推荐使用包内源码和 DKMS。v0.9.0 发行包里的内核模块使用 DKMS 版本 0.4.0。使用标准 GPU 引擎时间统计需要加载此版本的模块。需要本机签名时，请确认 DKMS 的签名密钥已受此客机信任。构建前检查 `/lib/modules/$(uname -r)/build` 是否可用。模板启用 DKMS 自动安装，更新内核后仍需核对构建和签名结果。
+一个包包含图形、视频、媒体 OpenCL、Rusticl、运行时编译器和 DKMS 源码。安装时编译 `gpup.ko`，模块版本为 `0.5.0`。APT 同时安装 Debian 的 FFmpeg、Weston 和诊断工具。标准内核更新会带上对应头文件并触发 DKMS。重启前核对目标内核的模块，详见[部署说明](PRODUCTION.zh-CN.md#安装-debian-包)。
+
+已开启 Secure Boot 的客机需要信任本机 DKMS 签名证书。确认没有其他驱动占用该 GPU 分区。首次安装可以执行以下命令。
 
 ```bash
-sudo cp -a --no-preserve=ownership src/gpup-0.4.0 /usr/src/
-sudo dkms add -m gpup -v 0.4.0
-sudo dkms install -m gpup -v 0.4.0 -k "$(uname -r)"
-```
-
-仅在内核版本完全匹配且允许加载未签名模块时，才可改用预编译模块。不要同时执行两种安装方法。
-
-```bash
-k=$(uname -r)
-modinfo -F vermagic "modules/$k/gpup.ko"
-sudo install -Dm644 "modules/$k/gpup.ko" "/lib/modules/$k/updates/gpup.ko"
-sudo depmod -a "$k"
-```
-
-3. 首次安装时，将用户态文件安装到新的专用目录。保留硬链接。应用用户需要有对应 DRM 节点的读写权限，通常由 `render` 组提供。最后以应用用户检查设备。
-
-```bash
-sudo install -d -m755 /opt/gpup/lib
-sudo cp -a --no-preserve=ownership lib/. /opt/gpup/lib/
-sudo cp -a --no-preserve=ownership config /opt/gpup/
-sudo install -m755 bin/gpup-* /usr/local/bin/
 sudo modprobe gpup
-ls -l /dev/dri/
+cat /sys/module/gpup/version
+gpup-probe --report /dev/dri/renderD128
 gpup-video info
 ```
 
-### 升级已有安装
-
-先按第 2 步更新模块。`modinfo -F version gpup` 显示磁盘上的版本，`cat /sys/module/gpup/version` 显示当前加载的版本。缺少必需能力位时新版用户态拒绝启动。等使用该设备的应用退出后再切换。若设备忙，请稍后再试，切勿强制卸载。
-
-```bash
-sudo modprobe -r gpup && sudo modprobe gpup
-cat /sys/module/gpup/version  # 应为 0.4.0
-```
-
-手动升级时同步更新启动脚本、配置和 ICD 清单。先在目标文件系统内暂存并校验新 `gpup.so`，为四个入口创建指向它的硬链接，再逐个重命名替换旧入口。若已配置 Plex，同步替换服务库目录下的 `gpup_drv_video.so` 硬链接。不要原地写入已被映射的文件。替换后检查各入口的设备号和 inode 一致。已启动的进程继续使用旧映射，新进程加载新版。
-
-更早版本还应核对 `bin/gpup-video`、`bin/gpup-wayland` 和 `lib/gpup_icd.json`。使用系统 ICD 清单时，保留库名，将 `api_version` 设为 `1.3.0`。硬件支持范围见[硬件后端](BACKENDS.zh-CN.md)。
-
-系统 Vulkan 清单、应用搜索路径和渲染验证见[部署与验证](IRIS.zh-CN.md#部署与验证)。发行包的 `musl/` 目录提供 Plex 所需的两份[接口库](#应用如何找到驱动)，其他运行依赖见 [Plex 配置](IRIS.zh-CN.md#plex)。不要将 `musl/` 里的文件复制到系统库目录。发行包不含 Plex、浏览器、FFmpeg 或宿主显卡软件。
+设备编号以客机实际枚举结果为准。应用用户需有渲染节点的读写权限。已有驱动正在使用时，等待客户端退出后再[切换模块](PRODUCTION.zh-CN.md#安装-debian-包)。浏览器与 Plex 的选择方式见[应用指南](IRIS.zh-CN.md)。从源码生成完整安装包请用[统一打包入口](PRODUCTION.zh-CN.md#构建与打包)。
 
 ## 构建
 
@@ -125,11 +87,11 @@ modinfo "$BUILD/gpup-0.5.0/gpup.ko"
 
 ## 应用如何找到驱动
 
-Plex 与系统 FFmpeg 测试使用同一份 `gpup.so`。系统 libva 和 GBM 使用标准驱动名称。Plex 会重置子进程的 VA 搜索目录和 OpenCL 选择。为此另行构建两份开源用户态接口库，限于独立的 musl 服务环境。测试不修改应用的安装文件，不向 Plex 缓存写入驱动硬链接，无驱动目录挂载、预加载库或转码代理。影片库仍需按正常方式提供。
+Plex 与系统 FFmpeg 测试使用同一份 `gpup.so`。系统 libva 和 GBM 使用标准驱动名称。Plex 会重置子进程的 VA 搜索目录和 OpenCL 选择。安装包已在 `/opt/gpup/musl` 提供两份开源接口库和驱动别名，仅供 musl 服务使用。测试不修改应用的安装文件，不向 Plex 缓存写入驱动硬链接，无驱动目录挂载、预加载库或转码代理。影片库仍需按正常方式提供。
 
 - [libdrm](../compat/libdrm/gpup-id.patch) 保留虚拟 PCI 地址和节点。只在微软虚拟设备、DRM 名为 `gpup`、单一适配器且查询成功时，按 [D3DKMT_DEVICE_IDS](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_device_ids) 返回硬件标识。多适配器或查询失败时保留原值。
 - [libva](../compat/libva/gpup-loader.patch) 在唯一 DRM 驱动名为 `gpup` 时，优先通过动态库搜索路径查找 `gpup_drv_video.so`。仅在显式设置 `GPUP_MEDIA_ICD=1` 时，它还会在进程内将 `OCL_ICD_FILENAMES` 指向同一份驱动。这一步须早于首次初始化 OpenCL。
-- 用 [构建脚本](../scripts/build-gpup-compat.sh) 生成 `libdrm.so.2` 与 `libva.so.2`。另需 musl-gcc、已生成的 libva 头文件和 Linux x86-64 UAPI。指定绝对路径，使用新的输出目录。
+- 如需单独复核源码，用[构建脚本](../scripts/build-gpup-compat.sh) 生成 `libdrm.so.2` 与 `libva.so.2`。另需 musl-gcc、已生成的 libva 头文件和 Linux x86-64 UAPI。指定绝对路径，使用新的输出目录。
 
 ```bash
 export DRM_SRC=/path/to/libdrm-2.4.124 VA_SRC=/path/to/libva-2.22.0
@@ -205,11 +167,11 @@ VA 写入导出仅面向独立可写的编码输入池。使用 DRM PRIME 2、`V
 
 ### 用 Intel 编译器运行应用提交的程序
 
-v0.1.1 起支持部分 OpenCL C 1.2 程序。升级前请为使用 OpenCL 转色的进程准备 Intel 编译器。图形和普通 VA-API 编解码不需要运行时编译器。
+媒体 ICD 支持部分 OpenCL C 1.2 程序。`gpup-run` 自动选择随包安装的 Intel 编译器。图形和普通 VA-API 编解码不需要运行时编译器。
 
 应用调用 `clBuildProgram` 时，驱动启动一次 [Intel ocloc](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8)，提交源代码和支持的编译选项。编译完成后，驱动读取 Xe 二进制中的内核、参数布局和资源需求，在应用自己的 GPU 上下文中提交任务。编译器不接收视频帧。驱动不再按源码摘要选择固定的色调映射算法。
 
-使用上文构建时的 ocloc 和 IGC 版本。下面假定将 Intel 软件包解压到 `/opt/gpup/compiler` 并保留包内目录结构。按实际安装位置调整。只给需要它的应用设置这些变量。
+安装包将匹配的 ocloc 与 IGC 放在 `/opt/gpup/compiler`。直接配置应用服务时，可以按下例指定该目录。
 
 ```bash
 export GPUP_OCLOC=/opt/gpup/compiler/usr/bin/ocloc-26.44.1

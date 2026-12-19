@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# One driver for Iris, ANV, VA-API, GBM and the optional media ICD.
+# One driver for Iris, ANV, VA-API, GBM and the media ICD.
 set -euo pipefail
 (( $# >= 1 )) || { echo "Usage: $0 NEW_OUTPUT [meson setup options...]" >&2; exit 2; }
 scripts=$(cd "$(dirname "$0")" && pwd)

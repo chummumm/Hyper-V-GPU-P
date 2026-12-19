@@ -1,12 +1,12 @@
 # 统一原生驱动与 Mesa 26.3.2
 
-历史实机结果来自 Debian 13 x86-64、Intel Arrow Lake-S `8086:7D67` 和本项目的 [gpup.ko](NATIVE.zh-CN.md)。源码候选版使用[分代设备表](BACKENDS.zh-CN.md)，下文实测结果不能外推到新设备。本次选择 [Mesa 26.3.2 稳定版](https://docs.mesa3d.org/relnotes/26.3.2.html)。固定的是这次构建的上游源码。升级时应一起更新补丁和加载库并复测。系统的 Mesa 软件包可以继续由发行版管理。
+历史实机结果来自 Debian 13 x86-64、Intel Arrow Lake-S `8086:7D67` 和本项目的 [gpup.ko](NATIVE.zh-CN.md)。v0.10.0 使用[分代设备表](BACKENDS.zh-CN.md)，下文实测结果不能外推到新设备。本次选择 [Mesa 26.3.2 稳定版](https://docs.mesa3d.org/relnotes/26.3.2.html)。固定的是这次构建的上游源码。升级时应一起更新补丁和加载库并复测。系统的 Mesa 软件包可以继续由发行版管理。
 
 Iris 为 GPU-P 着色器指令在分配末尾保留额外的零页，并按映射粒度向上取整。上传器看到的可用长度保持不变。此修改针对着色器末尾的预取，不改变纹理或视频帧的有效尺寸。
 
 ## FFmpeg 与播放测试
 
-Debian 13 的 FFmpeg 7.1.6 可以直接使用原生 VA 驱动。也可以在空目录中用 [精简构建脚本](../scripts/build-gpup-ffmpeg.sh) 指定解开的 FFmpeg 7.1.6 源码目录。需要 GCC 14、make、pkg-config 和 libva 开发文件。把生成的 ffmpeg 与 vainfo 放在 `/opt/gpup/video`，或通过 `GPUP_TOOLS` 指定目录。脚本仅构建工具，不自动安装。精简版只提供常规编解码功能。[两种 SDR 转换命令](NATIVE.zh-CN.md#gpu-缩放和-hdr10-转-sdr)使用完整的 FFmpeg 和 ffprobe。
+[完整安装包](PRODUCTION.zh-CN.md#安装-debian-包)通过 APT 安装 Debian 的 FFmpeg 与 vainfo。`gpup-video` 使用 `/usr/bin`，旧的 `/opt/gpup/video` 不会遮蔽系统工具。需要其他客户端时，可通过 `GPUP_TOOLS` 指定目录。例如 [H.266](VVC.zh-CN.md) 需要含 VVC VA-API 支持的 FFmpeg。[精简构建脚本](../scripts/build-gpup-ffmpeg.sh)用于验证这类客户端。[两种 SDR 转换命令](NATIVE.zh-CN.md#gpu-缩放和-hdr10-转-sdr)需要完整 FFmpeg 和 ffprobe。
 
 在磁盘上的测试目录中执行 [回读测试](../tests/gpup/media-roundtrip.sh)，传入至少 24 帧的 1280×720 AVC 文件。可用 `FFMPEG` 指定硬件测试程序，用 `REF` 指定有相应软件解码器的 FFmpeg。两者默认使用系统 ffmpeg。程序会比较回读字节和预期长度。
 
@@ -23,7 +23,7 @@ gpup-video decode10 output10.mp4 frame-data.p010
 | OpenGL、OpenGL ES | EGL 或 GLX 加载 Gallium，Iris 编译着色器并提交绘制 |
 | Vulkan | Vulkan Loader 按 ICD 清单加载同一文件，ANV 编译 SPIR-V 并实现图形管线和交换链 |
 | VA-API | libva 按驱动名加载同一文件，支持视频解码、处理和编码 |
-| OpenCL | 可选的 OpenCL C 编译、缓冲区计算和 VA 表面共享，详情见[媒体共享](NATIVE.zh-CN.md#opencl-与视频帧共享) |
+| OpenCL | OpenCL C 编译、缓冲区计算和 VA 表面共享，详情见[媒体共享](NATIVE.zh-CN.md#opencl-与视频帧共享) |
 
 `gpup.so`、`gpup_drv_video.so`、`gpup_gbm.so`、`libgallium-26.3.2.so` 是同一个文件的硬链接。它们在同一文件系统中共享一个 inode。系统和媒体服务可以使用不同的加载库。各进程仍分别创建 GPU 上下文。合并不会自动把进程间传输变成零拷贝。
 
@@ -35,6 +35,8 @@ Iris 和 ANV 用同一个 WDDM 后端把 GEM 对象绑定到指定的 GPU 虚拟
 - Iris 停用后台预编译、磁盘着色器缓存和线程化上下文。没有编译队列时忽略调整线程数的请求。文件描述符比较使用 Mesa 的 KCMP_FILE 路径，避免 Chromium 沙箱不接受的 F_DUPFD_QUERY。无需修改浏览器或关闭沙箱。
 
 ## 构建
+
+要编译所有后端和安装包，使用[完整构建命令](PRODUCTION.zh-CN.md#构建与打包)。下面的命令仅用于单独开发统一驱动。
 
 先按[原生环境要求](NATIVE.zh-CN.md#构建)准备 IGT 2.0、IGC 的 iga64、ocloc、D3DKMT、libva 2.22 和 libdrm 头文件。另需 libdrm 2.4.124 源码、GCC 14 或兼容工具链、GNU binutils、chrpath、Meson、Ninja、patch、Python 3、Mesa 的 X11、Wayland、GLVND、LLVM、Clang、libclc 和 SPIR-V 构建依赖。以下命令在仓库根目录运行。使用没有空格的新输出目录。
 
@@ -52,50 +54,28 @@ scripts/build-gpup.sh "$PWD/gpup-build"
 
 ## 部署与验证
 
-1. 按[内核说明](NATIVE.zh-CN.md#构建)准备并签名 `gpup.ko`。确认该模块独占目标 GPU-P 设备，应用用户有渲染节点权限。
-2. 用保留硬链接的复制方式将 `gpup-build/lib/.` 部署至受管理员控制的新目录 `/opt/gpup/lib/`。GBM 和 DRI 后端按这个前缀编译。部署时确保目录可遍历、库与清单可读，并仅允许管理员写入。更新时先暂存新文件，再原子替换各入口，避免截断正在映射的库。已有进程要在下次启动时才能使用新文件。
-3. 使应用和合成器优先加载该目录中的配套库。在独立测试会话中可以按下例选择目录。常驻环境可使用单独的动态加载器配置和 Vulkan ICD 清单。常驻部署参见[系统 Vulkan 清单](#系统-vulkan-清单)。
-4. 无桌面的虚拟机可把 [gpup-wayland](../compat/wayland/gpup-wayland) 安装到 PATH，从普通渲染组用户启动。已有 Wayland 桌面可直接运行应用。测试需要 `vulkan-tools`。窗口应小于或等于虚拟桌面。
+Debian 包已安装 `gpup-wayland`、`gpup-run`、`gpup-video` 和 `gpup-rusticl`。按[内核说明](NATIVE.zh-CN.md#安装发行包)加载 `gpup.ko`，确认应用用户对渲染节点有读写权限。无桌面时，以普通用户运行以下命令。窗口应小于或等于虚拟桌面。
 
 ```bash
-export LD_LIBRARY_PATH="/opt/gpup/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export LIBVA_DRIVERS_PATH=/opt/gpup/lib
-export VK_DRIVER_FILES=/opt/gpup/lib/gpup_icd.json
-gpup-wayland tests/gpup/check-stack.sh
+gpup-wayland tests/gpup/check-stack.sh /opt/gpup/lib /etc/vulkan/icd.d/intel_icd.x86_64.json /opt/gpup/musl
 gpup-wayland chromium
 ```
 
-[检查脚本](../tests/gpup/check-stack.sh)验证硬链接、ICD 目标、核显名称、Vulkan 1.3 和 Mesa 版本，再用 vkcube 绘制多个分辨率。可依次传入库目录、ICD 路径和媒体库目录。[gpup-video](../scripts/gpup-video) 优先从 `/opt/gpup/video` 调用带有 VA-API 支持的 `ffmpeg` 和 `vainfo`，目录不存在时使用 `/usr/bin`。也可将 `GPUP_TOOLS` 指向它们所在的目录。
+[检查脚本](../tests/gpup/check-stack.sh)验证各个驱动名称对应同一个文件，核对 ICD 目标、核显名称、Vulkan 1.3 和 Mesa 版本，再用 vkcube 绘制三个分辨率。验证单独的构建目录时，保留 `gpup-build/lib/` 下的硬链接，通过 `GPUP_PREFIX` 指定含 `lib/` 的目录。切勿直接覆写进程正在映射的库。
 
 ### 系统 Vulkan 清单
 
-独立目录测试保留构建产物中的相对路径 `./gpup.so`。下述做法仅用于常驻的原生 GPU-P 客机。把 `/opt/gpup/lib` 加入受管理员控制的加载器配置并运行 `ldconfig`。先确认 `ldconfig -p` 中的 `libgallium-26.3.2.so` 唯一解析到该目录。若与系统库同名且无法保证解析一致，请保留独立目录方案。
+安装包将 `intel_icd.x86_64.json` 注册在 `/etc/vulkan/icd.d`，并通过 `/etc/ld.so.conf.d/00-gpup.conf` 将 `/opt/gpup/lib` 加入系统搜索路径。客机上新启动的进程优先使用这套配套的 EGL、GLX、GBM、libdrm 和 Gallium。此设置面向单 GPU-P 客机，保留 Debian 的 Mesa 文件。编译器、Rusticl 的 LLVM 和 musl 库仅在对应进程中加载。系统 VA-API 的 `gpup_drv_video.so` 链接指向同一驱动。安装器会检查已有入口，发现其他驱动占用这些名称时停止。
 
-Chromium 的 [Linux GPU 进程](https://github.com/chromium/chromium/blob/main/content/common/gpu_pre_sandbox_hook_linux.cc)限制了可访问的清单名称。测试使用 `/etc/vulkan/icd.d/intel_icd.x86_64.json`，内容如下。不要覆盖已有的 Intel 驱动清单，也不要为同一个驱动注册两份清单。
-
-```json
-{
-  "file_format_version": "1.0.0",
-  "ICD": {
-    "library_path": "libgallium-26.3.2.so",
-    "api_version": "1.3.0"
-  }
-}
-```
-
-库名取自 `gpup.so` 的 ELF SONAME，必须与本次构建一致。可用 `readelf -d /opt/gpup/lib/gpup.so` 核对。这个名称能让加载器复用 GL 已加载的库。实测在纯无头浏览器打开 `chrome://gpu` 时，写入 `gpup.so` 或其硬链接的绝对路径都曾报权限错误，改用库名后可枚举 Intel Vulkan 后端。该测试保留浏览器沙箱。网页能否获得 WebGPU Core 需要另行验证。
-
-```bash
-gpup-wayland tests/gpup/check-stack.sh /opt/gpup/lib /etc/vulkan/icd.d/intel_icd.x86_64.json
-```
+Chromium 的 [Linux GPU 进程](https://github.com/chromium/chromium/blob/main/content/common/gpu_pre_sandbox_hook_linux.cc)限制了可以打开的清单位置。实测相同的清单放到临时目录后，WebGL 仍能绘图，WebGPU 无法获取适配器。安装包用[标准位置和驱动库名](../packaging/intel_icd.x86_64.json)，使加载器能够复用 GL 已映射的库。保留浏览器沙箱，使用 `gpup-wayland` 或 `gpup-run gpup-wayland` 均已验证。自定义前缀内的 `gpup_icd.json` 使用相对路径，适合独立测试 Vulkan 程序。
 
 ### Plex
 
 自带转码器通过 `scale_vaapi` 显式请求有限范围 BT.709 时，驱动可将 HLG 或 PQ 转为 SDR。实测版本不含 `libplacebo`，处理 Dolby Vision Profile 8.1 时只使用兼容的 HDR10 基础层。它不会自动调用 `gpup-video`。正式点播的处理路径由服务器与客户端协商决定。
 
-Plex 的 musl 服务与系统 glibc 使用同一个 GPU 驱动。按[媒体环境说明](NATIVE.zh-CN.md#应用如何找到驱动)准备服务专用的 libva 和 libdrm。把 `/opt/gpup/lib/gpup.so` 硬链接到服务库目录的 `gpup_drv_video.so`，仅在服务中优先搜索该目录，并启用 `GPUP_MEDIA_ICD=1`。媒体库文件仍按常规方式提供。没有驱动挂载、转码代理或对 Plex 文件的修改。
+Plex 的 musl 服务与系统 glibc 使用同一个 GPU 驱动。包内 `/opt/gpup/musl` 已包含[服务专用的 libva 和 libdrm](NATIVE.zh-CN.md#应用如何找到驱动)，其中的 `gpup_drv_video.so` 与主驱动是同一文件。仅在该服务中优先搜索此目录并启用 `GPUP_MEDIA_ICD=1`，保留 Plex 其余运行库和媒体目录。驱动安装包不修改 Plex 的应用文件或服务设置。
 
-当前源码构建的版本使用 [Intel ocloc 编译 OpenCL 转色程序](NATIVE.zh-CN.md#opencl-与视频帧共享)。在服务的 systemd 配置中指定编译器和库路径。缓存需由服务账号独占，临时目录和缓存使用可写磁盘。以下示例假定服务已配置媒体驱动，且编译器按上述说明安装。
+服务可使用随包安装的 [Intel ocloc 编译 OpenCL 转色程序](NATIVE.zh-CN.md#opencl-与视频帧共享)。以下 systemd 示例假定服务已配置媒体驱动。缓存需由服务账号独占，临时目录和缓存使用可写磁盘。
 
 ```ini
 [Service]

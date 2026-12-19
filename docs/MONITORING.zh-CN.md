@@ -19,7 +19,7 @@ python3 "$setup" htop "${HTOPRC:-$cfg/htop/htoprc}"
 python3 "$setup" top "$cfg/procps/toprc"
 ```
 
-手工安装时使用压缩包根目录的 `configure-monitors.py`。其他路径以工具实际使用的为准。脚本只更新指定账户拥有的配置，对未知格式拒绝写入。重复运行不会重复加列。自定义布局可直接用 F2 选择 `GPU_PERCENT` 和 `GPU_TIME`，保留自己习惯的表头。没有配置检查菜单时，普通 top 主表不会自动新增 GPU 列。
+源码树中的同一脚本位于 `scripts/configure-monitors.py`。配置路径以工具实际使用的为准。脚本只更新指定账户拥有的配置，对未知格式拒绝写入。重复运行不会重复加列。自定义布局可直接用 F2 选择 `GPU_PERCENT` 和 `GPU_TIME`，保留自己习惯的表头。没有配置检查菜单时，普通 top 主表不会自动新增 GPU 列。
 
 ## 统计来源和边界
 

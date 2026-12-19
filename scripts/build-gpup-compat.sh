@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Optional, application-local musl builds. Do not install in system paths.
+# Application-local musl builds for the Debian package. Do not install in system paths.
 set -euo pipefail
 test $# -eq 1 || { echo "usage: $0 output-directory" >&2; exit 2; }
 root="$(cd "$(dirname "$0")/.." && pwd)"
