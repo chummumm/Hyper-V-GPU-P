@@ -81,8 +81,8 @@ int main(void) {
    chain_test(s,true);
    // The second job reads picture 32 and its slot has wrapped around.
    // A read waits for just the producer. An overwrite waits for both.
-   s->gpu.hw=&arl_backend;
-   s->video=video_backend(s->gpu.hw->video);
+   s->gpu.hw=gpup_lookup(0x8086,GPUP_VALIDATED_DEVICE);
+   s->video=video_backend(s->gpu.hw->family->video);
    s->gpu.purpose=GPUP_DECODE;
    s->gpu.mem=calloc(2,POOL);
    assert(s->gpu.mem);

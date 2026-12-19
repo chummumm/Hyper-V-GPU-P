@@ -30,6 +30,7 @@ enum { VIDEO_MARKER = 16384, VIDEO_WORDS = VIDEO_MARKER / 4 - 16, UNIT = 65536, 
 // share a device address space, never a command buffer or timeline.
 struct device_group {
    unsigned refs;
+   struct gpup_routes routes;
    struct d3dkmthandle adapter, dev;
    const struct gpup_backend *hw;
 };
@@ -37,13 +38,15 @@ struct gpu {
    struct device_group *group;
    bool failed, pending, can_query_state, can_wait_gpu;
    const struct gpup_backend *hw;
-   enum gpup_engine purpose;
+   enum gpup_engine purpose, role;
+   struct gpup_routes routes;
    unsigned node, pending_node, blt_node;
    int fd;
    struct d3dkmthandle adapter, dev, context, blt, queue, alloc;
    struct d3dkmt_createsynchronizationobject2 fence;
    uint8_t *mem;
    uint32_t span;
+   bool extended_decode; // VVC can carry 64 slices with separate weighted lists.
    uint64_t done;
    volatile __u64 *ready;
 };
@@ -141,56 +144,99 @@ static int shutdown_hw(struct gpu *g) {
          goto fail;                                                                                     \
       }                                                                                                 \
    } while (0)
-// Enumerating adapters creates handles, even for configurations we reject.
-// The current DRM ABI does not bind a render fd to one of several adapters.
-static const struct gpup_backend *open_backend(int fd, struct d3dkmthandle *adapter) {
+// Querying identity and metadata never creates a device or a GPU context.
+// Enumeration returns handles even when the adapter count is unsupported.
+struct gpup_identity {
+   struct d3dkmthandle adapter;
+   uint32_t vendor, device, flags;
+};
+static inline int close_adapter(int fd, struct d3dkmthandle adapter) {
+   struct d3dkmt_closeadapter c = {adapter};
+   return GPUP_CALL(fd, CLOSEADAPTER, &c);
+}
+static inline int gpup_identify(int fd, struct gpup_identity *id) {
    struct gpup_info caps = {0};
+   *id = (struct gpup_identity){0};
    if (ioctl(fd, DRM_IOCTL_GPUP_INFO, &caps) || caps.abi != GPUP_ABI ||
        (caps.flags & GPUP_CAP_REQUIRED) != GPUP_CAP_REQUIRED) {
-      fprintf(stderr, "gpup: incompatible DRM interface (ABI %u flags %#x), update gpup.ko\n",
-              caps.abi, caps.flags);
       errno = EOPNOTSUPP;
-      return NULL;
+      return -1;
    }
    struct d3dkmt_adapterinfo a[16] = {0};
    struct d3dkmt_enumadapters3 list = {.adapter_count = 16, .adapters = (uintptr_t)a};
-   if (GPUP_CALL(fd, ENUMADAPTERS3, &list) < 0) return NULL;
-   const struct gpup_backend *hw = NULL;
+   if (GPUP_CALL(fd, ENUMADAPTERS3, &list) < 0) return -1;
    if (list.adapter_count == 1 && a[0].adapter_handle.v) {
       uint32_t ids[7] = {0};
       struct d3dkmt_queryadapterinfo q = {
          .adapter = a[0].adapter_handle, .type = 31,
          .private_data = (uintptr_t)ids, .private_data_size = sizeof ids};
-      if (GPUP_CALL(fd, QUERYADAPTERINFO, &q) >= 0)
-         hw = gpup_lookup(ids[1], ids[2]);
-      if (hw && adapter) {
-         *adapter = a[0].adapter_handle;
-         return hw;
+      if (GPUP_CALL(fd, QUERYADAPTERINFO, &q) >= 0) {
+         *id = (struct gpup_identity){a[0].adapter_handle, ids[1], ids[2], caps.flags};
+         return 0;
       }
    }
-   for (unsigned i = 0; i < list.adapter_count && i < 16; i++) {
-      struct d3dkmt_closeadapter ca = {a[i].adapter_handle};
-      if (ca.adapter_handle.v && GPUP_CALL(fd, CLOSEADAPTER, &ca) < 0) hw = NULL;
+   for (unsigned i = 0; i < list.adapter_count && i < 16; i++)
+      if (a[i].adapter_handle.v) close_adapter(fd, a[i].adapter_handle);
+   errno = ENODEV;
+   return -1;
+}
+
+static inline int gpup_read_nodes(int fd, struct d3dkmthandle adapter,
+                                  struct gpup_metadata nodes[GPUP_NODE_LIMIT]) {
+   for (unsigned i = 0; i < GPUP_NODE_LIMIT; ++i) {
+      if (read_node(fd, adapter, i, &nodes[i]) < 0) {
+         nodes[i] = (struct gpup_metadata){0};
+         if (errno != EINVAL && errno != ENOENT && errno != EOPNOTSUPP) return -1;
+      }
    }
+   return 0;
+}
+
+static inline bool gpup_kernel_matches(const struct gpup_backend *hw, uint32_t flags) {
+   // Previous ABI v1 modules can only admit the original device.
+   return hw && (hw->device == GPUP_VALIDATED_DEVICE || (flags & GPUP_CAP_XE_ROUTES));
+}
+
+static const struct gpup_backend *open_backend(int fd, struct d3dkmthandle *adapter) {
+   struct gpup_identity id;
+   if (gpup_identify(fd, &id)) return NULL;
+   const struct gpup_backend *hw = gpup_lookup(id.vendor, id.device);
+   if (hw && !gpup_kernel_matches(hw, id.flags)) {
+      fprintf(stderr, "gpup: %04x:%04x requires kernel Xe routing support\n",id.vendor,id.device);
+      hw = NULL;
+   }
+   if (hw && adapter) *adapter = id.adapter;
+   else if (close_adapter(fd, id.adapter) < 0) return NULL;
+   if (!hw) errno = EOPNOTSUPP;
    return hw;
+}
+
+// Resolve one immutable host snapshot at device creation, including on
+// the reference desktop. No metadata queries on the submission path.
+static inline int discover_routes(struct gpu *g) {
+   struct gpup_metadata nodes[GPUP_NODE_LIMIT];
+   return gpup_read_nodes(g->fd, g->adapter, nodes) ||
+          !gpup_resolve(g->hw, nodes, &g->routes) ? -1 : 0;
 }
 
 static int create_queue(struct gpu *g, enum gpup_engine purpose,
                         struct d3dkmthandle *out, unsigned *ordinal) {
    for (unsigned i = 0; ; i++) {
-      const struct gpup_route *r = gpup_route_at(g->hw, purpose, i);
+      const struct gpup_route *r = gpup_route_at(&g->routes, purpose, i);
       if (!r) return -1;
       struct gpup_metadata m;
       if (read_node(g->fd, g->adapter, r->ordinal, &m) < 0 || !gpup_matches(r, &m))
          continue;
       struct gpup_record data;
       uint32_t hwid = 0;
-      unsigned size = g->hw->context(&data, r->ordinal, getpid(), &hwid);
+      enum gpup_engine role = r->type == GPUP_NODE_RENDER ? GPUP_RENDER : purpose;
+      unsigned size = g->hw->context(&data, role, getpid(), &hwid);
       if (!size || size > sizeof data.bytes) return -1;
       struct d3dkmt_createcontextvirtual c = {
          .device = g->dev, .node_ordinal = r->ordinal,
          .priv_drv_data = (uintptr_t)data.bytes, .priv_drv_data_size = size};
       if (GPUP_CALL(g->fd, CREATECONTEXTVIRTUAL, &c) < 0 || !c.context.v) continue;
+      if (out == &g->context) g->role = role;
       *out = c.context;
       *ordinal = r->ordinal;
       return 0;
@@ -252,13 +298,16 @@ static int init_queue(struct gpu *g, int render_fd, uint32_t span, enum gpup_eng
       g->adapter=group->adapter;
       g->dev=group->dev;
       g->hw=group->hw;
+      g->routes=group->routes;
    } else {
       g->hw = open_backend(fd, &g->adapter);
-      if (!g->hw) goto fail;
+      if (!g->hw || discover_routes(g)) goto fail;
       struct d3dkmt_createdevice dev = {.adapter = g->adapter};
       DX(CREATEDEVICE, dev);
       g->dev = dev.device;
-      if (group) *group=(struct device_group){0,g->adapter,g->dev,g->hw};
+      if (group) *group=(struct device_group){
+         .adapter=g->adapter, .dev=g->dev, .hw=g->hw, .routes=g->routes,
+      };
    }
    g->group=group;
    if (group) group->refs++;
@@ -304,10 +353,10 @@ static inline int init_hw(struct gpu *g, int render_fd, uint32_t span, enum gpup
 
 // Both Mesa and the native builders submit to the context they created.
 // Mesa supplies the flush itself and waits synchronously outside this helper.
-static inline int submit_batch(struct gpu *g, struct d3dkmthandle ctx, unsigned node,
+static inline int submit_batch(struct gpu *g, struct d3dkmthandle ctx, enum gpup_engine role,
                                uint64_t addr, unsigned bytes, uint64_t value) {
    struct gpup_record data;
-   unsigned size = g->hw->header(&data, node,
+   unsigned size = g->hw->header(&data, role,
       g->fence.info.monitored_fence.fence_gpu_virtual_address, value);
    if (!size || size > sizeof data.bytes || !ctx.v || !bytes) return -1;
    struct d3dkmt_submitcommand submit = {
@@ -336,7 +385,7 @@ static inline int queue_wait(struct gpu *consumer, const struct gpu *producer,
 }
 
 static inline unsigned marker_offset(const struct gpu *g) {
-   return g->purpose == GPUP_RENDER ? 4096 : VIDEO_MARKER;
+   return g->purpose == GPUP_RENDER ? 4096 : g->extended_decode ? UNIT - 64 : VIDEO_MARKER;
 }
 
 // Slots share a single ordered context and timeline. Each live slot
@@ -345,16 +394,17 @@ static int submit_slot(struct gpu *g, unsigned words, enum gpup_engine purpose,
                        unsigned offset, unsigned ahead) {
    bool blt = purpose == GPUP_COPY && g->purpose == GPUP_RENDER;
    if (offset % UNIT || offset >= g->span ||
-       (ahead && purpose != GPUP_DECODE && purpose != GPUP_ENCODE && !(purpose == GPUP_RENDER && ahead == 1)) ||
+       (ahead && purpose != GPUP_DECODE && purpose != GPUP_ENCODE && !((purpose == GPUP_RENDER || purpose == GPUP_COMPUTE) && ahead == 1)) ||
        g->failed || g->pending != !!ahead || (!blt && g->purpose != purpose) || (blt && !g->blt.v))
       return -1;
-   if (words > (g->purpose == GPUP_RENDER ? 1000 : VIDEO_WORDS)) return -1;
+   if (words > (g->purpose == GPUP_RENDER ? 1000 : marker_offset(g)/4 - 16)) return -1;
    unsigned node = blt ? g->blt_node : g->node;
    uint64_t value = g->done + ahead + 1;
    uint8_t *batch = g->mem + offset;
-   unsigned bytes = g->hw->finish(batch, words, node, marker_offset(g), value);
+   enum gpup_engine role = blt ? GPUP_COPY : g->role;
+   unsigned bytes = g->hw->finish(batch, words, role, marker_offset(g), value);
    if (!bytes || bytes >= marker_offset(g)) return -1;
-   if (submit_batch(g, blt ? g->blt : g->context, node,
+   if (submit_batch(g, blt ? g->blt : g->context, role,
                     (uintptr_t)batch, bytes, value) < 0) {
       perror("submit");
       return fail_hw(g);

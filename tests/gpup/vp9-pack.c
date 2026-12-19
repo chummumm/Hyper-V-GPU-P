@@ -79,11 +79,13 @@ static void test_rate(void) {
    assert(seg.size==12 && !data[12] && r.last_qp==q);
    assert(rate_target_qp(&r,640,384)<q);
    VAConfigAttrib cap={.type=VAConfigAttribRateControl};
-   assert(!attrs(NULL,VAProfileVP9Profile0,VAEntrypointEncSliceLP,&cap,1));
+   struct session s={.can_decode=true,.can_encode=true,.packets=&gfx125_packets};
+   struct VADriverContext context={.pDriverData=&s};
+   assert(!attrs(&context,VAProfileVP9Profile0,VAEntrypointEncSliceLP,&cap,1));
    assert(cap.value==(VA_RC_CQP|VA_RC_CBR));
    VAEntrypoint list[2];
    int n;
-   assert(!entry(NULL,VAProfileVP9Profile2,list,&n) && n==1 && list[0]==VAEntrypointVLD);
+   assert(!entry(&context,VAProfileVP9Profile2,list,&n) && n==1 && list[0]==VAEntrypointVLD);
 }
 
 int main(void) {

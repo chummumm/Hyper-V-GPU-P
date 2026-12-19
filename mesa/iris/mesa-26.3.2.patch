@@ -456,7 +456,39 @@
      driver_tegra, driver_i915, driver_svga, driver_virgl,
 --- a/src/intel/dev/intel_device_info.c
 +++ b/src/intel/dev/intel_device_info.c
-@@ -2040,6 +2040,39 @@
+@@ -1672,7 +1672,7 @@
+ #define FORCE_PROBE .require_force_probe = true
+ 
+ static bool
+-intel_device_info_init_common(int pci_id, bool building,
++intel_device_info_init_profile(int pci_id, bool building, bool gpup,
+                               struct intel_device_info *devinfo)
+ {
+    struct device_init_config device_config = { 0 };
+@@ -1722,7 +1722,7 @@
+       mesa_logw("%s (0x%x) disabled with INTEL_FORCE_PROBE", devinfo->name,
+                 pci_id);
+       return false;
+-   } else if (device_config.require_force_probe) {
++   } else if (device_config.require_force_probe && !gpup) {
+       if (force_on) {
+          if (!building)
+             mesa_logw("Forcing probe of unsupported: %s (0x%x)", devinfo->name,
+@@ -1811,6 +1811,13 @@
+    intel_device_info_update_cs_workgroup_threads(devinfo);
+ 
+    return true;
++}
++
++static bool
++intel_device_info_init_common(int pci_id, bool building,
++                              struct intel_device_info *devinfo)
++{
++   return intel_device_info_init_profile(pci_id, building, false, devinfo);
+ }
+ 
+ static void
+@@ -2040,6 +2047,44 @@
        MAX2(16, devinfo->urb.min_entries[MESA_SHADER_GEOMETRY]);
  }
  
@@ -465,7 +497,11 @@
 +bool
 +intel_gpup_device_info(struct intel_device_info *d, const struct gpup_intel_info *hw)
 +{
-+   if (!hw || !intel_device_info_init_common(hw->device_id, false, d))
++   /* Only an exact GPU-P backend may select its experimental profile.
++    * Honor explicit exclusions. PCI/DRM devices use the stock policy. */
++   if (!hw || !intel_device_info_init_profile(hw->device_id, false,
++                                              hw->verx10 == 350, d) ||
++       d->verx10 != hw->verx10)
 +      return false;
 +   d->kmd_type = INTEL_KMD_TYPE_I915;
 +   d->gtt_size = hw->gtt_size;
@@ -474,16 +510,17 @@
 +   d->has_context_isolation = true;
 +   d->has_tiling_uapi = false;
 +   d->has_aux_map = false;
-+   /* GPUP has no i915 HWCONFIG query. Bound URB allocations instead of
-+    * relying on the 768 KiB offline compiler placeholder. This budget is
-+    * a tested limit for this device, not a measurement of its URB size. */
-+   d->urb.size = hw->urb_kb;
++   d->has_flat_ccs = false;
++   /* Keep Mesa's SKU defaults when the guest has no calibrated override.
++    * Only uncompressed system-memory objects can be bound via GPU-P. */
++   if (hw->urb_kb) d->urb.size = hw->urb_kb;
 +   d->has_compute_engine = false;
 +   d->engine_class_supported_count[INTEL_ENGINE_CLASS_RENDER] = 1;
 +   d->engine_class_supported_count[INTEL_ENGINE_CLASS_COPY] = 1;
 +   if (!intel_device_info_compute_system_memory(d, false))
 +      return false;
-+   intel_device_info_update_from_masks(d, hw->slice_mask, hw->subslice_mask, hw->eu_count);
++   if (hw->eu_count)
++      intel_device_info_update_from_masks(d, hw->slice_mask, hw->subslice_mask, hw->eu_count);
 +   intel_device_info_update_after_hwconfig(d);
 +   init_max_scratch_ids(d);
 +   for (unsigned k = 0; k < ARRAY_SIZE(d->engine_class_prefetch); k++)
@@ -857,7 +894,7 @@
 +   device->vk.properties.conformanceVersion = (VkConformanceVersion){0};
 +   device->vk.properties.maxMemoryAllocationSize = 256ull << 20;
 +   snprintf(device->vk.properties.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE,
-+            "Intel Graphics (ARL GPU-P experimental)");
++            "%.180s (GPU-P %04x)", device->info.name, device->info.pci_device_id);
     result = anv_init_wsi(device);
     if (result != VK_SUCCESS)
        goto fail_perf;

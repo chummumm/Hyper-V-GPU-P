@@ -17,7 +17,29 @@ static inline uint64_t combine_media_address(struct bounds *b, void *location, u
    return a + delta;
 }
 #define __gen_combine_address combine_media_address
+#include <intel/genxml/gen_macros.h>
+#if GFX_VERx10 == 120
+#include "gen120_video_pack.h"
+#elif GFX_VERx10 == 125
 #include "gen125_video_pack.h"
+#elif GFX_VERx10 == 200
+#include "gen200_video_pack.h"
+#elif GFX_VERx10 == 300
+#include "gen300_video_pack.h"
+#elif GFX_VERx10 == 350
+#include "gen350_video_pack.h"
+#else
+#error Unsupported media IP
+#endif
+// Shared system pages. Match Mesa isl_device_setup_mocs for uncached
+// access on Gen12 and the common external/internal index on Xe2 and later.
+#if GFX_VERx10 == 120
+#define MEDIA_TILE_MODE TRMODE_NONE
+#define MEDIA_MOCS (3u << 1)
+#else
+#define MEDIA_TILE_MODE TRMODE_TILEF
+#define MEDIA_MOCS (GFX_VERx10 == 125 ? 5u << 1 : 1u << 1)
+#endif
 /* Xe-LPM+ uses VDEnc surface code 3 for P010 references. Mesa 26.3
  * names this code in the shared table but lacks the VDENC-specific alias. */
 #ifndef VDENC_P010_VARIANT
@@ -26,11 +48,11 @@ static inline uint64_t combine_media_address(struct bounds *b, void *location, u
 _Static_assert(VDENC_P010_VARIANT == 3, "unexpected Xe-LPM+ P010 reference format");
 #define EMIT(cmd, v, ...)                                                                               \
    do {                                                                                                 \
-      struct GFX125_##cmd v = {GFX125_##cmd##_header};                                                  \
+      struct GENX(cmd) v = {GENX(cmd##_header)};                                                  \
       __VA_ARGS__;                                                                                      \
-      assert(dw + GFX125_##cmd##_length <= storage + VIDEO_WORDS);                                             \
-      GFX125_##cmd##_pack(&bounds, dw, &v);                                                             \
-      dw += GFX125_##cmd##_length;                                                                      \
+      assert(dw + GENX(cmd##_length) <= storage + VIDEO_WORDS);                                             \
+      GENX(cmd##_pack)(&bounds, dw, &v);                                                             \
+      dw += GENX(cmd##_length);                                                                      \
    } while (0)
 static uint64_t surf_addr(struct session *s, unsigned id) {
    assert(id && id <= MAX_SURFACES);
@@ -106,7 +128,7 @@ static unsigned decode(struct session *s, const VAPictureParameterBufferH264 *p,
    uint32_t *dw = storage;
    struct bounds bounds = {base, (s->gpu.span - s->dec.offset), s->frames, 0};
    // ARL MOCS 5 is uncached system memory. See Mesa isl_device_setup_mocs.
-   struct GFX125_MEMORYADDRESSATTRIBUTES sysmem = {.MOCS = 5 << 1};
+   struct GENX(MEMORYADDRESSATTRIBUTES) sysmem = {.MOCS = MEDIA_MOCS};
    EMIT(MI_FLUSH_DW, f, f.DWordLength = 2; f.VideoPipelineCacheInvalidate = 1);
    EMIT(MI_FORCE_WAKEUP, power, power.MFXPowerWellControl = 1; power.MaskBits = 768);
    EMIT(MFX_WAIT, w, w.MFXSyncControlFlag = 1);

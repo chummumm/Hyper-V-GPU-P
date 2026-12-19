@@ -22,9 +22,9 @@ static Status prime_target(struct session *s, const void *ptr, unsigned type, un
       fd=d->objects[0].fd;
       bytes=d->objects[0].size;
       uint64_t mod=d->objects[0].drm_format_modifier;
-      if (mod!=DRM_FORMAT_MOD_LINEAR && mod!=I915_FORMAT_MOD_4_TILED)
+      if (mod!=DRM_FORMAT_MOD_LINEAR && mod!=gpup_video_modifier(s->hw->family->verx10))
          return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
-      tiled=mod==I915_FORMAT_MOD_4_TILED;
+      tiled=mod==gpup_video_modifier(s->hw->family->verx10);
       if (d->num_objects==2) {
          struct stat a,b;
          if (d->objects[1].size!=bytes || d->objects[1].drm_format_modifier!=mod ||
@@ -48,7 +48,7 @@ static Status prime_target(struct session *s, const void *ptr, unsigned type, un
    // ambiguous layouts, duplicate targets and stale descriptors at import.
    struct stat st;
    if (fstat(fd,&st) || st.st_size!=bytes || bytes!=l->size || pitch!=l->pitch || uv!=l->uv ||
-       !gpup_tile4_layout(w,h,l->tenbit,pitch,uv,bytes) || (fcntl(fd,F_GETFL)&O_ACCMODE)!=O_RDWR)
+       !gpup_tiled_layout(w,h,l->tenbit,pitch,uv,bytes) || (fcntl(fd,F_GETFL)&O_ACCMODE)!=O_RDWR)
       return VA_STATUS_ERROR_INVALID_PARAMETER;
    for (unsigned i=1;i<=MAX_SURFACES;i++) {
       struct stat other;

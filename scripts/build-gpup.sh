@@ -12,6 +12,10 @@ shift
 }
 case "$out/" in "$(realpath "$MESA")/"*) echo 'Choose an output outside Mesa' >&2; exit 2;; esac
 mkdir "$out"
+mkdir "$out/bin"
+"${CC:-cc}" -std=gnu11 -O2 -Wall -Werror -Wno-unused-function \
+   -I"$scripts/../kernel/gpup" -I"${DXG:?D3DKMT headers}" -isystem "${DRMINC:-/usr/include/libdrm}" \
+   "$scripts/../native/gpup/probe.c" -o "$out/bin/gpup-probe"
 bash "$scripts/build-media-objects.sh" "$out/objects"
 bash "$scripts/build-gpup-iris.sh" "$out/objects" "$out/mesa" "$@"
 ln -s mesa/lib "$out/lib"

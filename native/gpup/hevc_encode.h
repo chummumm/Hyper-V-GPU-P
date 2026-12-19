@@ -56,7 +56,6 @@ static Status hevc_params(struct session *s, const VABufferID *ids, int n) {
 
 #include "hevc_crop.h"
 #include "hevc_rate.h"
-#include "hevc_batch.h"
 static Status hevc_end(V c, struct session *s) {
    struct hevc_request *r=&s->enc.req;
    VAEncSequenceParameterBufferHEVC *q=&r->seq;
@@ -120,7 +119,7 @@ static Status hevc_end(V c, struct session *s) {
       if (visible.width>w) visible.width=w;
       REQ(w-visible.width<8 && visible.height==h);
       if (!e->pad_hw) {
-         e->pad_hw=gpup_scale_open(((const struct drm_state *)c->drm_state)->fd,NULL);
+         e->pad_hw=gpup_scale_open(((const struct drm_state *)c->drm_state)->fd,NULL,s->compute_vpp);
          REQ(e->pad_hw);
       }
       if (!e->padded.size)
@@ -140,7 +139,7 @@ static Status hevc_end(V c, struct session *s) {
    job->prefix_len=r->prefix_len;
    memcpy(job->prefix,r->prefix,r->prefix_len);
    *(uint32_t *)(enc_batch_mem(e)+ENC_COUNT)=0;
-   unsigned words=hevc_batch(e,input->addr,r);
+   unsigned words=e->packets->encode_hevc(e,input->addr,r);
    REQ(words && !submit_slot(&e->gpu,words,GPUP_ENCODE,e->batch_offset,e->ahead));
    e->frame++;
    s->enc.previous=p->decoded_curr_pic.picture_id;

@@ -18,10 +18,10 @@ static bool media_export(cl_context ctx, VASurfaceID id, VADRMPRIMESurfaceDescri
    unsigned pitch=desc->layers[0].pitch[0], uv=desc->layers[0].offset[1];
    if (!fstat(fd,st) && st->st_size == desc->objects[0].size &&
        desc->num_objects == 1 && desc->num_layers == 1 && desc->layers[0].num_planes == 2 &&
-       desc->objects[0].drm_format_modifier == I915_FORMAT_MOD_4_TILED &&
+       desc->objects[0].drm_format_modifier == gpup_video_modifier(ctx->gpu.hw->family->verx10) &&
        !desc->layers[0].offset[0] && pitch == desc->layers[0].pitch[1] &&
        (desc->fourcc == VA_FOURCC_NV12 || desc->fourcc == VA_FOURCC_P010) &&
-       gpup_tile4_layout(desc->width,desc->height,desc->fourcc == VA_FOURCC_P010,pitch,uv,st->st_size))
+       gpup_tiled_layout(desc->width,desc->height,desc->fourcc == VA_FOURCC_P010,pitch,uv,st->st_size))
       return true;
    close(fd);
    return false;
@@ -158,13 +158,9 @@ static cl_int media_copy(cl_command_queue q, cl_mem src, cl_mem dst, const size_
        origin[1]>=im->height || region[1]>im->height-origin[1] ||
        offset>dst->bytes || region[0]*region[1]*im->pixel>dst->bytes-offset ||
        ((origin[0]*im->pixel | region[0]*im->pixel | offset)&3)) goto end;
-   static const uint8_t isa[]={
-#include "tile.inc"
-   };
    uintptr_t from=im->allocation->frame.addr+im->start, to=dst->frame.addr+offset;
-   const uint32_t direct[8]={0,0,0,0,from,from>>32,to,to>>32};
-   const uint32_t args[16]={region[0]*im->pixel/4,im->pitch,origin[0]*im->pixel/4,origin[1]};
-   rc=compute_dispatch(&ctx->gpu,isa,sizeof isa,direct,args,2*region[1],from,to) ?
+   const uint32_t args[4]={region[0]*im->pixel/4,im->pitch,origin[0]*im->pixel/4,origin[1]};
+   rc=compute_dispatch(&ctx->gpu,GPUP_CS_TILE,from,to,args,2*region[1]) ?
       CL_OUT_OF_RESOURCES : CL_SUCCESS;
 end:
    pthread_mutex_unlock(&ctx->lock);

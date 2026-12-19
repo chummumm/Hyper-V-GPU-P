@@ -55,8 +55,9 @@ int main() {
          arl_header b;
          memset(&a, 0x55, sizeof a);
          memset(&b, 0xaa, sizeof b);
-         arl_pack_context(&a, node, pid, id);
-         arl_pack_header(&b, node, address, value);
+         static const gpup_engine roles[] = {GPUP_RENDER,GPUP_ENCODE,GPUP_COPY,GPUP_PROCESS,GPUP_DECODE,GPUP_COMPUTE};
+         arl_pack_context(&a, roles[node], pid, id);
+         arl_pack_header(&b, roles[node], address, value);
          if (!compare(a, TOK_S_CREATECONTEXT_PVTDATA, ctx, size, translate) ||
              !compare(b, TOK_S_COMMAND_BUFFER_HEADER_REC, hdr, size, translate)) {
             fprintf(stderr, "ABI mismatch node=%u case=%u. Do not submit.\n", node, i);

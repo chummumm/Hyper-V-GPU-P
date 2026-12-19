@@ -4,6 +4,7 @@
 #include "device.h"
 #include "shared.h"
 #include "copy.h"
+#include "compute_packet.h"
 #include "transfer.h"
 #include "video_scale.h"
 #include <va/va.h>
@@ -104,7 +105,7 @@ struct render_context {
    uint64_t serial;
    unsigned atlas_stride, atlas_height, first, end;
    float alpha;
-   bool premultiplied;
+   bool premultiplied, scale;
 };
 
 void gpup_3d_counters(struct gpu *g, struct gpup_3d_stats *out) {
@@ -113,7 +114,8 @@ void gpup_3d_counters(struct gpu *g, struct gpup_3d_stats *out) {
                                 ctx->submitted, ctx->completions};
 }
 
-static struct gpu *open_render(int fd, uint32_t output_bytes, struct device_group *group) {
+static struct gpu *open_render(int fd, uint32_t output_bytes, struct device_group *group,
+                               enum gpup_engine engine) {
    if (output_bytes > 32 * 1024 * 1024)
       return NULL;
    struct gpu *g = calloc(1, sizeof(struct render_context));
@@ -121,28 +123,39 @@ static struct gpu *open_render(int fd, uint32_t output_bytes, struct device_grou
       return NULL;
    g->fd = -1;
    ((struct render_context *)g)->cache.limit = CACHE_SLOTS;
-   unsigned span = DEST + ((output_bytes + UNIT - 1) & ~(UNIT - 1));
-   if (init_queue(g,fd,span,GPUP_RENDER,group)) {
+   unsigned overhead = engine == GPUP_COMPUTE ? 2*CS_SLOT : output_bytes ? CS_SLOT : DEST;
+   unsigned span = overhead + ((output_bytes + UNIT - 1) & ~(UNIT - 1));
+   if (init_queue(g,fd,span,engine,group)) {
       free(g);
       return NULL;
    }
    return g;
 }
 struct gpu *gpup_3d_open(int fd, uint32_t output_bytes) {
-   return open_render(fd,output_bytes,NULL);
+   return open_render(fd,output_bytes?output_bytes:1,NULL,GPUP_RENDER);
 }
 // A decoder's reference pool may exceed the small external-import cache.
 // Reuse the bindings for its active slots without preallocating any surfaces.
-struct gpu *gpup_scale_open(int fd, struct device_group *group) {
-   struct gpu *g = open_render(fd,0,group);
-   if (g)
-      ((struct render_context *)g)->cache.limit = MAX_SURFACES;
+struct gpu *gpup_scale_open(int fd, struct device_group *group, bool compute) {
+   struct gpu *g = open_render(fd,0,group,compute ? GPUP_COMPUTE : GPUP_RENDER);
+   if (g && !compute && !gpup_has_lpg_shaders(g->hw)) {
+      gpup_3d_close(g);
+      return NULL;
+   }
+   if (g) {
+      struct render_context *ctx=(void *)g;
+      ctx->cache.limit=MAX_SURFACES;
+      ctx->scale=true;
+   }
    return g;
 }
 
 int gpup_3d_close(struct gpu *g) {
    struct render_context *ctx = (struct render_context *)g;
-   int rc = g->pending ? complete_hw(g) : 0;
+   int rc = 0;
+   while (ctx->scale && g->pending && ctx->completions<ctx->submitted && !rc)
+      rc=gpup_finish_planes(g);
+   if (!rc && g->pending) rc=complete_hw(g);
    rc |= clear_imports(g, &ctx->cache);
    rc |= release_frame(g, &ctx->atlas);
    rc |= shutdown_hw(g);
@@ -172,7 +185,7 @@ static unsigned emit_blit(const struct gpu *g, uint8_t *state, uintptr_t src, ui
    return b.pos;
 }
 const uint32_t *gpup_3d_shape(struct gpu *g, const uint32_t *texture, uint32_t bg, bool triangle) {
-   if (!texture || g->failed || g->pending || g->span < DEST + HEIGHT * ROW)
+   if (!g || !gpup_has_lpg_shaders(g->hw) || !texture || g->failed || g->pending || g->span < DEST + HEIGHT * ROW)
       return NULL;
    uint32_t *src = (void *)(g->mem + SOURCE), *dst = (void *)(g->mem + DEST);
    memcpy(src, texture, HEIGHT * ROW);
@@ -189,7 +202,7 @@ const uint32_t *gpup_3d_draw(struct gpu *g, unsigned width, unsigned height,
                             uint32_t background, unsigned *stride) {
    _Static_assert(sizeof(struct gpup_vertex)==VERTEX_SIZE && VERTEX_PAGE+4096<=SOURCE,
                   "R16G16_SSCALED + R32G32_FLOAT");
-   if (!g || g->failed || g->pending || !vertices || !texture || !stride ||
+   if (!g || !gpup_has_lpg_shaders(g->hw) || g->failed || g->pending || !vertices || !texture || !stride ||
        !width || !height || width>3840 || height>2160 ||
        !tex_w || tex_w>128 || !tex_h || tex_h>128 ||
        !count || count%3 || count>4096/VERTEX_SIZE) return NULL;
@@ -260,7 +273,8 @@ static struct intel_buf plane(const struct video_view *v, uintptr_t base, unsign
 // Upload only the subtitle texture. A retained subtitle stays resident
 // across video frames. Filtering premultiplied pixels avoids colored halos.
 static int caption_texture(struct render_context *ctx, const struct caption *c, struct intel_buf *out) {
-   if (!c->width || !c->height || c->width > 3840 || c->height > 2160 || !c->serial)
+   if (!c->width || !c->height || c->width > 3840 || c->height > 2160 || !c->serial ||
+       c->end>c->height || c->first>c->end || !(c->alpha>=0.f && c->alpha<=1.f))
       return -1;
    unsigned stride = (c->width*4 + 127) & ~127u;
    unsigned size = (stride*c->height + UNIT-1) & ~(UNIT-1);
@@ -351,15 +365,21 @@ static void set_coordinates(uint32_t code[][4], const uint8_t *slots,
 }
 
 // The VA path orders local input dependencies before this batch. The two
-// 64 KiB regions of a scale context have independent state and guard words.
+// slots of a scale context have independent state, instructions and guard words.
 static int process_planes(struct gpu *g, bool extend, int prime, uintptr_t source,
                           const struct video_view *src, uintptr_t target,
                           const struct video_view *dst, const struct video_plan *plan, const struct caption *overlay) {
    struct render_context *ctx = (struct render_context *)g;
    uint64_t ahead = ctx->submitted - ctx->completions;
-   unsigned offset = ((g->done + ahead) & 1) * UNIT;
+   bool compute=g->purpose==GPUP_COMPUTE;
+   unsigned slot=compute ? CS_SLOT : UNIT;
+   unsigned offset = ((g->done + ahead) & 1) * slot;
    if (g->failed || ahead > 1 || g->pending != !!ahead || (ahead && (!source || extend)) ||
-       g->span < offset + SECOND_STATE + PQ_PROGRAM + 4096 ||
+       g->span < offset + slot || (!compute && !gpup_has_lpg_shaders(g->hw)) ||
+       (unsigned)plan->color>=VIDEO_COLORS || (unsigned)plan->caption>=SUB_COLORS ||
+       (!extend && (!plan->width || !plan->height || ((plan->x|plan->y|plan->width|plan->height)&1) ||
+       plan->x>src->width || plan->y>src->height || plan->width>src->width-plan->x ||
+       plan->height>src->height-plan->y || plan->rotation>VA_ROTATION_270 || plan->mirror>VA_MIRROR_VERTICAL)) ||
        !target || !valid_view(src) || !valid_view(dst))
       return -1;
    if (!source) {
@@ -377,6 +397,32 @@ static int process_planes(struct gpu *g, bool extend, int prime, uintptr_t sourc
                                plan->width != src->width || plan->height != src->height);
    if (blend && (!plan->caption || caption_texture(ctx, overlay, &layer)))
       return -1;
+   if (compute) {
+      struct gpup_vpp v={
+         .in_pitch=src->layout.pitch, .in_uv=src->layout.uv, .in_10=src->layout.tenbit,
+         .out_pitch=dst->layout.pitch, .out_uv=dst->layout.uv, .out_10=dst->layout.tenbit,
+         .x=plan->x, .y=plan->y, .width=extend?src->width:plan->width,
+         .height=extend?src->height:plan->height, .rotation=plan->rotation, .mirror=plan->mirror,
+         .linear=plan->linear, .extend=extend, .conversion=plan->color,
+         .caption=blend ? plan->caption : SUB_NONE, .atlas_lo=layer.addr.offset,
+         .atlas_hi=layer.addr.offset>>32, .caption_pitch=ctx->atlas_stride,
+         .caption_width=layer.width, .caption_height=layer.height,
+         .first=overlay->first, .end=overlay->end
+      };
+      uint8_t *batch=g->mem+offset;
+      uintptr_t params=(uintptr_t)batch+SRC;
+      _Static_assert(sizeof v==23*4, "OpenCL VPP payload");
+      memcpy(batch+SRC,&v,sizeof v);
+      const uint32_t args[4]={dst->width,dst->height,params,params>>32};
+      unsigned groups=(dst->width*dst->height*5/4+255)/256;
+      const struct gpup_family *f=g->hw->family;
+      unsigned words=gpup_build_kernel(f->binary,f->verx10,GPUP_CS_VPP,
+                                       batch,CS_SLOT,source,target,args,groups);
+      if (!words || submit_slot(g,words,GPUP_COMPUTE,offset,ahead)) return -1;
+      ctx->submitted++;
+      return extend ? gpup_finish_planes(g) : 0;
+   }
+   _Static_assert(SECOND_STATE+PQ_PROGRAM+4096<=UNIT, "render state fits one slot");
    if (dual) layer.handle = 5;
    bool custom = !extend && (dual || transform || blend || src->layout.tenbit != dst->layout.tenbit ||
                               (plan->linear && dst->layout.tenbit));
@@ -419,7 +465,8 @@ static int process_planes(struct gpu *g, bool extend, int prime, uintptr_t sourc
 
 int gpup_finish_planes(struct gpu *g) {
    struct render_context *ctx = (struct render_context *)g;
-   if (complete_slot(g, (g->done & 1) * UNIT, ctx->submitted > ctx->completions + 1)) return -1;
+   unsigned slot=g->purpose==GPUP_COMPUTE ? CS_SLOT : UNIT;
+   if (complete_slot(g,(g->done & 1)*slot,ctx->submitted>ctx->completions+1)) return -1;
    ctx->completions++;
    return 0;
 }
@@ -446,6 +493,10 @@ int gpup_scale_planes(struct gpu *g, const struct gpup_frame *input, bool reside
 
 // Sample the same Tile4 GEM object from both planes. Only the separate
 // 3D render target is read by the CPU for verification, never the input.
+static unsigned render_base(const struct gpu *g) {
+   return gpup_has_lpg_shaders(g->hw) ? DEST : CS_SLOT;
+}
+
 int gpup_3d_begin(struct gpu *g, int prime, unsigned size, unsigned pitch,
                                unsigned uv, unsigned width, unsigned height, bool p010) {
    // For P010 each 16-bit component is sampled as two UNORM bytes.
@@ -453,12 +504,25 @@ int gpup_3d_begin(struct gpu *g, int prime, unsigned size, unsigned pitch,
    unsigned bytes = p010 ? 2 : 1;
    if (g->failed || g->pending || prime < 0 || !width || !height || width > 3840 || height > 2160 || (width | height) & 1 ||
        pitch != ((width * bytes + 127) & ~127u) || uv != pitch * ((height + 31) & ~31u) ||
-       size < uv + pitch * ((height / 2 + 31) & ~31u) || size > g->span - DEST)
+       size < uv + pitch * ((height / 2 + 31) & ~31u) || g->span<render_base(g) || size > g->span-render_base(g))
       return -1;
    struct render_context *ctx = (struct render_context *)g;
    struct gpup_frame *frame = get_image(g, &ctx->cache, prime, size);
    if (!frame)
       return -1;
+
+   if (!gpup_has_lpg_shaders(g->hw)) {
+      // The two planes share a tile-aligned origin. Preserve row padding
+      // and skip the allocation tail, including unmapped guard pages.
+      const struct gpup_family *f=g->hw->family;
+      const uint32_t args[4]={pitch/4,pitch,0,0};
+      unsigned groups=2*(uv/pitch+height/2);
+      unsigned words=gpup_build_kernel(f->binary,f->verx10,GPUP_CS_TILE,g->mem,
+                                       CS_SLOT,frame->addr,(uintptr_t)gpup_transfer_base(g),args,groups);
+      if (!words || submit_hw(g,words)) return -1;
+      ctx->submitted++;
+      return 0;
+   }
 
    // Two independent state heaps. IGT encodes the heap base into SBA,
    // binding table and vertex addresses. Copy command words only, never
@@ -475,7 +539,7 @@ const uint8_t *gpup_3d_finish(struct gpu *g) {
    if (complete_hw(g))
       return NULL;
    ((struct render_context *)g)->completions++;
-   return g->mem + DEST;
+   return gpup_transfer_base(g);
 }
 
 const uint8_t *gpup_3d_sample(struct gpu *g, int prime, unsigned size, unsigned pitch,
@@ -486,22 +550,30 @@ const uint8_t *gpup_3d_sample(struct gpu *g, int prime, unsigned size, unsigned 
 }
 
 // Use only the allocation after the batch, states, marker and scratch.
-uint8_t *gpup_transfer_base(struct gpu *g) { return g->mem + DEST; }
+uint8_t *gpup_transfer_base(struct gpu *g) { return g->mem + render_base(g); }
 uint64_t gpup_transfer_completed(struct gpu *g) { return g->done; }
 
 // A linear BGRA sample followed by the same BGRA store preserves the bytes.
 // Bound each dispatch to a 1024-pixel row and at most 256 rows.
 int gpup_transfer(struct gpu *g, uint32_t from, uint32_t to, uint32_t size) {
-   uint32_t capacity = g->span - DEST;
+   if (g->span<render_base(g)) return -1;
+   uint32_t capacity = g->span - render_base(g);
    if (g->failed || g->pending || !size || (from | to | size) & 63 ||
        size > capacity || from > capacity - size || to > capacity - size ||
        (from < to + size && to < from + size))
       return -1;
    uintptr_t base = (uintptr_t)gpup_transfer_base(g);
+   if (!gpup_has_lpg_shaders(g->hw)) {
+      const struct gpup_family *f=g->hw->family;
+      const uint32_t args[4]={size/4,0,0,0};
+      unsigned words=gpup_build_kernel(f->binary,f->verx10,GPUP_CS_PLANE,g->mem,
+                                       CS_SLOT,base+from,base+to,args,(size+4095)/4096);
+      return words ? run_hw(g,words) : -1;
+   }
    // Both queues use the same device and heap. Each operation completes
    // before this synchronous Vulkan queue can issue its next operation.
    if (!g->blt.v && !create_queue(g, GPUP_COPY, &g->blt, &g->blt_node))
-      fprintf(stderr, "native-vk copy node=2\n");
+      fprintf(stderr, "native-vk copy node=%u\n",g->blt_node);
    if (g->blt.v)
       return linear_copy(g, base + from, base + to, size);
    while (size) {
@@ -534,6 +606,7 @@ int gpup_3d_sync_file(struct gpu *g) {
 // BGRA8 rectangle with nearest sampling. For solid fills upload a single
 // cache line to the context scratch space and stretch it across the target.
 int gpup_draw_rect(struct gpu *g, const struct gpup_rect *r) {
+   if (!gpup_has_lpg_shaders(g->hw)) return -1;
    uint32_t capacity = g->span - DEST;
    uint32_t sw = r->clear ? 16 : r->src_width, sh = r->clear ? 1 : r->src_height;
    uint32_t dw = r->dst_width, dh = r->dst_height;

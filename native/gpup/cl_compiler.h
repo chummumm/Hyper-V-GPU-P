@@ -33,7 +33,7 @@ static bool jit_options(const char *opts) {
    }
    return true;
 }
-static bool jit_load(struct jit_module *m,const char *path,char *log) {
+static bool jit_load(struct jit_module *m,unsigned ver,const char *path,char *log) {
    int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
    if (fd<0) return jit_error(log,"No output from Intel ocloc");
    struct stat st;
@@ -50,9 +50,9 @@ static bool jit_load(struct jit_module *m,const char *path,char *log) {
       ok=bytes==(size_t)st.st_size;
    }
    close(fd);
-   return ok ? ze_read(m,st.st_size,log) : jit_error(log,"Invalid compiler output size or read error");
+   return ok ? ze_read(m,st.st_size,ver,log) : jit_error(log,"Invalid compiler output size or read error");
 }
-static bool jit_compile(struct jit_module *m,const char *compiler,const char *target,const char *src,size_t bytes,
+static bool jit_compile(struct jit_module *m,unsigned ver,const char *compiler,const char *target,const char *src,size_t bytes,
                         const char *options,char *log) {
    const char *tmp=secure_getenv("TMPDIR"), *libs=secure_getenv("GPUP_OCLOC_LIBDIR");
    if (!tmp || !*tmp) tmp="/var/tmp";
@@ -106,7 +106,7 @@ static bool jit_compile(struct jit_module *m,const char *compiler,const char *ta
    pid_t waited;
    do waited=waitpid(pid,&status,0); while (waited<0 && errno==EINTR);
    if (waited==pid && WIFEXITED(status) && WEXITSTATUS(status)==0)
-      ok=jit_load(m,output,log);
+      ok=jit_load(m,ver,output,log);
    else if ((f=fopen(errors,"re"))) {
       size_t len=fread(log,1,JIT_LOG-1,f);
       log[len]=0;

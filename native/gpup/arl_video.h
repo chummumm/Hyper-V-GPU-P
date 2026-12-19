@@ -2,29 +2,34 @@
 #pragma once
 static Status arl_submit_decode(struct session *s, unsigned *frame_type) {
    unsigned words, type;
-   if (s->codec == AV1_CONFIG) {
+   if (s->codec == VVC_CONFIG) {
+      REQ(s->packets->decode_vvc);
+      words = s->packets->decode_vvc(s, &type);
+   } else if (s->codec == AV1_CONFIG) {
       const VADecPictureParameterBufferAV1 *p = (void *)s->b[s->par].data;
-      words = av1_decode(s, p, (void *)s->b[s->sl[0]].data);
+      words = s->packets->decode_av1(s, p, (void *)s->b[s->sl[0]].data);
       type = p->pic_info_fields.bits.frame_type & 1 ? 0 : 2;
    } else if (s->codec >= VP9_CONFIG) {
       const VADecPictureParameterBufferVP9 *p = (void *)s->b[s->par].data;
-      words = vp9_decode(s, p, (void *)s->b[s->sl[0]].data);
+      words = s->packets->decode_vp9(s, p, (void *)s->b[s->sl[0]].data);
       type = p->pic_fields.bits.frame_type && !p->pic_fields.bits.intra_only ? 0 : 2;
    } else if (s->codec == HEVC_CONFIG) {
       const VASliceParameterBufferHEVC *sl = (void *)s->b[s->sl[0]].data;
-      words = hevc_decode(s, (void *)s->b[s->par].data, sl);
+      words = s->packets->decode_hevc(s, (void *)s->b[s->par].data, sl);
       type = sl->LongSliceFlags.fields.slice_type;
       if (type < 2)
          type = 1 - type; // Convert HEVC B,P,I to the common P,B,I counters.
    } else {
       REQ(s->b[s->iq].data);
       const VASliceParameterBufferH264 *sl = (void *)s->b[s->sl[0]].data;
-      words = decode(s, (void *)s->b[s->par].data, (void *)s->b[s->iq].data, sl);
+      words = s->packets->decode_avc(s, (void *)s->b[s->par].data, (void *)s->b[s->iq].data, sl);
       type = sl->slice_type;
    }
    REQ(words && type < 3);
    if (submit_slot(&s->gpu, words, GPUP_DECODE, s->dec.offset, s->dec.count))
       return VA_STATUS_ERROR_OPERATION_FAILED;
+   if (s->codec == VVC_CONFIG)
+      vvc_commit(&s->vvc,s->target);
    *frame_type = type;
    return 0;
 }

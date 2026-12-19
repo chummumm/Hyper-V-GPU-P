@@ -20,21 +20,9 @@ cd "$1"
  -l:libva.so.2 -l:libva-drm.so.2 -lm -o check-vpp
 "${CC:-cc}" -O2 -Wall -Werror -I"$MESA/include" "$root/tests/gpup/check-vulkan12.c" \
  -l:libvulkan.so.1 -o check-vulkan12
-for test in backend nodes engines state fences identity contract; do
+for test in backend xe nodes engines state fences identity contract; do
   "${CC:-cc}" -O2 -Wall -Werror -Wno-unused-function -I"$root/native/gpup" \
     -I"$root/kernel/gpup" -isystem "${DRMINC:-/usr/include/libdrm}" -I"$DXG" \
     "$root/tests/gpup/$test.c" -o "$test"
 done
-# Same VA translation unit, compiled only into this white-box test.
-cat >recovery.ninja <<NINJA
-include build.ninja
-build recovery.o: cc $root/tests/gpup/recovery.c
-build av1-pack.o: cc $root/tests/gpup/av1-pack.c
-build avc-pack.o: cc $root/tests/gpup/avc-pack.c
-build vp9-pack.o: cc $root/tests/gpup/vp9-pack.c
-NINJA
-ninja -f recovery.ninja recovery.o av1-pack.o avc-pack.o vp9-pack.o
-"${CC:-cc}" -pthread recovery.o gfx.o -lm -o recovery
-"${CC:-cc}" -pthread av1-pack.o gfx.o -lm -o av1-pack
-"${CC:-cc}" -pthread avc-pack.o gfx.o -lm -o avc-pack
-"${CC:-cc}" -pthread vp9-pack.o gfx.o -lm -o vp9-pack
+bash "$root/tests/gpup/build-packets.sh" "$PWD"

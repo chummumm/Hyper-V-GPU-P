@@ -64,7 +64,9 @@ static AVBufferRef *take(void *opaque,size_t size) {
    unsigned w=f->width,h=f->height;
    uint32_t fmt=ten?DRM_FORMAT_P010:DRM_FORMAT_NV12;
    uint32_t fourcc=ten?VA_FOURCC_P010:VA_FOURCC_NV12;
-   uint64_t mod=linear?DRM_FORMAT_MOD_LINEAR:I915_FORMAT_MOD_4_TILED;
+   uint64_t mod=linear ? DRM_FORMAT_MOD_LINEAR :
+      gbm_device_get_format_modifier_plane_count(g,fmt,I915_FORMAT_MOD_Y_TILED)==2 ?
+      I915_FORMAT_MOD_Y_TILED : I915_FORMAT_MOD_4_TILED;
    struct gbm_bo *bo=gbm_bo_create_with_modifiers2(g,w,h,fmt,&mod,1,0);
    if (!bo) { fprintf(stderr,"GBM create failed\n"); return NULL; }
    int fd=gbm_bo_get_fd(bo),second=gbm_bo_get_fd_for_plane(bo,1);

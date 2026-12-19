@@ -1,6 +1,6 @@
 --- a/dxgkrnl.h
 +++ b/dxgkrnl.h
-@@ -402,0 +403,8 @@
+@@ -403,0 +404,8 @@
 +	/* fdinfo readers only. Submission never takes this lock. */
 +	struct mutex gpup_stats_lock;
 +	unsigned long gpup_stats_next, gpup_stats_valid;
@@ -8,7 +8,7 @@
 +		u64 ns, jobs;
 +		unsigned long last_active;
 +		bool settled;
-+	} gpup_stats[6];
++	} gpup_stats[GPUP_NODE_LIMIT];
 --- a/dxgvmbus.c
 +++ b/dxgvmbus.c
 @@ -430 +430 @@

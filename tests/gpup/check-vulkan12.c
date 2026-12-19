@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
+#include "../../kernel/gpup/intel_devices.h"
 
 #define VK(expr) do { VkResult result = (expr); if (result != VK_SUCCESS) { \
    fprintf(stderr, "%s returned %d\n", #expr, result); return 1; } } while (0)
@@ -26,7 +27,7 @@ int main(int argc, char **argv) {
    VkPhysicalDeviceProperties props;
    vkGetPhysicalDeviceProperties(pd, &props);
    REQUIRE(props.apiVersion >= VK_API_VERSION_1_2 && props.vendorID == 0x8086 &&
-           props.deviceID == 0x7d67 && strstr(props.deviceName, "GPU-P"));
+           gpup_profile_for(props.vendorID, props.deviceID) && strstr(props.deviceName, "GPU-P"));
    REQUIRE(!core13 || props.apiVersion >= VK_API_VERSION_1_3);
    VkPhysicalDeviceVulkan12Features f = {TYPE(PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)};
    VkPhysicalDeviceFeatures2 features = {TYPE(PHYSICAL_DEVICE_FEATURES_2), .pNext=&f};

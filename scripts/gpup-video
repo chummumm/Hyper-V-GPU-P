@@ -31,8 +31,9 @@ Decode writes raw NV12. Decode10 writes P010 for 10-bit input. No audio is writt
 Encode uses software input decoding and VAAPI hardware encoding. Frames use
 inter prediction with a 30-frame GOP. The first audio stream is copied when present.
 Transcode keeps decoded VAAPI frames on the GPU for the VAAPI encoder.
-Decode supports 8-bit 4:2:0 H.264, HEVC, VP9 or AV1. For 10-bit 4:2:0
-HEVC, VP9 or AV1 use decode10, or transcode to HEVC or AV1 at 10 bits.
+Decode supports 8-bit 4:2:0 H.264, HEVC, VP9, AV1 and VVC. For 10-bit 4:2:0
+HEVC, VP9, AV1 or VVC use decode10, or transcode to HEVC or AV1 at 10 bits.
+VVC requires a VVCP device and FFmpeg with vvc_vaapi decode support.
 Encode uploads 8-bit NV12. Transcode preserves the source transfer function.
 Both SDR modes need full FFmpeg 7.1 and ffprobe (GPUP_SDR_TOOLS, default /usr/bin).
 sdr converts tagged limited-range BT.2020 HLG or PQ to BT.709 H.264 using VA.
@@ -118,7 +119,7 @@ case "${1:-}" in
       cmd+=(-hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi)
     fi
     cmd+=(-i "$3" -map 0:v:0 -map '0:a:0?' -c:a copy)
-    if [[ "$1" == encode ]]; then cmd+=(-vf format=nv12,hwupload); fi
+    if [[ "$1" == encode ]]; then cmd+=(-vf "format=nv12,hwupload"); fi
     quality=(-qp 24)
     if [[ "$2" == vp9 ]]; then quality=(-global_quality 95); fi
     cmd+=(-c:v "${2}_vaapi" -low_power 1 "${quality[@]}" -bf 0 -g 30 -async_depth 2)

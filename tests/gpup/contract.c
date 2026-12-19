@@ -19,13 +19,13 @@ static void check_records(void)
    assert(gpup_engine(1, 1, &node) == 1);
    node.gpu_mmu = 0;
    assert(!gpup_engine(1, 1, &node));
-   arl_pack_context(&ctx, 1, getpid(), &hwid);
+   arl_pack_context(&ctx, GPUP_DECODE, getpid(), &hwid);
    assert(gpup_context_ok(&ctx, sizeof ctx, 1, getpid()));
    ctx.bytes[143] = 1;
    assert(!gpup_context_ok(&ctx, sizeof ctx, 1, getpid()));
-   arl_pack_header(&h, 1, 1ULL << 48, 42);
+   arl_pack_header(&h, GPUP_DECODE, 1ULL << 48, 42);
    assert(!gpup_header_ok(&h, sizeof h, 1, 4096, 8));
-   arl_pack_header(&h, 1, (1ULL << 47) + 4096, 42);
+   arl_pack_header(&h, GPUP_DECODE, (1ULL << 47) + 4096, 42);
    assert(gpup_header_ok(&h, sizeof h, 1, 4096, 8));
    assert(!gpup_header_ok(&h, sizeof h, 4, 4096, 8));
    h.bytes[183] = 1;

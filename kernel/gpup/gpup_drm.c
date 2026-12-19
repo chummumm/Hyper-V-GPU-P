@@ -215,24 +215,56 @@ out:
 }
 
 
-static void gpup_fdinfo(struct drm_printer *pr, struct drm_file *file)
+/* The suffix is the host ordinal, so even duplicate engine classes have
+ * stable names independent of which queue the client happened to use first.
+ * Keep the original names for 7D67 for existing monitors. */
+static const char *gpup_fdinfo_engine(struct dxgprocess *p, unsigned int node,
+				     char *buf, size_t len)
 {
-	static const char * const engines[] = {
+	static const char * const legacy[] = {
 		"render", "video0", "copy", "video-enhance", "video1", "compute",
 	};
+	static const u8 original[] = {
+		GPUP_NODE_RENDER, GPUP_NODE_VCS, GPUP_NODE_COPY,
+		GPUP_NODE_VECS, GPUP_NODE_VCS, GPUP_NODE_COMPUTE,
+	};
+	u8 kind = READ_ONCE(p->gpup_kinds[node]);
+	const char *name;
+
+	if (READ_ONCE(p->gpup_profile) == GPUP_ARLS &&
+	    node < ARRAY_SIZE(original) && original[node] == kind)
+		return legacy[node];
+	switch (kind) {
+	case GPUP_NODE_RENDER: name = "render"; break;
+	case GPUP_NODE_COPY: name = "copy"; break;
+	case GPUP_NODE_COMPUTE: name = "compute"; break;
+	case GPUP_NODE_VECS: name = "video-enhance"; break;
+	case GPUP_NODE_CODEC:
+	case GPUP_NODE_VCS:
+	case GPUP_NODE_ENCODE: name = "video"; break;
+	default: name = "other"; break;
+	}
+	scnprintf(buf, len, "%s-%u", name, node);
+	return buf;
+}
+
+static void gpup_fdinfo(struct drm_printer *pr, struct drm_file *file)
+{
+	char name[32];
 	struct dxgprocess *p = file->driver_priv;
 	unsigned long valid;
 	int i;
 
-	static_assert(ARRAY_SIZE(engines) == ARRAY_SIZE(p->gpup_jobs));
-	static_assert(ARRAY_SIZE(engines) == ARRAY_SIZE(p->gpup_stats));
+	static_assert(GPUP_NODE_LIMIT == ARRAY_SIZE(p->gpup_jobs));
+	static_assert(GPUP_NODE_LIMIT == ARRAY_SIZE(p->gpup_stats));
 	drm_show_memory_stats(pr, file);
 	if (!p)
 		return;
 	gpup_sample(p, file->minor->dev);
 	valid = smp_load_acquire(&p->gpup_stats_valid);
-	for_each_set_bit(i, &valid, ARRAY_SIZE(engines))
-		drm_printf(pr, "drm-engine-%s:\t%llu ns\n", engines[i],
+	for_each_set_bit(i, &valid, GPUP_NODE_LIMIT)
+		drm_printf(pr, "drm-engine-%s:\t%llu ns\n",
+			   gpup_fdinfo_engine(p, i, name, sizeof(name)),
 			   READ_ONCE(p->gpup_stats[i].ns));
 	drm_printf(pr, "gpup-bound-bytes:\t%lld\n", atomic64_read(&p->gpup_bound));
 	drm_printf(pr, "gpup-error:\t%d\n", atomic_read(&p->gpup_error));
@@ -282,7 +314,7 @@ static int gpup_info_ioctl(struct drm_device *dev, void *data, struct drm_file *
 	if (!file->driver_priv)
 		return -EACCES;
 	info->abi = GPUP_ABI;
-	info->flags = GPUP_CAP_REQUIRED;
+	info->flags = GPUP_CAP_REQUIRED | GPUP_CAP_XE_ROUTES;
 #define GPUP_BIT(name, id) | BIT_ULL(id)
 	info->operations = 0 GPUP_OPS(GPUP_BIT);
 #undef GPUP_BIT
@@ -424,7 +456,7 @@ static const struct drm_driver gpup_driver = {
 	.name = "gpup",
 	.desc = "Hyper-V GPU-P render driver",
 	.major = 0,
-	.minor = 4,
+	.minor = 5,
 };
 
 int gpup_register(struct pci_dev *pci)

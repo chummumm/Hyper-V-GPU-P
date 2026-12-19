@@ -64,7 +64,6 @@ static Status av1_enc_params(struct session *s, const VABufferID *ids, int n) {
    return 0;
 }
 
-#include "av1_batch.h"
 
 // Single tile group with a four-byte leb128 payload size, as advertised in Ext2.
 static bool av1_finish_tile(uint8_t *bytes, unsigned n, const struct av1_enc_request *r) {
@@ -233,7 +232,7 @@ static Status av1_end(V c, struct session *s) {
    if (key) e->frame=0;
    // Dword 2 of the AVP tile record is its byte count, including inserted headers.
    *((uint32_t *)(e->gpu.mem+8*UNIT)+2)=0;
-   unsigned words=av1_batch(e,input->addr,r,s->enc.tenbit);
+   unsigned words=e->packets->encode_av1(e,input->addr,r,s->enc.tenbit);
    return !words || submit_hw(&e->gpu,words) ? VA_STATUS_ERROR_OPERATION_FAILED : 0;
 }
 

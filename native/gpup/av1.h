@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-// AVP decode, GFX125. See Mesa anv_video.c and genX_cmd_video.c.
+// AVP decode. See Mesa anv_video.c and genX_cmd_video.c.
 #pragma once
 #include <intel/vulkan/av1_tables.h>
-enum { AV1_LINE = 4 * UNIT, AV1_AUX = 33 * AV1_LINE + (MAX_SURFACES + 4) * UNIT };
+enum { AV1_LINE = 4 * UNIT, AV1_LINES = 34, AV1_AUX = AV1_LINES * AV1_LINE + (MAX_SURFACES + 4) * UNIT };
 
 static void av1_entries(uint16_t *dst, const struct syntax_element_cdf_table_layout *entries,
                         unsigned count) {
@@ -33,8 +33,8 @@ static void av1_init_cdf(uintptr_t base) {
    }
 }
 
-static void av1_external_lines(struct GFX125_AVP_PIPE_BUF_ADDR_STATE *buf, uintptr_t scratch,
-                               struct GFX125_MEMORYADDRESSATTRIBUTES sys) {
+static void av1_external_lines(struct GENX(AVP_PIPE_BUF_ADDR_STATE) *buf, uintptr_t scratch,
+                               struct GENX(MEMORYADDRESSATTRIBUTES) sys) {
 #define LINE(field, num) buf->field##Address = scratch + AV1_LINE*(num); buf->field##AddressAttributes = sys
    LINE(BitstreamLineRowstoreBuffer, 0);
    LINE(BitstreamTileLineRowstoreBuffer, 1);
@@ -69,6 +69,12 @@ static void av1_external_lines(struct GFX125_AVP_PIPE_BUF_ADDR_STATE *buf, uintp
    LINE(LoopRestorationFilterTileColumnVBuffer, 30);
    LINE(DecodedFrameStatusErrorBuffer, 31);
    LINE(DecodedBlockDataStreamoutBuffer, 32);
+#if GFX_VER >= 20
+   LINE(LoopRestorationFilterTileColumnAlignmentReadWriteBuffer, 33);
+   buf->FilmGrainInjectedOutputFrameBufferAddressAttributes = sys;
+   buf->FilmGrainSampleTemplateAddressAttributes = sys;
+   buf->FilmGrainTileColumnDataReadWriteBufferAddressAttributes = sys;
+#endif
 #undef LINE
 }
 
@@ -137,7 +143,7 @@ static unsigned av1_decode(struct session *s, const VADecPictureParameterBufferA
    }
 
    uintptr_t base = (uintptr_t)s->gpu.mem, scratch = base + s->gpu.span - AV1_AUX;
-   uintptr_t cdf = scratch + 33 * AV1_LINE;
+   uintptr_t cdf = scratch + AV1_LINES * AV1_LINE;
    if (!s->gpu.done) av1_init_cdf(cdf);
    unsigned q = p->base_qindex;
    unsigned table = p->primary_ref_frame == 7 ? (q <= 20 ? 0 : q <= 60 ? 1 : q <= 120 ? 2 : 3) :
@@ -150,8 +156,8 @@ static unsigned av1_decode(struct session *s, const VADecPictureParameterBufferA
 
    uint32_t *storage = (void *)s->gpu.mem, *dw = storage;
    struct bounds bounds = {base, s->gpu.span, s->frames, 0};
-   struct GFX125_MEMORYADDRESSATTRIBUTES sys = {.MOCS = 10};
-   struct GFX125_MEMORYADDRESSATTRIBUTES tile = {.MOCS = 10, .TiledResourceMode = TRMODE_TILEF};
+   struct GENX(MEMORYADDRESSATTRIBUTES) sys = {.MOCS = MEDIA_MOCS};
+   struct GENX(MEMORYADDRESSATTRIBUTES) tile = {.MOCS = MEDIA_MOCS, .TiledResourceMode = MEDIA_TILE_MODE};
    for (unsigned i = 0; i < 2; i++)
       EMIT(MI_FORCE_WAKEUP, wake, wake.HEVCPowerWellControl = true; wake.MaskBits = 768);
    EMIT(MI_FLUSH_DW, flush, flush.VideoPipelineCacheInvalidate = 1);
@@ -184,6 +190,7 @@ static unsigned av1_decode(struct session *s, const VADecPictureParameterBufferA
         buf.AV1SegmentIDReadBufferAddressAttributes = sys;
         buf.AV1SegmentIDWriteBufferAddressAttributes = sys;
         av1_external_lines(&buf,scratch,sys);
+#if GFX_VERx10 >= 125
         buf.OriginalUncompressedPictureSourceBufferAddressAttributes = sys;
         buf.DownscaledUncompressedPictureSourceBufferAddressAttributes = sys;
         buf.TileSizeStreamoutBufferAddressAttributes = sys;
@@ -192,11 +199,15 @@ static unsigned av1_decode(struct session *s, const VADecPictureParameterBufferA
         buf.SSELineReadWriteBufferAddressAttributes = sys;
         buf.SSETileLineReadWriteBufferAddressAttributes = sys;
         buf.PostCDEFPixelsBufferAddressAttributes = sys;
+#endif
         );
    EMIT(AVP_IND_OBJ_BASE_ADDR_STATE, ind,
         ind.AVPIndirectBitstreamObjectBaseAddress = base + INPUT;
         ind.AVPIndirectBitstreamObjectAddressAttributes = sys;
-        ind.AVPIndirectCUObjectMemoryAddressAttributes = sys);
+#if GFX_VERx10 >= 125
+        ind.AVPIndirectCUObjectMemoryAddressAttributes = sys;
+#endif
+        );
    bool lossless = !q && !p->y_dc_delta_q && !p->u_dc_delta_q && !p->u_ac_delta_q &&
                    !p->v_dc_delta_q && !p->v_ac_delta_q;
    bool chroma = lr.cbframe_restoration_type || lr.crframe_restoration_type;

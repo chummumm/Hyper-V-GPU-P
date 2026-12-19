@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Uncompressed Tile4 NV12/P010 <-> linear. See IGT lib/veboxcopy_gen12.c.
+// Uncompressed Y/Tile4 NV12/P010 <-> linear. See IGT lib/veboxcopy_gen12.c.
 // Allocate both surfaces with identical pitch and luma/chroma offset.
 #pragma once
 static int convert_tiling(struct gpu *g, uintptr_t src, uintptr_t dst, unsigned w, unsigned h,
@@ -18,8 +18,11 @@ static int convert_tiling(struct gpu *g, uintptr_t src, uintptr_t dst, unsigned 
       };
       memcpy(p + 9*i, state, sizeof state);
    }
-   // MOCS 9, no compression or auxiliary addresses.
-   uint32_t convert[5] = {0x74010003u, src | 18, src >> 32, dst | 18, dst >> 32};
+   // Gen12 TileWalk + TiledSurface and Tile4 TileMode both encode as 3.
+   // No compression. Use platform blitter MOCS for Tile4, default on TGL.
+   unsigned ver = g->hw->family->verx10;
+   unsigned attr = ver == 120 ? 0 : ver == 125 ? 9 << 1 : 1 << 1;
+   uint32_t convert[5] = {0x74010003u, src | attr, src >> 32, dst | attr, dst >> 32};
    memcpy(p + 18, convert, sizeof convert);
    return run_hw(g, 23);
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // GBM media buffers only. Preserve PRIME identity across decoder, compositor
-// and compute imports. Tile4 is never exposed as a linear CPU mapping.
+// and compute imports. Tiled storage is never exposed as a linear CPU mapping.
 #include <gbm/main/gbm_backend_abi.h>
 #include <drm_fourcc.h>
 #include <linux/dma-buf.h>
@@ -22,6 +22,7 @@ struct media_device {
    struct gbm_device base;
    pthread_mutex_t lock;
    struct media_bo *head;
+   uint64_t native_modifier;
 };
 struct media_bo {
    struct gbm_bo base;
@@ -47,7 +48,7 @@ static int supported(struct gbm_device *g, uint32_t format, uint32_t usage) {
 }
 static int planes(struct gbm_device *g, uint32_t f, uint64_t mod) {
    if (rgb(f)) return mod==DRM_FORMAT_MOD_LINEAR;
-   return pixel(f) && (mod==DRM_FORMAT_MOD_LINEAR || mod==I915_FORMAT_MOD_4_TILED) ? 2 : 0;
+   return pixel(f) && (mod==DRM_FORMAT_MOD_LINEAR || mod==((struct media_device *)g)->native_modifier) ? 2 : 0;
 }
 static void drop(int fd, uint32_t handle) {
    struct drm_gem_close close_bo={.handle=handle};
@@ -142,7 +143,7 @@ static struct gbm_bo *import(struct gbm_device *g, uint32_t type, void *data, ui
        (p->num_fds==2 && (fstat(p->fds[1],&b) || a.st_dev!=b.st_dev || a.st_ino!=b.st_ino)))
       return NULL;
    if (p->modifier) {
-      if (!gpup_tile4_layout(w,h,pixel(p->format)==2,pitch,uv,a.st_size)) return NULL;
+      if (!gpup_tiled_layout(w,h,pixel(p->format)==2,pitch,uv,a.st_size)) return NULL;
    } else if (uv<h*pitch || (uint64_t)uv+pitch*(h/2)>(uint64_t)a.st_size) return NULL;
    return wrap(g,w,h,p->format,pitch,uv,p->modifier,fcntl(p->fds[0],F_DUPFD_CLOEXEC,3),a.st_size);
 }
@@ -204,7 +205,8 @@ static struct gbm_device *open_device(int fd,uint32_t version) {
       return NULL;
    struct media_device *d=calloc(1,sizeof *d);
    if (!d) return NULL;
-   if (pthread_mutex_init(&d->lock,NULL)) { free(d); return NULL; }
+   d->native_modifier = gpup_modifier_for_fd(fd);
+   if (d->native_modifier == DRM_FORMAT_MOD_INVALID || pthread_mutex_init(&d->lock,NULL)) { free(d); return NULL; }
    d->base.v0=(struct gbm_device_v0){
       .backend_version=version,.name="gpup",.fd=fd,.destroy=release,.is_format_supported=supported,
       .get_format_modifier_plane_count=planes,.bo_create=create,.bo_import=import,.bo_destroy=destroy,

@@ -11,7 +11,7 @@ enum gpup_engine {
 // Optional input to Mesa's Intel device-info initialization. Other graphics
 // implementations must not initialize Iris/ANV with a guessed PCI ID.
 struct gpup_intel_info {
-   unsigned device_id, timestamp_hz, alignment, urb_kb;
+   unsigned device_id, verx10, timestamp_hz, alignment, urb_kb;
    uint64_t gtt_size;
    unsigned slice_mask, subslice_mask, eu_count;
 };

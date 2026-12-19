@@ -13,9 +13,26 @@ bash scripts/prepare-gpup.sh "$WSL_SRC" "$tmp/module"
     -isystem "${DRMINC:-/usr/include/libdrm}" -I"$tmp/module/include/uapi/misc" \
     tests/gpup/contract.c -o "$tmp/contract"
 "$tmp/contract" --offline
+for test in backend xe; do
+    "${CC:-cc}" -O2 -Wall -Werror -Wno-unused-function -Inative/gpup -Ikernel/gpup \
+        -isystem "${DRMINC:-/usr/include/libdrm}" -I"$tmp/module/include/uapi/misc" \
+        tests/gpup/"$test".c -o "$tmp/$test"
+    "$tmp/$test"
+done
+if [[ -n ${GPUP_TEST_LIBDIR:-} ]]; then
+    dir=$(realpath -e "$GPUP_TEST_LIBDIR")
+    for alias in gpup_drv_video.so gpup_gbm.so libgallium-26.3.2.so; do
+        [[ "$dir/gpup.so" -ef "$dir/$alias" ]]
+    done
+    "${CC:-cc}" -O2 -Wall -Werror -Wno-unused-function -Inative/gpup -Ikernel/gpup \
+        -isystem "${DRMINC:-/usr/include/libdrm}" -isystem "${VA:-/usr/include}" \
+        -I"$tmp/module/include/uapi/misc" -Wl,--export-dynamic-symbol=ioctl \
+        tests/gpup/xe-icd.c -ldl -o "$tmp/xe-icd"
+    LD_LIBRARY_PATH="$dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$tmp/xe-icd"
+fi
 if [[ -n ${KERNEL_BUILD:-} ]]; then
     make -C "$KERNEL_BUILD" M="$tmp/module" modules
-    modinfo -F version "$tmp/module/gpup.ko" | grep -Fx 0.4.0
+    modinfo -F version "$tmp/module/gpup.ko" | grep -Fx 0.5.0
 fi
 if [[ -n ${MESA:-} ]]; then
     test "$(cat "$MESA/VERSION")" = 26.3.2
@@ -23,6 +40,21 @@ if [[ -n ${MESA:-} ]]; then
     for patch in iris/mesa-26.3.2.patch iris/queues.patch rusticl/va-sharing.patch; do
         patch -s --batch --fuzz=0 -d "$tmp/mesa" -p1 <"mesa/$patch"
     done
+fi
+if [[ ${GPUP_TEST_MEDIA:-0} == 1 ]]; then
+    export DXG="$tmp/module/include/uapi/misc"
+    export GPUP_TEST_ZEBINS="$tmp/compute"
+    bash scripts/build-media-objects.sh "$tmp/objects"
+    bash tests/gpup/build-packets.sh "$tmp/objects"
+    bash tests/gpup/check-jit.sh "$tmp/objects"
+    for test in avc-pack av1-pack vp9-pack xe-media xe-vvc vpp-GPUP_Y vpp-GPUP_TILE4; do
+        "$tmp/objects/$test"
+    done
+    "$tmp/objects/xe-compute" "$GPUP_TEST_ZEBINS"
+    if [[ -n ${VVC_SAMPLES:-} ]]; then
+        bash tests/gpup/replay-vvc.sh "${FFMPEG_SRC:?}" "${FFMPEG_BUILD:?}" \
+            "$tmp/objects/xe-vvc" "$VVC_SAMPLES"
+    fi
 fi
 for f in scripts/{*.sh,gpup-run,gpup-video} tests/gpup/*.sh; do bash -n "$f"; done
 echo 'gpup offline CI: PASS'

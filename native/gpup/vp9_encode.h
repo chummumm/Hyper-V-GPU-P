@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Profile 0, CQP or rate feedback. The driver emits both VP9 headers and keeps one forward reference.
 #pragma once
-#include "vp9_batch.h"
 
 static Status vp9_enc_params(struct session *s, const VABufferID *ids, int n) {
    REQ(s->enc.input && n>0);
@@ -71,7 +70,7 @@ static Status vp9_enc_end(V c, struct session *s) {
    if (dependency) return dependency;
    if (key) e->frame=0;
    *(uint32_t *)(e->gpu.mem+ENC_COUNT)=0;
-   unsigned words=vp9_batch(e,input->addr,p,ref);
+   unsigned words=e->packets->encode_vp9(e,input->addr,p,ref);
    return !words || submit_hw(&e->gpu,words) ? VA_STATUS_ERROR_OPERATION_FAILED : 0;
 }
 

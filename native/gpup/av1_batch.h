@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MIT
-// GFX125 single-tile AV1 VDEnc/AVP. Based on Mesa genX_cmd_video_enc.c, see MESA-NOTICES.txt.
+// Single-tile AV1 VDEnc/AVP. Based on Mesa genX_cmd_video_enc.c, see MESA-NOTICES.txt.
 #pragma once
-#define GFX_VERx10 125
 #include <intel/vulkan/av1_vdenc_tables.h>
-#undef GFX_VERx10
 #include "av1-state.inc"
 #include "av1_rdmult.h"
 
@@ -11,10 +9,12 @@
 // bit shares the memory attributes dword. Pack an empty address first so
 // no cache offset can be mistaken for an application GPU virtual address.
 // See Mesa ANV_AV1_ROWSTORE_* and Intel media-driver Xe_LPM_plus.
+#if GFX_VERx10 == 125
 static void av1_row_store(uint32_t *slot, unsigned line) {
    assert(!slot[0] && !slot[1] && (slot[2] & (1u<<12)) && line<=2370);
    slot[0]=line*64;
 }
+#endif
 
 static unsigned av1_batch(struct gpup_encoder *e, uintptr_t input, const struct av1_enc_request *r,
                           bool tenbit) {
@@ -33,8 +33,8 @@ static unsigned av1_batch(struct gpup_encoder *e, uintptr_t input, const struct 
    uintptr_t mb=ds8+3*e->ds8_size;
    assert(mb+cols*rows*(5*8+64*64)<=output);
    // 0 commands, 1 count, 2..5 default and 6..7 rolling CDFs, 8..11 tile data,
-   // 12..143 AVP lines, 144..207 VDEnc statistics and CU output.
-   _Static_assert(12*UNIT+33*AV1_LINE<=144*UNIT && 208*UNIT<=ENC_SOURCE, "AV1 scratch");
+   // 12..147 AVP lines, 148..167 external VDEnc rows, 168..207 statistics and CU output.
+   _Static_assert(12*UNIT+AV1_LINES*AV1_LINE<=148*UNIT && 208*UNIT<=ENC_SOURCE, "AV1 scratch");
    uintptr_t defaults=base+2*UNIT, cdf=base+6*UNIT;
    if (key) av1_init_cdf(defaults);
    unsigned idx=q<=20?0:q<=60?1:q<=120?2:3;
@@ -42,8 +42,8 @@ static unsigned av1_batch(struct gpup_encoder *e, uintptr_t input, const struct 
    assert(cols*rows*64*8<=16*UNIT);
    uint32_t *storage=(void *)g->mem, *dw=storage;
    struct bounds bounds={base,g->span,NULL,input};
-   struct GFX125_MEMORYADDRESSATTRIBUTES sys={.MOCS=10}, tile={.MOCS=10,.TiledResourceMode=TRMODE_TILEF};
-   struct GFX125_VDENC_SURFACE_CONTROL_BITS attr={.MOCS=10};
+   struct GENX(MEMORYADDRESSATTRIBUTES) sys={.MOCS = MEDIA_MOCS}, tile={.MOCS = MEDIA_MOCS,.TiledResourceMode=MEDIA_TILE_MODE};
+   struct GENX(VDENC_SURFACE_CONTROL_BITS) attr={.MOCS = MEDIA_MOCS};
    EMIT(MI_FLUSH_DW, flush, flush.VideoPipelineCacheInvalidate=1);
    EMIT(MI_FORCE_WAKEUP, wake, wake.MFXPowerWellControl=wake.HEVCPowerWellControl=1;wake.MaskBits=768);
    EMIT(VDENC_CONTROL_STATE, c, c.VdencInitialization=1);
@@ -58,7 +58,7 @@ static unsigned av1_batch(struct gpup_encoder *e, uintptr_t input, const struct 
         v.TopPrefetchEnableMode=0;
         v.SourceLumaPackedDataTLBPrefetchEnable=v.SourceChromaTLBPrefetchEnable=0;
         v.HzShift32Minus1Src=v.PrefetchOffsetforSource=0);
-   struct GFX125_VDENC_SURFACE_STATE_FIELDS surf={
+   struct GENX(VDENC_SURFACE_STATE_FIELDS) surf={
       .Width=w-1, .Height=h-1, .SurfaceFormat=tenbit?VDENC_P010:VDENC_PLANAR_420_8,
       .SurfacePitch=e->pitch-1, .TileWalk=TW_YMAJOR, .TiledSurface=true,
       .YOffsetforUCb=e->uv, .YOffsetforVCr=e->uv};
@@ -75,7 +75,9 @@ static unsigned av1_batch(struct gpup_encoder *e, uintptr_t input, const struct 
    surf.YOffsetforUCb=surf.YOffsetforVCr=e->ds_h;
    EMIT(VDENC_DS_REF_SURFACE_STATE, scaled, scaled.SurfaceState1=surf;
         surf.Width=e->ds_w/2-1; surf.SurfacePitch=e->ds8_pitch-1; scaled.SurfaceState0=surf);
+#if GFX_VERx10 == 125
    uint32_t *vdenc=dw;
+#endif
    EMIT(VDENC_PIPE_BUF_ADDR_STATE, b,
         b.OriginalUncompressedPicture.Address=input;
         b.VDEncTileRowStoreBuffer.Address=base+168*UNIT;
@@ -125,11 +127,18 @@ static unsigned av1_batch(struct gpup_encoder *e, uintptr_t input, const struct 
         b.IntraPredictionRowStoreBuffer.PictureFields=attr;
         b.ColocatedMVAVCWriteBuffer.PictureFields=attr;
         b.Additional4XDSFWDREF.PictureFields=attr;
+#if GFX_VERx10 == 125
         b.RowStoreScratchBuffer.PictureFields.CacheSelect=1;
         b.IntraPredictionRowStoreBuffer.PictureFields.CacheSelect=1;
+#else
+        b.RowStoreScratchBuffer.Address=base+148*UNIT;
+        b.IntraPredictionRowStoreBuffer.Address=base+158*UNIT;
+#endif
         );
+#if GFX_VERx10 == 125
    av1_row_store(vdenc+16,2370);
    av1_row_store(vdenc+77,384);
+#endif
    EMIT(AVP_VD_CONTROL_STATE, vd, vd.VDControlState.PipelineInitialization=1);
    EMIT(MFX_WAIT, wait, wait.MFXSyncControlFlag=1);
    EMIT(AVP_PIPE_MODE_SELECT, mode,
@@ -142,7 +151,9 @@ static unsigned av1_batch(struct gpup_encoder *e, uintptr_t input, const struct 
            ss.SurfaceID=surface_ids[i]; // Xe_LPM_plus uses P010 variant (3) for the reconstruction and references.
            ss.SurfaceFormat=tenbit?(i<2?AVP_P010:3):AVP_PLANAR_420_8;
            ss.SurfacePitchMinus1=e->pitch-1; ss.YOffsetforUCb=ss.YOffsetforVCr=e->uv);
+#if GFX_VERx10 == 125
    uint32_t *avp=dw;
+#endif
    EMIT(AVP_PIPE_BUF_ADDR_STATE, buf,
         buf.DecodedOutputFrameBufferAddress=dpb+slot*e->surface;
         buf.DecodedOutputFrameBufferAddressAttributes=tile;
@@ -176,6 +187,7 @@ static unsigned av1_batch(struct gpup_encoder *e, uintptr_t input, const struct 
         buf.TileStatisticsStreamoutBufferAddress=base+176*UNIT;
         buf.SSELineReadWriteBufferAddress=base+180*UNIT;
         buf.SSETileLineReadWriteBufferAddress=base+186*UNIT;
+#if GFX_VERx10 == 125
         buf.BitstreamLineRowstoreBufferAddress=buf.IntraPredictionLineRowstoreBufferAddress=0;
         buf.SpatialMotionVectorLineBufferAddress=buf.CDEFFilterLineBufferAddress=0;
         buf.DeblockerFilterLineYBufferAddress=buf.DeblockerFilterLineUBufferAddress=buf.DeblockerFilterLineVBufferAddress=0;
@@ -186,11 +198,13 @@ static unsigned av1_batch(struct gpup_encoder *e, uintptr_t input, const struct 
         buf.DeblockerFilterLineYBufferAddressAttributes.RowStoreScratchBufferCacheSelect=1;
         buf.DeblockerFilterLineUBufferAddressAttributes.RowStoreScratchBufferCacheSelect=1;
         buf.DeblockerFilterLineVBufferAddressAttributes.RowStoreScratchBufferCacheSelect=1;
+#endif
         buf.CUStreamoutBufferAddress=cu;
         // The input is imported, so the internal source slot is available as a
         // full-size auxiliary reconstruction target.
         buf.PostCDEFPixelsBufferAddress=base+ENC_SOURCE;
         buf.PostCDEFPixelsBufferAddressAttributes=tile);
+#if GFX_VERx10 == 125
    av1_row_store(avp+62,0);
    av1_row_store(avp+68,384);
    av1_row_store(avp+74,128);
@@ -198,6 +212,7 @@ static unsigned av1_batch(struct gpup_encoder *e, uintptr_t input, const struct 
    av1_row_store(avp+95,1344);
    av1_row_store(avp+98,1536);
    av1_row_store(avp+119,1728);
+#endif
    EMIT(AVP_IND_OBJ_BASE_ADDR_STATE, ind,
         ind.AVPIndirectBitstreamObjectBaseAddress=output;
         ind.AVPIndirectBitstreamObjectAccessUpperBound=output+ENC_OUTPUT-UNIT;
@@ -211,7 +226,9 @@ static unsigned av1_batch(struct gpup_encoder *e, uintptr_t input, const struct 
         // InitArlMediaWa inherits Wa_15013355402 from MTL. Follow
         // Av1BasicFeature::AVP_PIC_STATE for short predicted pictures.
         pic.MinFrameSizeUnits=3; pic.MinFrameSize=13*64/16;
+#if GFX_VERx10 == 125
         pic.HeaderPresentFlag=1;
+#endif
         pic.FrameType=!key; pic.IntraOnlyFlag=pic.ErrorResilientModeFlag=key;
         pic.PrimaryReferenceFrameIdx=p->primary_ref_frame;
         pic.rdmult=av1_rd_mult[tenbit][q]; pic.BaseQindex=q; pic.CurrentFrameOrderHint=p->order_hint;
@@ -242,10 +259,10 @@ static unsigned av1_batch(struct gpup_encoder *e, uintptr_t input, const struct 
    static const uint8_t tile_header[]={0x22,0x80,0x80,0x80,0};
    for (unsigned i=0;i<2;i++) {
       unsigned len=i?sizeof tile_header:r->header_len, count=(len+3)/4;
-      struct GFX125_AVP_PAK_INSERT_OBJECT pak={GFX125_AVP_PAK_INSERT_OBJECT_header};
+      struct GENX(AVP_PAK_INSERT_OBJECT) pak={GENX(AVP_PAK_INSERT_OBJECT_header)};
       pak.LastHeader=i; pak.DWordLength=count; pak.DataBitsInLastDW=(len%4?len%4:4)*8;
       assert(dw+count+2<=storage+VIDEO_WORDS);
-      GFX125_AVP_PAK_INSERT_OBJECT_pack(&bounds,dw,&pak);
+      GENX(AVP_PAK_INSERT_OBJECT_pack)(&bounds,dw,&pak);
       dw[1+count]=0;
       memcpy(dw+2,i?tile_header:r->header,len);
       dw+=count+2;

@@ -61,6 +61,8 @@ struct gpup_bind {
  * substitute for validating an operation or its hardware contract. */
 #define GPUP_CAP_GUARDED   (1U << 1)
 #define GPUP_CAP_HEALTH    (1U << 2)
+/* Automatic Xe family selection and metadata-based node routing. */
+#define GPUP_CAP_XE_ROUTES (1U << 3)
 #define GPUP_CAP_REQUIRED  (GPUP_CAP_GEM_BIND | GPUP_CAP_GUARDED | GPUP_CAP_HEALTH)
 
 struct gpup_health {

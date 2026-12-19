@@ -1,6 +1,6 @@
 # 统一原生驱动与 Mesa 26.3.2
 
-适用范围为 Debian 13 x86-64、Intel Arrow Lake-S `8086:7D67` 和本项目的 [gpup.ko](NATIVE.zh-CN.md)。本次选择 [Mesa 26.3.2 稳定版](https://docs.mesa3d.org/relnotes/26.3.2.html)。固定的是这次构建的上游源码。升级时应一起更新补丁和加载库并复测。系统的 Mesa 软件包可以继续由发行版管理。
+历史实机结果来自 Debian 13 x86-64、Intel Arrow Lake-S `8086:7D67` 和本项目的 [gpup.ko](NATIVE.zh-CN.md)。源码候选版使用[分代设备表](BACKENDS.zh-CN.md)，下文实测结果不能外推到新设备。本次选择 [Mesa 26.3.2 稳定版](https://docs.mesa3d.org/relnotes/26.3.2.html)。固定的是这次构建的上游源码。升级时应一起更新补丁和加载库并复测。系统的 Mesa 软件包可以继续由发行版管理。
 
 Iris 为 GPU-P 着色器指令在分配末尾保留额外的零页，并按映射粒度向上取整。上传器看到的可用长度保持不变。此修改针对着色器末尾的预取，不改变纹理或视频帧的有效尺寸。
 
@@ -31,7 +31,7 @@ Iris 和 ANV 用同一个 WDDM 后端把 GEM 对象绑定到指定的 GPU 虚拟
 
 - 当前 ANV 在目标核显上报告 Vulkan 1.3，提供同一渲染引擎上的两条逻辑队列，使用独立上下文。仅验证了[部分 CTS 用例](../tests/gpup/cts.txt)。具体条件见 [Mesa 补丁](../mesa/iris/mesa-26.3.2.patch)。GPU-P 没有 ANV 需要的稀疏空页映射。驱动给命令缓冲区额外分配已映射的预取空间，向应用报告的可写长度保持不变。稀疏绑定、导入用户指针和性能查询不受支持。单次分配上限 256 MiB。
 - 在 Wayland 下，Vulkan WSI 将线性 DMA-BUF 交给合成器。交换链可能包含 GPU 内部的复制。提交后同步等待限制了并行度。未验证 Vulkan 一致性、任意游戏、X11 呈现或完整桌面。
-- 接口没有提供 i915 的 HWCONFIG 表。当前仅为这款设备指定拓扑和实测可用的 192 KiB URB 预算。768 KiB 离线占位值曾引发浏览器绘制超时。关闭 CCS 压缩和辅助页表。
+- 接口没有提供 i915 的 HWCONFIG 表。源码为 `7D67` 和 `46D1` 指定拓扑，其他型号保留 Mesa 平台默认值。125 及以上目标使用 192 KiB URB 预算，只有 `7D67` 有历史实测结果。768 KiB 离线占位值曾引发浏览器绘制超时。关闭 CCS 压缩和辅助页表。
 - Iris 停用后台预编译、磁盘着色器缓存和线程化上下文。没有编译队列时忽略调整线程数的请求。文件描述符比较使用 Mesa 的 KCMP_FILE 路径，避免 Chromium 沙箱不接受的 F_DUPFD_QUERY。无需修改浏览器或关闭沙箱。
 
 ## 构建
@@ -48,7 +48,7 @@ export IGA64=/path/to/iga64 OCLOC=/path/to/ocloc
 scripts/build-gpup.sh "$PWD/gpup-build"
 ```
 
-统一入口用同一棵 Mesa 树生成媒体表和图形代码。只链接一次 GPU 驱动。输出在 `gpup-build/lib/`。其中还有匹配的 EGL、GLX、GBM、DRI 和 libdrm 加载库。构建过程不替换系统文件。
+统一入口用同一棵 Mesa 树生成媒体表和图形代码。只链接一次 GPU 驱动。设备报告工具在 `gpup-build/bin/gpup-probe`，驱动输出在 `gpup-build/lib/`。其中还有匹配的 EGL、GLX、GBM、DRI 和 libdrm 加载库。构建过程不替换系统文件。
 
 ## 部署与验证
 

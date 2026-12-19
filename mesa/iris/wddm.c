@@ -41,8 +41,8 @@ void gpup_close_device(struct gpu *g)
 static const struct gpup_route *mesa_route(struct gpu *g, enum gpup_engine purpose)
 {
    if (!g || g->failed || (purpose != GPUP_RENDER && purpose != GPUP_COPY) ||
-       gpup_route_at(g->hw, purpose, 1)) return NULL;
-   return gpup_route_at(g->hw, purpose, 0);
+       gpup_route_at(&g->routes, purpose, 1)) return NULL;
+   return gpup_route_at(&g->routes, purpose, 0);
 }
 uint32_t gpup_new_queue(struct gpu *g, enum gpup_engine purpose)
 {
@@ -122,7 +122,7 @@ int gpup_run_batch(struct gpu *g, uint32_t ctx, enum gpup_engine purpose,
    unsigned node = route->ordinal;
    uint64_t value = g->done + 1;
    struct d3dkmthandle handle = {.v = ctx};
-   int submitted = submit_batch(g, handle, node, address, bytes, value);
+   int submitted = submit_batch(g, handle, purpose, address, bytes, value);
    if (submitted < 0 ||
        !wait_for(g->fence.info.monitored_fence.fence_cpu_virtual_address, value)) {
       fprintf(stderr, "gpup batch failed node=%u bytes=%u errno=%d\n", node, bytes, errno);

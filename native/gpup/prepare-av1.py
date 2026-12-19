@@ -37,14 +37,14 @@ assert control.count('wa_549751 = 1') == 1
 control = control.replace('wa_549751 = 1', 'wa_549751 = 0')
 assert 'v[29]' in cost and 'cmd2.AV1L1RefID3' in control and 'HorizontalScaleFactorForALTREF' in size
 Path('av1-state.inc').write_text(f'''
-static void av1_costs(struct GFX125_VDENC_CMD1 *out, unsigned base_q_idx, bool is_intra) {{
+static void av1_costs(struct GENX(VDENC_CMD1) *out, unsigned base_q_idx, bool is_intra) {{
    {cost.strip()}
    memcpy(out->Values, v, sizeof v);
 }}
 
-static void av1_tuning(struct GFX125_VDENC_CMD2 *out, unsigned base_q_idx, bool is_intra,
+static void av1_tuning(struct GENX(VDENC_CMD2) *out, unsigned base_q_idx, bool is_intra,
                        unsigned previous_slot, bool golden) {{
-   struct GFX125_VDENC_CMD2 cmd2 = *out;
+   struct GENX(VDENC_CMD2) cmd2 = *out;
    const unsigned qp_prime_y_dc = base_q_idx, reference_select = 0;
    struct {{
       bool low_delay;
@@ -70,9 +70,9 @@ static void av1_tuning(struct GFX125_VDENC_CMD2 *out, unsigned base_q_idx, bool 
    *out = cmd2;
 }}
 
-static void av1_same_size_refs(struct GFX125_AVP_PIC_STATE *out,
+static void av1_same_size_refs(struct GENX(AVP_PIC_STATE) *out,
                                unsigned frame_width, unsigned frame_height) {{
-   struct GFX125_AVP_PIC_STATE pic = *out;
+   struct GENX(AVP_PIC_STATE) pic = *out;
    {size.strip()}
    *out = pic;
 }}

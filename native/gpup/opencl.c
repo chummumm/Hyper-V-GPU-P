@@ -83,7 +83,7 @@ struct _cl_kernel {
    OBJECT;
    cl_program program;
    const struct jit_kernel *jit;
-   uint8_t payload[JIT_PAYLOAD];
+   uint8_t payload[JIT_PAYLOAD+8*JIT_ARGS];
    cl_mem buffers[2];
    unsigned calls;
    uint32_t args[4];

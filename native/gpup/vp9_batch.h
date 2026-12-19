@@ -37,6 +37,20 @@ static const uint16_t vp9_ac[256] = {
       1369, 1396, 1423, 1451, 1479, 1508, 1537, 1567,
       1597, 1628, 1660, 1692, 1725, 1759, 1793, 1828,
 };
+#if GFX_VERx10 == 120
+// Gen12, single tile, TU4. See MhwVdboxVdencInterfaceG12X::
+// AddVdencCmd1Cmd and AddVdencCmd2Cmd in Intel media-driver 25.2.3.
+static const uint32_t vp9_mode_cost[2][30] = {
+   {0,0,0x1a130b04,0x3f312922,0x7164584b,0x1a130b04,0x3f312922,0x7164584b,
+    0,0,0,0,0x32000000,0x1f5e0000,0x1f5e0000,0x004b0000,
+    0x3219194b,0x4b5e0026,0x7d7d0000,0x0c0c0c0c,0x0c0c0c0c,
+    [21 ... 28]=0x10101010},
+   {0,0,0x1a130b04,0x3f312922,0x7164584b,0x1a130b04,0x3f312922,0x7164584b,
+    0x26191f,0x1e0b1e0b,0x19001e0b,0x19321f4b,0x4404001f,0x30900000,0x30900000,
+    0x00260000,0x13194b26,0x3f5e0d5e,0x4e320f00,0x0c0c0c0c,0x0c0c0c0c,
+    [21 ... 28]=0x10101010},
+};
+#else
 static const uint32_t vp9_mode_cost[2][32] = {
    {
       0x05030200,0x0b090806,0x22180e04,0x4a40362c,
@@ -59,6 +73,7 @@ static const uint32_t vp9_mode_cost[2][32] = {
       0x10101010,0x1a1a1a1a,0x00141414,0x00000000,
    },
 };
+#endif
 
 // Profile 0, one tile, no HuC probability adaptation. PAK fills in the
 // first partition size. Keep the syntax and HCP bit offsets together.
@@ -104,7 +119,7 @@ static unsigned vp9_batch(struct gpup_encoder *e, uintptr_t input, const VAEncPi
    double lambda=(key?0.31:0.33)*vp9_ac[q]/8;
    unsigned rd=fmin(65535,4*lambda*lambda+0.5),sad=4*lambda+0.5;
    EMIT(VDENC_CMD1, c, memcpy(c.Values,vp9_mode_cost[!key],sizeof c.Values);
-        c.Values[21]=rd|(sad<<16));
+        if (GFX_VERx10 >= 125) c.Values[21]=rd|(sad<<16));
    EMIT(HCP_VP9_PIC_STATE, p,
         p.FrameWidth=w-1; p.FrameHeight=h-1; p.FrameType=!key;
         p.SelectableTXMode=p.HeaderInsertionEnable=p.FrameParallelDecodingModeEnable=1;
@@ -129,9 +144,18 @@ static unsigned vp9_batch(struct gpup_encoder *e, uintptr_t input, const VAEncPi
         c.QPForSeg0=c.QPForSeg1=c.QPForSeg2=c.QPForSeg3=q;
         c.QPForSeg4=c.QPForSeg5=c.QPForSeg6=c.QPForSeg7=q;
         c.QpPrimeYAc=c.QpPrimeYDc=q; c.RdQpLambda=rd; c.SadQpLambda=sad);
+#if GFX_VERx10 == 120
+   _Static_assert(GENX(VDENC_CMD2_length)==51,"unexpected Gen12 VDEnc CMD2 layout");
+   cmd2[2]=(cmd2[2]&0x8ff00000)|0x5aff3;
+   cmd2[5]=0x80ac00; cmd2[6]=0x20080200; cmd2[7]=0x62003; cmd2[9]=0x43840000;
+   cmd2[14]|=0x1f40000; cmd2[15]=0x138807d0; cmd2[16]=0xf00ff00; cmd2[17]=0x2710;
+   cmd2[18]=0x80000; cmd2[19]=0x40; cmd2[22]=0x1f001f00; cmd2[23]=0x6a1a1f00;
+   cmd2[28]=0x7d00fa0; cmd2[29]=0x2bc0bb8; cmd2[30]=0x32003e8; cmd2[31]=0x1f4012c;
+   cmd2[32]=0x55220190; cmd2[33]=0x22552222; cmd2[34]=0x21225522;
+#else
    // Xe_LPM+ VP9 TargetUsage 4 tuning in fields not named by gen125.
    // See EncodeVp9VdencConstSettingsXe_Lpm_Plus::SetVdencCmd2Settings.
-   _Static_assert(GFX125_VDENC_CMD2_length==62,"unexpected VDEnc CMD2 layout");
+   _Static_assert(GENX(VDENC_CMD2_length)==62,"unexpected VDEnc CMD2 layout");
    cmd2[2]|=3; cmd2[5]|=key?0xc0ac00:0xf0c0ac00;
    cmd2[6]|=0x20080200; cmd2[7]|=0x84003; cmd2[8]|=0xfffdccaa; cmd2[9]|=0x63ffff;
    cmd2[14]|=0x1f40000; cmd2[15]|=0x138807d0; cmd2[16]|=0xf00ff00; cmd2[17]|=0x3e8;
@@ -139,14 +163,15 @@ static unsigned vp9_batch(struct gpup_encoder *e, uintptr_t input, const VAEncPi
    cmd2[30]|=0x32003e8; cmd2[31]|=0x1f4012c; cmd2[32]|=0x55220190;
    cmd2[33]|=0x22552222; cmd2[34]|=0x225522; cmd2[51]|=0x22223502;
    cmd2[52]|=0x72d595b; cmd2[53]|=0xff000000; cmd2[54]|=0x44000000;
+#endif
    unsigned words=(hdr.bits+31)/32;
-   struct GFX125_HCP_PAK_INSERT_OBJECT obj={GFX125_HCP_PAK_INSERT_OBJECT_header};
+   struct GENX(HCP_PAK_INSERT_OBJECT) obj={GENX(HCP_PAK_INSERT_OBJECT_header)};
    obj.DWordLength=words;
    obj.LastHeader=true;
    obj.DataBitsInLastDW=(hdr.bits-1)%32+1;
    obj.HeaderLengthExcludedFromSize=ACCUMULATE;
    assert(dw+2+words<=storage+VIDEO_WORDS);
-   GFX125_HCP_PAK_INSERT_OBJECT_pack(&bounds,dw,&obj);
+   GENX(HCP_PAK_INSERT_OBJECT_pack)(&bounds,dw,&obj);
    dw+=2;
    memcpy(dw,hdr.data,words*4);
    dw+=words;
@@ -158,6 +183,11 @@ static unsigned vp9_batch(struct gpup_encoder *e, uintptr_t input, const VAEncPi
    EMIT(VDENC_WEIGHTSOFFSETS_STATE, a,
         a.WeightsForwardReference0=a.WeightsForwardReference1=a.WeightsForwardReference2=1;
         a.HEVCVP9WeightsBackwardReference0=1);
+#if GFX_VERx10 == 120
+   EMIT(VDENC_WALKER_STATE, a,
+        a.TileWidth=w-1; a.TileHeight=h-1;
+        a.NextSliceMBLCUStartXPosition=(w+63)/64; a.NextSliceMBStartYPosition=(h+63)/64);
+#else
    EMIT(VDENC_HEVC_VP9_TILE_SLICE_STATE, t,
         t.TileWidth=w-1; t.TileHeight=h-1;
         t.StreaminOffsetEnable=t.RowStoreOffsetEnable=t.TileStreamoutOffsetEnable=t.LCUStreamOutOffsetEnable=1;
@@ -166,5 +196,6 @@ static unsigned vp9_batch(struct gpup_encoder *e, uintptr_t input, const VAEncPi
         t.TileSliceParam11=2);
    EMIT(VDENC_WALKER_STATE, a, a.FirstSuperSlice=1;
         a.NextSliceMBLCUStartXPosition=(w+63)/64; a.NextSliceMBStartYPosition=(h+63)/64);
+#endif
    return hcp_enc_finish(bounds,dw,ENC_VP9);
 }

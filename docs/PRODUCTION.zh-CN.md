@@ -1,8 +1,10 @@
 # 受控节点部署与回归
 
-适用范围为自管、可信工作负载的 Debian 13 amd64 客机，单适配器 Intel `8086:7D67`。给宿主更新安排维护窗口，在测试节点通过回归后再推广。项目不会修改 Windows 更新策略。不要将该驱动当成不可信多租户的隔离边界。当前[验收结果与缺口](VALIDATION.zh-CN.md)需随版本一起审阅。
+适用范围为自管、可信工作负载的 Debian 13 amd64 客机，每台连接一块受支持的 Intel 核显。历史实机基线为 `8086:7D67`。新平台与测试范围见[设备表](BACKENDS.zh-CN.md)。给宿主更新安排维护窗口，在测试节点通过回归后再推广。项目不会修改 Windows 更新策略。不要将该驱动当成不可信多租户的隔离边界。当前[验收结果与缺口](VALIDATION.zh-CN.md)需随版本一起审阅。
 
 ## 安装 Debian 包
+
+下面的安装命令针对 v0.9.0。当前源码打包生成 `0.10.0~xe1`，含 DKMS 0.5.0 和 `/usr/bin/gpup-probe`。新增设备需要该版本的内核及用户态，不能用历史包单独替换其中一项。测试候选包时请在下方安装命令中使用实际文件名。
 
 选择[同一发行版](https://github.com/chummumm/Hyper-V-GPU-P/releases/tag/v0.9.0)的 SHA256SUMS 和需要的 deb 文件。在专用下载目录中校验。仅安装图形和视频时只需主包。使用需要运行时编译的轻量媒体 OpenCL 时加装 compiler，使用 Rusticl 时加装 rusticl。后两者均依赖同版本主包。
 
@@ -49,8 +51,12 @@ grep . generation open_files bound_bytes bound_limit_mb total_limit_mb quota_ref
 
 ```bash
 GPUP_RUSTICL_ONLY=1 scripts/build-gpup-iris.sh "$PWD/gpup-build/objects" "$PWD/rusticl-build"
-mkdir -p "$STAGE/src"
-scripts/prepare-gpup.sh "$WSL_SRC" "$STAGE/src/gpup-0.4.0"
+mkdir -p "$STAGE/src" "$STAGE/bin"
+scripts/prepare-gpup.sh "$WSL_SRC" "$STAGE/src/gpup-0.5.0"
+install -m755 gpup-build/bin/gpup-probe "$STAGE/bin/"
+cp -a gpup-build/mesa/lib "$STAGE/"
+install -m644 rusticl-build/lib/libRusticlOpenCL.so.1 "$STAGE/"
+# 先按下表补齐许可、运行库与编译器
 scripts/package-gpup.sh "$STAGE" "$NEW_DEST"
 ```
 
@@ -59,7 +65,8 @@ scripts/package-gpup.sh "$STAGE" "$NEW_DEST"
 | STAGE 内的路径 | 输入 |
 | --- | --- |
 | lib/、licenses/ | 保留硬链接的 gpup-build/mesa/lib 及对应第三方许可 |
-| src/gpup-0.4.0/ | 已校验并应用补丁的 DKMS 源码 |
+| bin/gpup-probe | 与 lib/ 一起构建的设备查询工具 |
+| src/gpup-0.5.0/ | 已校验并应用补丁的 DKMS 源码 |
 | libRusticlOpenCL.so.1 | rusticl-build/lib 产物 |
 | runtime/、runtime-licenses/ | 按[运行库清单](../packaging/rusticl-runtime.sha256)提供文件及许可 |
 | compiler/usr/、igc-license | [媒体编译器清单](../packaging/compiler.sha256)中的 ocloc、IGC、GMM 文件、配套 SONAME 链接与许可 |
@@ -67,6 +74,8 @@ scripts/package-gpup.sh "$STAGE" "$NEW_DEST"
 ## 测试入口
 
 在独立工作目录设置私有磁盘 `TMPDIR`。CI 可运行 `WSL_SRC=/path/to/kernel tests/gpup/ci.sh`。它检查上游源码、补丁、UAPI 和本地策略。传入 `KERNEL_BUILD` 追加模块编译，传入 `MESA` 追加 Mesa 全套补丁试应用。需要 C 编译器、libdrm 开发头文件、patch，编译模块另需 Linux 构建工具。
+
+将 `GPUP_TEST_LIBDIR` 指向已构建或解包的 `gpup.so` 所在目录可校验驱动文件、VA、Vulkan、GBM 和媒体 OpenCL 的入口。该项使用真实共享库与模拟的 DRM 应答，不需要显卡。设置 `GPUP_TEST_MEDIA=1` 并提供图形构建使用的 `MESA`、`IGT`、`OCLOC`、`IGA64` 和依赖，可检查各代命令、VPP、内置计算程序和即时编译。可选的 `INTEL_MEDIA_SRC`、`FFMPEG_SRC`、`FFMPEG_BUILD`、`VVC_SAMPLES` 与 `GPUP_VVC_UHD` 用法见 [VVC 回归](VVC.zh-CN.md#离线回归)。新增平台的只读入口为 `gpup-probe --report /dev/dri/renderD128`。
 
 实机只执行受信任的源码和构建产物。按[测试构建说明](IRIS.zh-CN.md)生成 objects，安装对应版本驱动，用专用空闲客机运行。`contract` 将主动使它自己的一个文件失效，预期内核记录一次超时。并发检查只向本轮创建的子进程发送 SIGKILL。取消可选环境变量即可跳过相应项。
 

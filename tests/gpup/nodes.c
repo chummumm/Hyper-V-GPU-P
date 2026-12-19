@@ -31,7 +31,7 @@ static int check_slot(int fd, struct d3dkmthandle adapter, unsigned i) {
    if (GPUP_CALL(fd, CREATEDEVICE, &dev) < 0) return 1;
    struct arl_context data;
    uint32_t hwid = 0;
-   arl_pack_context(&data, i, getpid(), &hwid);
+   arl_pack_context(&data, i == 5 ? GPUP_COMPUTE : GPUP_RENDER, getpid(), &hwid);
    struct d3dkmt_createcontextvirtual ctx = {
       .device = dev.device, .node_ordinal = i, .priv_drv_data = (uintptr_t)&data,
       .priv_drv_data_size = sizeof data};
@@ -91,7 +91,9 @@ int main(int argc, char **argv) {
       .private_data = (uintptr_t)ids, .private_data_size = sizeof ids};
    if (GPUP_CALL(fd, QUERYADAPTERINFO, &q) < 0) return 1;
    const struct gpup_backend *hw = gpup_lookup(ids[1], ids[2]);
-   if (hw != &arl_backend) return 1;
+   if (!hw || (slots && hw->device != GPUP_VALIDATED_DEVICE)) return 1;
+   struct gpu probe = {.fd=fd, .hw=hw, .adapter=q.adapter};
+   if (discover_routes(&probe)) return 1;
    int rc = 0;
    for (unsigned i = 0; i < 15; i++) {
       struct gpup_metadata m;
@@ -104,9 +106,9 @@ int main(int argc, char **argv) {
       for (unsigned j = 0; j < 32 && m.name[j]; j++)
          putchar(m.name[j] >= 32 && m.name[j] < 127 ? m.name[j] : '?');
       printf(" gpu_mmu=%u io_mmu=%u flags=%x", m.gpu_mmu, m.io_mmu, m.flags);
-      for (unsigned j=0; signals && j<hw->route_count; j++) {
-         const struct gpup_route *r = &hw->routes[j];
-         if (r != gpup_route_at(hw, r->purpose, 0) || !gpup_matches(r, &m)) continue;
+      for (unsigned j=0; signals && j<probe.routes.count; j++) {
+         const struct gpup_route *r = &probe.routes.routes[j];
+         if (r != gpup_route_at(&probe.routes, r->purpose, 0) || !gpup_matches(r, &m)) continue;
          int test = signal_node(fd, r);
          printf(" signals=%s", test ? "failed" : "8/8");
          if (test) rc = 1;

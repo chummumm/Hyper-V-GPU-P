@@ -1,6 +1,8 @@
 # Hyper-V GPU-P
 
-This experimental Linux guest driver targets a Hyper-V GPU partition on an Intel Arrow Lake-S iGPU (`8086:7D67`). Testing used a Windows 11 host and Debian 13 amd64 guests.
+This experimental Linux guest driver uses one Intel GPU partition per Hyper-V guest. The hardware baseline for v0.9.0 was an Arrow Lake-S iGPU (`8086:7D67`) on Windows 11 with Debian 13 amd64 guests.
+
+The `0.10.0~xe1` source candidate pairs DKMS 0.5.0 with one unified library. It automatically selects among 106 PCI IDs from Xe-LP (including Alder Lake-N) through Xe3P. Run `gpup-probe --list` for the offline catalog or `gpup-probe --report /dev/dri/renderD128` for detected routes. The new paths have only been tested offline. [VVC Main 10](VVC.zh-CN.md) decode targets 29 Lunar Lake, Panther Lake and Nova Lake IDs, subject to an available decode engine and a VA-API capable VVC client. Wildcat Lake, Arrow Lake and Alder Lake-N do not expose VVC. No VVC encoder is advertised.
 
 [Download](https://github.com/chummumm/Hyper-V-GPU-P/releases/latest) · [Installation and kernel source](NATIVE.zh-CN.md) · [Mesa build and application setup](IRIS.zh-CN.md) · [Validation matrix](VALIDATION.zh-CN.md)
 
@@ -13,7 +15,7 @@ Install the Debian package with matching kernel headers. Use `gpup-run` for per-
 
 [Monitoring](MONITORING.zh-CN.md) uses the stock htop 3.4.1 GPU columns and the procps top inspect menu. Per-client engine times come from WDDM process-node statistics on fdinfo reads. They may sum to more than 100% when engines overlap. The separate gpup-top command has been retired.
 
-Version v0.9.0 supports one Intel `8086:7D67` adapter. Upgrade the module to DKMS 0.4.0 and replace `gpup.so` and all its hard links together, including the optional Plex alias. Stage files and rename them into place. Existing processes keep their old mappings. Wait for the module to become idle before reloading it. Verify the loaded version in `/sys/module/gpup/version`. See the [backend guide in Chinese](BACKENDS.zh-CN.md).
+When installing the v0.9.0 release for `8086:7D67`, use DKMS 0.4.0. For all versions replace `gpup.so` and all its hard links together, including the optional Plex alias. Stage files and rename them into place. Existing processes keep their old mappings. Wait for the module to become idle before reloading it. Verify the loaded version in `/sys/module/gpup/version`. See the [backend guide in Chinese](BACKENDS.zh-CN.md).
 
 GPU queues can wait for the exact producer fence of a private resident surface. Each processing context can have two jobs in flight. Old modules without the required capabilities fail initialization. On a rejected GPU wait with a healthy device, the driver uses CPU synchronization. Reading results, reusing storage and handling external images can still block.
 

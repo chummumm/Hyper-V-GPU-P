@@ -54,14 +54,15 @@ static cl_int jit_grid(const struct jit_kernel *j,struct jit_grid *g,unsigned di
    return items>32*j->simd ? CL_INVALID_WORK_GROUP_SIZE : CL_SUCCESS;
 }
 
-static void jit_surface(uint8_t *state,const struct media_image *img) {
+static void jit_surface(uint8_t *state,const struct media_image *img,unsigned ver) {
    bool wide=(img->pixel>>img->plane)==2;
-   // Xe-HPG 2D Tile4, R8/R16 or RG8/RG16 UNORM. Plane offsets are bytes.
+   // TileMode 3 means Y on Xe-LP and Tile4 on later graphics IP.
+   // External media retains the original LPG policy. Xe2+ uses MOCS 1.
    unsigned format=wide?(img->plane?0xcc:0x10a):(img->plane?0x106:0x140);
    uintptr_t addr=img->allocation->frame.addr+img->start;
    uint32_t surface[16]={
       [0]=(1u<<29)|(format<<18)|(1u<<16)|(1u<<14)|(3u<<12),
-      [1]=0x06000000,[2]=(img->width-1)|((img->height-1)<<16),[3]=img->pitch-1,
+      [1]=(ver>=200?2u:6u)<<24,[2]=(img->width-1)|((img->height-1)<<16),[3]=img->pitch-1,
       [7]=(4u<<25)|((img->plane?5u:0u)<<22)|(1u<<16),
       [8]=addr,[9]=addr>>32
    };
@@ -72,14 +73,26 @@ static cl_int jit_run(cl_command_queue q,cl_kernel k,unsigned dims,const struct 
    struct gpu *gpu=&q->ctx->gpu;
    if (gpu->failed || gpu->pending) return CL_OUT_OF_RESOURCES;
    if (k->set!=(1u<<j->nargs)-1) return CL_INVALID_KERNEL_ARGS;
-   uint8_t data[JIT_PAYLOAD];
+   unsigned ver=gpu->hw->family->verx10;
+   uint8_t data[sizeof k->payload];
    memcpy(data,k->payload,sizeof data);
+   if (j->sampler) {
+      // One unnormalized nearest clamp-to-edge sampler at DYN. On Xe-LP
+      // the descriptor points there directly with no payload argument.
+      const uint32_t sampler[4]={0,0,0,(1u<<10)|(2u<<6)|(2u<<3)|2u};
+      memcpy(gpu->mem+DYN,sampler,sizeof sampler);
+   }
+   if (j->binding_count) memset(gpu->mem+SURF,0,j->binding_count*4);
    const struct media_image *images[2]={0};
    unsigned planes[2]={0};
    for (unsigned n=0;n<j->count;n++) {
       const struct jit_field *f=j->field+n;
       void *out=data+f->offset;
       switch (f->kind) {
+      case JIT_INDIRECT: case JIT_SCRATCH:
+         // Filled by the Xe3P walker. Spilling kernels are rejected.
+         memset(out,0,8);
+         break;
       case JIT_VALUE: break;
       case JIT_OFFSET: memcpy(out,g->offset,12); break;
       case JIT_LOCAL: memcpy(out,g->local,12); break;
@@ -95,10 +108,8 @@ static cl_int jit_run(cl_command_queue q,cl_kernel k,unsigned dims,const struct 
          break;
       }
       case JIT_SAMPLER: {
-         // One unnormalized, nearest, clamp-to-edge inline sampler at DYN.
-         const uint32_t sampler[4]={0,0,0,(1u<<10)|(2u<<6)|(2u<<3)|2u};
-         memcpy(gpu->mem+DYN,sampler,sizeof sampler);
-         memset(out,0,8);
+         uint64_t sampler=ver>=350?(uintptr_t)(gpu->mem+DYN):0;
+         memcpy(out,&sampler,8);
          break;
       }
       case JIT_POINTER:
@@ -122,8 +133,15 @@ static cl_int jit_run(cl_command_queue q,cl_kernel k,unsigned dims,const struct 
          if (!img->plane) images[dst]=img;
          else if (!images[dst]) images[dst]=img;
          uint64_t offset=256+64*f->index;
-         jit_surface(gpu->mem+SURF+offset,img);
-         memcpy(out,&offset,8);
+         uint8_t *state=gpu->mem+SURF+offset;
+         jit_surface(state,img,ver);
+         if (f->stateful) {
+            uint32_t slot=j->bti[f->index]-1;
+            ((uint32_t *)(gpu->mem+SURF))[slot]=(uint32_t)offset;
+         } else {
+            if (ver>=350) offset=(uintptr_t)state;
+            memcpy(out,&offset,8);
+         }
          break;
       }
       }
@@ -139,10 +157,16 @@ static cl_int jit_run(cl_command_queue q,cl_kernel k,unsigned dims,const struct 
    // on reuse. Inline bytes occupy the first GRF, the rest is 64B aligned.
    memcpy(gpu->mem+KERNEL,j->isa,j->length);
    memset(gpu->mem+KERNEL+j->length,0,4096);
-   unsigned indirect=j->payload>32 ? ((j->payload-32+63)&~63u) : 64;
-   memset(gpu->mem+PARAM,0,indirect);
-   if (j->payload>32) memcpy(gpu->mem+PARAM,data+32,j->payload-32);
-   if (compute_walk(gpu,data,indirect,g->groups,g->local,j->simd,j->local_ids,j->sampler,j->slm,j->barriers))
+   gpup_walk_fn walk=gpup_walker(gpu->hw->family->verx10);
+   struct gpup_dispatch dispatch={
+      .mem=gpu->mem, .span=gpu->span, .payload=data, .bytes=j->payload,
+      .simd=j->simd, .grfs=j->grfs, .slm=j->slm, .barriers=j->barriers,
+      .id_bytes=j->id_bytes, .sampler=j->sampler, .bindings=j->binding_count,
+   };
+   memcpy(dispatch.local,g->local,sizeof dispatch.local);
+   memcpy(dispatch.groups,g->groups,sizeof dispatch.groups);
+   unsigned words=walk?walk(&dispatch):0;
+   if (!words || run_hw(gpu,words))
       return CL_OUT_OF_RESOURCES;
    if (a && gpup_va_compute(q->ctx->display,a->id,a->allocation->frame.prime,
                             b->id,b->allocation->frame.prime,true)) return CL_OUT_OF_RESOURCES;

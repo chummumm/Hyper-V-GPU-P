@@ -11,8 +11,8 @@ static unsigned hcp_setup(struct session *s, const uint8_t *ids, unsigned refs,
 
    uint32_t *storage = (void *)decode_batch(s), *dw = storage;
    struct bounds bounds = {base, (s->gpu.span - s->dec.offset), s->frames, 0};
-   struct GFX125_MEMORYADDRESSATTRIBUTES sys = {.MOCS = 5 << 1};
-   struct GFX125_MEMORYADDRESSATTRIBUTES tile = {.MOCS = 5 << 1, .TiledResourceMode = TRMODE_TILEF};
+   struct GENX(MEMORYADDRESSATTRIBUTES) sys = {.MOCS = MEDIA_MOCS};
+   struct GENX(MEMORYADDRESSATTRIBUTES) tile = {.MOCS = MEDIA_MOCS, .TiledResourceMode = MEDIA_TILE_MODE};
    EMIT(MI_FLUSH_DW, flush, flush.VideoPipelineCacheInvalidate = 1);
    EMIT(MI_FORCE_WAKEUP, power, power.HEVCPowerWellControl = 1; power.MaskBits = 768);
    EMIT(VD_CONTROL_STATE, cs, cs.PipelineInitialization = true);

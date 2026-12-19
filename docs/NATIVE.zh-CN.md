@@ -1,5 +1,7 @@
 # 安装与内核构建
 
+下文安装示例对应 v0.9.0 发行包。当前源码的 DKMS 版本为 0.5.0，新增平台请使用[源码构建](#构建)及[同版打包说明](PRODUCTION.zh-CN.md#构建与打包)。支持列表和实测范围见[设备表](BACKENDS.zh-CN.md)。
+
 ## 安装发行包
 
 推荐使用[Debian 包与独立加载配置](PRODUCTION.zh-CN.md)。以下为 tar.xz 手动安装方式，两种方式择一。
@@ -68,14 +70,16 @@ cat /sys/module/gpup/version  # 应为 0.4.0
 ```bash
 export WSL_SRC=/path/to/WSL2-Linux-Kernel
 export BUILD="$PWD/build"
-scripts/prepare-gpup.sh "$WSL_SRC" "$BUILD/gpup-0.4.0"
-make -C "/lib/modules/$(uname -r)/build" M="$BUILD/gpup-0.4.0" modules
-modinfo "$BUILD/gpup-0.4.0/gpup.ko"
+scripts/prepare-gpup.sh "$WSL_SRC" "$BUILD/gpup-0.5.0"
+make -C "/lib/modules/$(uname -r)/build" M="$BUILD/gpup-0.5.0" modules
+modinfo "$BUILD/gpup-0.5.0/gpup.ko"
 ```
 
 用户态使用[统一构建入口](IRIS.zh-CN.md#构建)。构建需要 GCC 14 或兼容工具链、Ninja、Python 3、Mesa 生成工具所需的 Python 包、libdrm 与 libva 2.22 头文件。准备 [Mesa 和 IGT 2.0](../NOTICE.md) 源码以及 Intel IGC 2.43.9 中的 `iga64`。另需 [Intel ocloc 26.44.40734.8](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8) 和 IGC 2.43.9+23453 的 OpenCL 编译库。构建时组装像素着色器并编译计算程序。离线生成脚本校验整个计算内核的指令摘要，工具版本不匹配时停止构建。内置操作运行时无需组装器或编译器。应用提交的 OpenCL C 程序另需下文的运行时编译环境。IGT 使用 [Debian 上游归档](https://deb.debian.org/debian/pool/main/i/intel-gpu-tools/intel-gpu-tools_2.0.orig.tar.xz)，SHA-256 为 `ab060a2652509e3bbaeb19d8b227c3b063074c9a905a37508830360435d2bb8f`。状态生成脚本依赖该版本的函数布局。
 
 ## 节点与并行
+
+以下编号仅适用于 `7D67` 的历史测试环境。当前源码按设备返回的引擎类型选择路由，实际结果用 `gpup-probe --report` 查看。
 
 `renderD128` 是应用打开的设备。Windows WDDM 通过 GPU-P 提供内部的引擎编号。驱动在创建上下文时选择编号，同一设备可以拥有多个队列。测试平台的适配器统计返回 15 个编号。按 [Windows SDK 的 d3dkmdt.h](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/shared/d3dkmdt.h) 对 `D3DKMT_NODEMETADATA` 逐字节打包，含两个布尔字段共 78 字节。按普通 C 结构对齐成 80 字节会导致这台设备拒绝查询。
 
@@ -134,6 +138,10 @@ bash scripts/build-gpup-compat.sh "$PWD/gpup-compat"
 ```
 
 测试将两份接口库和名为 `gpup_drv_video.so` 的原生驱动放入同一管理员控制、服务只读的独立目录。仅在该服务中把此目录放到原有库路径之前，并设置上述开关。禁止用这些 musl 库覆盖发行版或应用内置文件。服务原有的库搜索目录仍需保留。
+
+## H.266 / VVC 硬解
+
+源码提供单层 Main 10 的 8/10 位 4:2:0 解码命令，支持范围、客户端要求和逐帧校验见 [VVC 指南](VVC.zh-CN.md)。当前不提供 H.266 硬编码。
 
 ## HEVC 硬编码与回读
 

@@ -1,11 +1,14 @@
 --- a/dxgkrnl.h
 +++ b/dxgkrnl.h
-@@ -402,0 +403,4 @@
-+	atomic64_t gpup_bound, gpup_submits, gpup_rejected, gpup_jobs[6];
+@@ -22,0 +23 @@
++#include "intel_devices.h"
+@@ -402,0 +404,5 @@
++	u8 gpup_kinds[GPUP_NODE_LIMIT];
++	atomic64_t gpup_bound, gpup_submits, gpup_rejected, gpup_jobs[GPUP_NODE_LIMIT];
 +	atomic_t gpup_error;
 +	u64 gpup_epoch, gpup_cookie, gpup_kmd;
 +	u32 gpup_wddm, gpup_profile;
-@@ -436,0 +441,7 @@
+@@ -436,0 +443,7 @@
 +int gpup_charge(struct dxgallocation *a, u64 bytes);
 +void gpup_uncharge(struct dxgallocation *a);
 +extern atomic64_t gpup_host_reads;
@@ -23,8 +26,8 @@
 +	struct mutex gpup_probe_lock;
 +	u64 gpup_probe_epoch;
 +	unsigned long gpup_valid;
-+	u8 gpup_info[18][78]; /* 15 engine descriptors, ID, KMD, WDDM */
-+	int gpup_optional[2];
++	u8 gpup_info[GPUP_NODE_LIMIT + 3][78]; /* nodes, ID, KMD, WDDM */
++	int gpup_optional[GPUP_NODE_LIMIT + 3];
 @@ -594,0 +616 @@
 +	u32 gpup_node, gpup_engine;
 @@ -746,0 +769 @@
@@ -159,7 +162,7 @@
 -	}
 +	memcpy(kernel, private_data, args->private_data_size);
 +	ret = 0;
-@@ -4324,0 +4329,110 @@
+@@ -4324,0 +4329,115 @@
 +}
 +
 +/* Immutable queries only. One adapter-local snapshot per generation.
@@ -174,14 +177,14 @@
 +
 +	if (type == 25 && size == 78) {
 +		memcpy(&slot, data, sizeof(slot));
-+		if (slot >= 15)
++		if (slot >= GPUP_NODE_LIMIT)
 +			return -EOPNOTSUPP;
 +	} else if (type == 31 && size == 28)
-+		slot = 15;
++		slot = GPUP_NODE_LIMIT;
 +	else if (type == 49 && size == 8)
-+		slot = 16;
++		slot = GPUP_NODE_LIMIT + 1;
 +	else if (type == 13 && size == 4)
-+		slot = 17;
++		slot = GPUP_NODE_LIMIT + 2;
 +	else
 +		return -EOPNOTSUPP;
 +	if (mutex_lock_killable(&a->gpup_probe_lock))
@@ -202,16 +205,16 @@
 +			memcpy(buf, &slot, sizeof(slot));
 +		atomic64_inc(&gpup_host_reads);
 +		ret = gpup_query(p, a, &q, &miss, buf);
-+		if (slot >= 16 && (ret == -EINVAL || ret == -EOPNOTSUPP || ret == -ENOENT))
-+			a->gpup_optional[slot - 16] = ret;
++		if (slot != GPUP_NODE_LIMIT && (ret == -EINVAL || ret == -EOPNOTSUPP || ret == -ENOENT))
++			a->gpup_optional[slot] = ret;
 +		else if (ret)
 +			goto out;
-+		else if (slot >= 16)
-+			a->gpup_optional[slot - 16] = 0;
++		else if (slot != GPUP_NODE_LIMIT)
++			a->gpup_optional[slot] = 0;
 +		a->gpup_valid |= BIT(slot);
 +	}
-+	if (slot >= 16)
-+		ret = a->gpup_optional[slot - 16];
++	if (slot != GPUP_NODE_LIMIT)
++		ret = a->gpup_optional[slot];
 +	memcpy(data, a->gpup_info[slot], size);
 +out:
 +	mutex_unlock(&a->gpup_probe_lock);
@@ -264,12 +267,17 @@
 +	struct gpup_node_info info = { .ordinal = node };
 +	int ret;
 +
-+	if (node >= 6)
++	if (node >= GPUP_NODE_LIMIT)
 +		return -EOPNOTSUPP;
 +	ret = gpup_read(p, a, 25, &info, sizeof(info));
 +	if (ret)
 +		return ret;
-+	return gpup_engine(READ_ONCE(p->gpup_profile), node, &info) ?: -EOPNOTSUPP;
++	ret = gpup_engine(READ_ONCE(p->gpup_profile), node, &info);
++	if (!ret)
++		return -EOPNOTSUPP;
++	WRITE_ONCE(p->gpup_kinds[node],
++		   gpup_classify_node(node, info.engine, info.name, info.gpu_mmu));
++	return ret;
 --- a/dxgvmbus.h
 +++ b/dxgvmbus.h
 @@ -336 +336 @@
@@ -332,7 +340,7 @@
 +	unregister_pm_notifier(&gpup_pm);
 @@ -943 +990 @@
 -MODULE_VERSION("0.2.0");
-+MODULE_VERSION("0.4.0");
++MODULE_VERSION("0.5.0");
 --- a/dxgadapter.c
 +++ b/dxgadapter.c
 @@ -941,0 +942 @@

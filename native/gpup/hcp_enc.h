@@ -21,8 +21,8 @@ static uint32_t *hcp_enc_begin(struct gpup_encoder *e, uintptr_t input, unsigned
    assert(mb+((w+63)/64)*((h+63)/64+1)*(5*8+64*64)<=output);
    uint32_t *storage=(void *)enc_batch_mem(e), *dw=storage;
    struct bounds bounds=enc_bounds(e,input);
-   struct GFX125_MEMORYADDRESSATTRIBUTES sys={.MOCS=10}, tile={.MOCS=10,.TiledResourceMode=TRMODE_TILEF};
-   struct GFX125_VDENC_SURFACE_CONTROL_BITS attr={.MOCS=10};
+   struct GENX(MEMORYADDRESSATTRIBUTES) sys={.MOCS = MEDIA_MOCS}, tile={.MOCS = MEDIA_MOCS,.TiledResourceMode=MEDIA_TILE_MODE};
+   struct GENX(VDENC_SURFACE_CONTROL_BITS) attr={.MOCS = MEDIA_MOCS};
    EMIT(MI_FLUSH_DW, flush, flush.VideoPipelineCacheInvalidate=1);
    EMIT(MI_FORCE_WAKEUP, p, p.MFXPowerWellControl=p.HEVCPowerWellControl=1; p.MaskBits=768);
    EMIT(VDENC_CONTROL_STATE, c, c.VdencInitialization=1);
@@ -132,7 +132,7 @@ static uint32_t *hcp_enc_begin(struct gpup_encoder *e, uintptr_t input, unsigned
         v.NumberofVerticalRequests=11; v.NumberofHorizontalRequests=2;
         v.SourceLumaPackedDataTLBPrefetchEnable=v.SourceChromaTLBPrefetchEnable=1;
         v.HzShift32Minus1Src=3; v.PrefetchOffsetforSource=4);
-   struct GFX125_VDENC_SURFACE_STATE_FIELDS surf={
+   struct GENX(VDENC_SURFACE_STATE_FIELDS) surf={
       .Width=w-1, .Height=h-1, .SurfaceFormat=depth?VDENC_P010:VDENC_PLANAR_420_8,
       .SurfacePitch=e->pitch-1, .TileWalk=TW_YMAJOR, .TiledSurface=true,
       .YOffsetforUCb=e->uv, .YOffsetforVCr=e->uv};
@@ -157,18 +157,24 @@ static uint32_t *hcp_enc_begin(struct gpup_encoder *e, uintptr_t input, unsigned
         b.RowStoreScratchBuffer.Address=base+24*UNIT;
         b.VDEncTileRowStoreBuffer.Address=base+26*UNIT;
         b.VDEncCumulativeCUCountStreamOutSurface.Address=base+28*UNIT;
+#if GFX_VERx10 >= 125
         b.IntraPredictionRowStoreBuffer.Address=base+30*UNIT;
+#endif
         b.VDEncStatisticsStreamOut.Address=base+32*UNIT;
         b.VDEncLCUPAK_OBJ_CMDBuffer.Address=mb;
         b.ScaledReferenceSurface8X.Address=ds8+slot*e->ds8_size;
         b.ScaledReferenceSurface4X.Address=ds+slot*e->ds_size;
         b.FWDREF0.Address=b.FWDREF1.Address=b.FWDREF2.Address=b.BWDREF0.Address=dpb+(!slot)*e->surface;
-        b.DSFWDREF0.Address=b.DSFWDREF1.Address=b.DSBWDREF0.Address=ds8+(!slot)*e->ds8_size;
-        b.DSFWDREF04X.Address=b.DSFWDREF14X.Address=b.DSBWDREF04X.Address=ds+(!slot)*e->ds_size;
+        b.DSFWDREF0.Address=b.DSFWDREF1.Address=ds8+(!slot)*e->ds8_size;
+        b.DSFWDREF04X.Address=b.DSFWDREF14X.Address=ds+(!slot)*e->ds_size;
         b.ColocatedMVReadBuffer.Address=mv+(!slot)*e->mv_size;
         b.DSFWDREF0.PictureFields=attr;
         b.DSFWDREF1.PictureFields=attr;
+#if GFX_VERx10 >= 125
+        b.DSBWDREF0.Address=b.DSFWDREF0.Address;
+        b.DSBWDREF04X.Address=b.DSFWDREF04X.Address;
         b.DSBWDREF0.PictureFields=attr;
+#endif
         b.OriginalUncompressedPicture.PictureFields=attr;
         b.StreamInDataPicture.PictureFields=attr;
         b.RowStoreScratchBuffer.PictureFields=attr;
@@ -180,7 +186,9 @@ static uint32_t *hcp_enc_begin(struct gpup_encoder *e, uintptr_t input, unsigned
         b.VDEncStatisticsStreamOut.PictureFields=attr;
         b.DSFWDREF04X.PictureFields=attr;
         b.DSFWDREF14X.PictureFields=attr;
+#if GFX_VERx10 >= 125
         b.DSBWDREF04X.PictureFields=attr;
+#endif
         b.VDEncLCUPAK_OBJ_CMDBuffer.PictureFields=attr;
         b.ScaledReferenceSurface8X.PictureFields=attr;
         b.ScaledReferenceSurface4X.PictureFields=attr;
@@ -189,9 +197,13 @@ static uint32_t *hcp_enc_begin(struct gpup_encoder *e, uintptr_t input, unsigned
         b.VDEncTileRowStoreBuffer.PictureFields=attr;
         b.VDEncCumulativeCUCountStreamOutSurface.PictureFields=attr;
         b.VDEncPaletteModeStreamOutSurface.PictureFields=attr;
+#if GFX_VERx10 >= 125
         b.IntraPredictionRowStoreBuffer.PictureFields=attr;
         b.ColocatedMVAVCWriteBuffer.PictureFields=attr;
         b.Additional4XDSFWDREF.PictureFields=attr;
+#else
+        b.VDEncCURecordStreamOutBuffer.PictureFields=attr;
+#endif
         );
 
    return dw;

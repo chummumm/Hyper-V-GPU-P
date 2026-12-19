@@ -1,182 +1,27 @@
 // SPDX-License-Identifier: MIT
-// Progressive VA decoding, optional 3D video processing and AVC/HEVC/AV1/VP9 encoding.
-#include <va/va_backend.h>
-#include <va/va_backend_vpp.h>
-#include "video_scale.h"
-#include "render.h"
-#include <va/va_drmcommon.h>
-#include <pthread.h>
-#include <stdatomic.h>
-#include "device.h"
-#include "shared.h"
-static unsigned align_to(unsigned a, unsigned b) { return (a + b - 1) & ~(b - 1); }
-#include "readback.h"
-#include <drm_fourcc.h>
+#include "va_session.h"
 #include "stubs.h"
-typedef VADriverContextP V;
-typedef VAStatus Status;
-#define REQ(ok)                                                                                         \
-   do {                                                                                                 \
-      if (!(ok)) {                                                                                      \
-         fprintf(stderr, "native-video invalid %s %d\n", __func__, __LINE__);                           \
-         return VA_STATUS_ERROR_INVALID_PARAMETER;                                                      \
-      }                                                                                                 \
-   } while (0)
-struct buffer {
-   uint8_t *data;
-   unsigned bytes;
-   VABufferType type;
-   VAStatus error;
-};
-// One decode pool, up to three simultaneous video processing outputs
-// (tone map, resize, blend), encoder reconstructions and a BGRA input.
-// These are handles only. Image storage is allocated on first use.
-enum { SCALE_CTX = 3, VPP_COUNT = 3, YUV_SLOTS = MAX_SURFACES * (VPP_COUNT + 2),
-       VA_SLOTS = YUV_SLOTS + MAX_SURFACES, SLOTS = 64, DOWNLOADS = 16, MAX_SLICES = 16 };
-// Some muxers need both AVC parameter sets before the first packet.
-// Store the client's Annex B sequence separately from the raw VDEnc output.
-struct avc_request {
-   uint8_t prefix[4096];
-   unsigned len, pending, frame_bits, poc_bits, base_qp;
-   bool deblock;
-};
-struct hevc_request {
-   VAEncSequenceParameterBufferHEVC seq;
-   VAEncPictureParameterBufferHEVC pic;
-   VAEncSliceParameterBufferHEVC slice;
-   VAEncPackedHeaderParameterBuffer pending;
-   unsigned prefix_len, slice_bits;
-   uint8_t prefix[4096], header[512];
-};
-struct av1_enc_request {
-   VASurfaceID older;
-   unsigned seg_map_size;
-   VAEncSequenceParameterBufferAV1 seq;
-   VAEncPictureParameterBufferAV1 pic;
-   VAEncTileGroupBufferAV1 slice;
-   VAEncPackedHeaderParameterBuffer pending;
-   unsigned prefix_len, header_len;
-   uint8_t prefix[4096], header[512];
-};
-#include "frame_rate.h"
-enum { CONFIG_SLOTS = 64, CONFIG_ATTRIBUTES = 12 };
-struct active_config {
-   VAConfigID kind;
-   VAProfile profile;
-   VAEntrypoint entry;
-   VAConfigAttrib attrs[CONFIG_ATTRIBUTES];
-   int count;
-};
-struct session {
-   const struct video_ops *video;
-   struct device_group group;
-   struct device_group *shared;
-   struct active_config configs[CONFIG_SLOTS];
-   struct gpu gpu;
-   struct gpup_frame frames[VA_SLOTS + 1];
-   struct video_view views[VA_SLOTS + 1];
-   struct scale_ctx {
-      struct gpu *hw;
-      VASurfaceID input, target, layer;
-      struct scale_job {
-         VASurfaceID src, dst;
-         uint64_t caption_serial;
-         float alpha;
-         bool premultiplied, linked;
-      } jobs[2];
-      unsigned head, count;
-      struct video_view src, dst;
-      struct caption overlay;
-      unsigned blends;
-      struct video_plan plan;
-   } vpp[VPP_COUNT];
-   struct caption captions[VA_SLOTS + 1];
-   uint64_t serial;
-   unsigned scaled[VA_SLOTS + 1];
-   unsigned width, height, pitch, uv, surface, stride, target;
-   bool explicit_layout[YUV_SLOTS + 1], exported[YUV_SLOTS + 1];
-   bool write_pool[YUV_SLOTS + 1];
-   bool used[VA_SLOTS + 1], valid[VA_SLOTS + 1], sdr[VA_SLOTS + 1];
-   struct buffer b[SLOTS];
-   pthread_mutex_t lock;
-   unsigned par, iq, ns, nd, sl[MAX_SLICES], input[MAX_SLICES], slices;
-   bool ready, tenbit;
-   unsigned codec, frame_width, frame_height;
-   struct {
-      struct decode_job { VASurfaceID output; uint32_t reads; } jobs[4];
-      unsigned head, count, depth, offset;
-      uint32_t reads;
-   } dec;
-   unsigned decode_peak, decode_busy, encode_peak, encode_busy, caption_hits;
-   VADecPictureParameterBufferVP9 vp9_picture;
-   bool serial_video, trace_pipeline, cpu_wait, single_vpp;
-   unsigned gpu_waits[3], ready_inputs, cpu_waits, wait_errors, vpp_peak;
-   unsigned deferred[3], pairs, triples;
-   struct { bool shown, inter; unsigned parity; } vp9;
-   struct av1_ref {
-      uint8_t hint, saved[7];
-      bool inter;
-   } av1[MAX_SURFACES + 1];
-   struct {
-      const struct encoder_ops *ops;
-      struct gpup_encoder *hw;
-      VASurfaceID input, previous;
-      struct encode_job {
-         VABufferID output;
-         VASurfaceID input;
-         unsigned prefix_len, qp;
-         bool key, linked;
-         uint8_t prefix[4096];
-      } jobs[2];
-      unsigned head, queued;
-      bool dual;
-      bool external, combined;
-      unsigned width, height, count, keys, crop_right;
-      bool active, have_picture, have_slice, hevc, av1, vp9, tenbit;
-      VAEncPictureParameterBufferVP9 v9;
-      uint8_t vp9_ref_mask;
-      struct avc_request avc;
-      struct av1_enc_request a1;
-      struct hevc_request req;
-      struct frame_rate rate;
-      VAEncPictureParameterBufferH264 picture;
-      VAEncSliceParameterBufferH264 slice;
-   } enc;
-   atomic_uint images;
-   unsigned uploads, gpu_uploads;
-   struct readback rd, linear_out;
-   struct va_target { int fd; bool tiled, imported; } destinations[MAX_SURFACES+1];
-   unsigned submitted[3];
-   struct {
-      VAImage img;
-      bool linear_gpu;
-      uint8_t *data;
-   } dl[DOWNLOADS];
-};
-// Only the active decoder owns these addresses and prediction data.
-// Frames retained after context teardown remain usable by VA consumers.
-// Only bitstreams, batches and row storage are per-slot. The common
-// prediction pool follows the last slot and stays indexed by picture ID.
-static uint8_t *decode_batch(struct session *s) { return s->gpu.mem + s->dec.offset; }
-static bool decode_reference(const struct session *s, unsigned id) {
-   return id && id <= MAX_SURFACES && id != s->target && s->valid[id] &&
-          !s->scaled[id] && s->frames[id].alloc.v;
+#include "media_layout.h"
+
+uint64_t gpup_modifier_for_fd(int fd) {
+   const struct gpup_backend *hw = open_backend(fd, NULL);
+   return hw ? gpup_video_modifier(hw->family->verx10) : DRM_FORMAT_MOD_INVALID;
 }
-#include "mfx.h"
-#include "hcp.h"
-#include "vp9.h"
-#include "av1.h"
+
+#define GFX_VERx10 125
+#include "media_packets.h"
 #define SESSION struct session *s = c->pDriverData
-static VAProfile supported[] = {VAProfileH264ConstrainedBaseline, VAProfileH264Main, VAProfileH264High, VAProfileHEVCMain10, VAProfileVP9Profile0, VAProfileVP9Profile2, VAProfileAV1Profile0, VAProfileHEVCMain, VAProfileNone};
+static VAProfile supported[] = {VAProfileH264ConstrainedBaseline, VAProfileH264Main, VAProfileH264High, VAProfileHEVCMain10, VAProfileVP9Profile0, VAProfileVP9Profile2, VAProfileAV1Profile0, VAProfileHEVCMain, VAProfileVVCMain10, VAProfileNone};
 static const VAImageFormat bgra = {
    .fourcc = VA_FOURCC_BGRA, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 32, .depth = 32,
    .red_mask = 0xff0000, .green_mask = 0xff00, .blue_mask = 0xff, .alpha_mask = 0xff000000
 };
 static VAImageFormat nv = {.fourcc = VA_FOURCC_NV12, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 12};
 static VAImageFormat ten = {.fourcc = VA_FOURCC_P010, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 24};
-enum { AVC_CONFIG = 1, HEVC8_CONFIG, HEVC_CONFIG, VP9_CONFIG, VP9_10_CONFIG, AV1_CONFIG, ENCODE_CONFIG, HEVC_ENC_CONFIG, HEVC10_ENC_CONFIG, SCALE_CONFIG, AVC_AVBR_CONFIG, HEVC_AVBR_CONFIG, HEVC10_AVBR_CONFIG, AV1_ENC_CONFIG, AV1_AVBR_CONFIG, VP9_ENC_CONFIG, PROFILES = sizeof supported / sizeof supported[0] };
+enum { AVC_CONFIG = 1, HEVC8_CONFIG, HEVC_CONFIG, VP9_CONFIG, VP9_10_CONFIG, AV1_CONFIG, ENCODE_CONFIG, HEVC_ENC_CONFIG, HEVC10_ENC_CONFIG, SCALE_CONFIG, AVC_AVBR_CONFIG, HEVC_AVBR_CONFIG, HEVC10_AVBR_CONFIG, AV1_ENC_CONFIG, AV1_AVBR_CONFIG, VP9_ENC_CONFIG, VVC_CONFIG, PROFILES = sizeof supported / sizeof supported[0] };
 static unsigned config_id(VAProfile p) {
    switch (p) {
+   case VAProfileVVCMain10: return VVC_CONFIG;
    case VAProfileAV1Profile0: return AV1_CONFIG;
    case VAProfileHEVCMain: return HEVC8_CONFIG;
    case VAProfileHEVCMain10: return HEVC_CONFIG;
@@ -193,24 +38,46 @@ static bool hevc_encoder(unsigned id) {
 }
 // A 64-line picture uses a second, cropped CTU row on this device.
 enum { HEVC_MIN_W = 128, HEVC_MIN_H = 64 };
-static Status profiles(V c, VAProfile *p, int *n) {
-   memcpy(p, supported, sizeof supported);
-   *n = PROFILES;
-   return 0;
-}
 static Status entry(V c, VAProfile p, VAEntrypoint *e, int *n) {
-   for (unsigned k = 0; k < PROFILES; k++)
-      if (p == supported[k]) {
-         e[0] = p == VAProfileNone ? VAEntrypointVideoProc : VAEntrypointVLD;
-         *n = 1;
-         if (p == VAProfileVP9Profile0 || p == VAProfileAV1Profile0 || p == VAProfileH264High || p == VAProfileHEVCMain || p == VAProfileHEVCMain10)
-            e[(*n)++] = VAEntrypointEncSliceLP;
-         return 0;
-      }
+   SESSION;
    *n = 0;
-   return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+   for (unsigned k = 0; k < PROFILES; k++) {
+      if (p != supported[k]) continue;
+      if (p == VAProfileNone) {
+         if (s->can_process) e[(*n)++] = VAEntrypointVideoProc;
+      } else {
+         if (s->can_decode && (p != VAProfileVVCMain10 || (s->packets->decode_vvc && gpup_vvc_decode(s->hw)))) e[(*n)++] = VAEntrypointVLD;
+         if (s->can_encode &&
+             ((p == VAProfileVP9Profile0 && s->packets->encode_vp9) ||
+              (p == VAProfileAV1Profile0 && s->packets->encode_av1) ||
+              p == VAProfileH264High || p == VAProfileHEVCMain || p == VAProfileHEVCMain10))
+            e[(*n)++] = VAEntrypointEncSliceLP;
+      }
+      break;
+   }
+   return *n ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+}
+static Status profiles(V c, VAProfile *p, int *n) {
+   *n = 0;
+   for (unsigned k = 0; k < PROFILES; k++) {
+      VAEntrypoint entries[2];
+      int count;
+      if (!entry(c, supported[k], entries, &count)) p[(*n)++] = supported[k];
+   }
+   return VA_STATUS_SUCCESS;
+}
+static Status check_entry(V c, VAProfile p, VAEntrypoint e) {
+   VAEntrypoint entries[2];
+   int count;
+   Status status = entry(c, p, entries, &count);
+   if (status) return status;
+   for (int i = 0; i < count; i++)
+      if (entries[i] == e) return VA_STATUS_SUCCESS;
+   return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 }
 static Status attrs(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n) {
+   Status status = check_entry(c, p, e);
+   if (status) return status;
    if (p == VAProfileVP9Profile0 && e == VAEntrypointEncSliceLP) {
       for (int i=0; i<n; i++) {
          switch (a[i].type) {
@@ -299,16 +166,15 @@ static Status attrs(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n) 
       return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
    for (int i = 0; i < n; i++)
       a[i].value = a[i].type == VAConfigAttribRTFormat ?
-                       (p == VAProfileAV1Profile0 ? VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10 :
+                       ((p == VAProfileAV1Profile0 || p == VAProfileVVCMain10) ? VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10 :
                         ten_bit_config(config_id(p)) ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420) :
                        VA_ATTRIB_NOT_SUPPORTED;
    return 0;
 }
 static Status config_kind(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int n, VAConfigID *id) {
-   VAEntrypoint expect[2];
-   int count;
-   REQ(!entry(c, p, expect, &count));
-   if (e == VAEntrypointEncSliceLP && count == 2) {
+   Status status = check_entry(c, p, e);
+   if (status) return status;
+   if (e == VAEntrypointEncSliceLP) {
       unsigned mode = 0;
       for (int i = 0; i < n; i++) {
          if (a[i].type == VAConfigAttribRateControl) {
@@ -336,7 +202,6 @@ static Status config_kind(V c, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, i
             avbr ? AVC_AVBR_CONFIG : ENCODE_CONFIG;
       return 0;
    }
-   REQ(e == expect[0]);
    *id = p == VAProfileNone ? SCALE_CONFIG : config_id(p);
    return 0;
 }
@@ -415,7 +280,7 @@ static Status attributes(V c, VAConfigID id, VASurfaceAttrib *a, unsigned *n) {
    Status rc=get_config(c,id,&cfg);
    if (rc) return rc;
    id=cfg.kind;
-   const unsigned formats = id == SCALE_CONFIG ? 3 : (id == AV1_CONFIG || av1_encoder(id)) ? 2 : 1;
+   const unsigned formats = id == SCALE_CONFIG ? 3 : (id == AV1_CONFIG || id == VVC_CONFIG || av1_encoder(id)) ? 2 : 1;
    unsigned capacity = a ? *n : 0;
    *n = formats + 5;
    if (!a) return VA_STATUS_SUCCESS;
@@ -534,7 +399,7 @@ static Status surfaces_locked(V c, unsigned format, unsigned w, unsigned h, VASu
       REQ(!external && !rgb);
       bool tiled=false;
       for (unsigned k=0;k<mods->num_modifiers;k++) {
-         tiled |= mods->modifiers[k]==I915_FORMAT_MOD_4_TILED;
+         tiled |= mods->modifiers[k]==gpup_video_modifier(s->hw->family->verx10);
          linear |= mods->modifiers[k]==DRM_FORMAT_MOD_LINEAR;
       }
       if (tiled) linear=false;
@@ -652,7 +517,7 @@ static void select_decode_layout(struct session *s, const struct active_config *
                                  unsigned w, unsigned h) {
    unsigned width=align_to(w,16), height=align_to(h,16);
    bool ten=ten_bit_config(cfg->kind);
-   if (cfg->kind==AV1_CONFIG) {
+   if (cfg->kind==AV1_CONFIG || cfg->kind==VVC_CONFIG) {
       unsigned format=cfg->attrs[0].value;
       ten=format==VA_RT_FORMAT_YUV420_10 ||
           ((format & VA_RT_FORMAT_YUV420_10) && s->width==width &&
@@ -673,7 +538,7 @@ static Status create_locked(V c, const struct active_config *cfg, int w, int h, 
       REQ(drm && drm->fd >= 0);
       for (unsigned i = 0; i < VPP_COUNT; i++) {
          if (s->vpp[i].hw) continue;
-         s->vpp[i].hw = s->video->open_scale(drm->fd,s->shared);
+         s->vpp[i].hw = s->video->open_scale(drm->fd,s->shared,s->compute_vpp);
          REQ(s->vpp[i].hw);
          *ctx = SCALE_CTX + i;
          return 0;
@@ -715,7 +580,7 @@ static Status create_locked(V c, const struct active_config *cfg, int w, int h, 
    REQ(s->gpu.fd < 0 && w > 0 && w <= 3840 && h > 0 && h <= 2176 && n >= 0);
    if (!n) select_decode_layout(s,cfg,w,h);
    REQ(align_to(w, 16) == s->width && align_to(h, 16) == s->height);
-   REQ(id == AV1_CONFIG || (id >= AVC_CONFIG && id <= VP9_10_CONFIG && ten_bit_config(id) == s->tenbit));
+   REQ(id == AV1_CONFIG || id == VVC_CONFIG || (id >= AVC_CONFIG && id <= VP9_10_CONFIG && ten_bit_config(id) == s->tenbit));
    s->codec = id == HEVC8_CONFIG ? HEVC_CONFIG : id;
    s->frame_width = s->frame_height = 0;
    memset(&s->vp9, 0, sizeof s->vp9);
@@ -730,6 +595,11 @@ static Status create_locked(V c, const struct active_config *cfg, int w, int h, 
    case VP9_CONFIG:
    case VP9_10_CONFIG: extra = VP9_AUX; break;
    case HEVC_CONFIG: extra += HCP_AUX; break;
+   case VVC_CONFIG:
+      REQ(s->packets->decode_vvc && gpup_vvc_decode(s->hw));
+      extra = vvc_memory(s->width,s->height,&s->stride) - POOL;
+      memset(&s->vvc, 0, sizeof s->vvc);
+      break;
    case AV1_CONFIG:
       // Block-aligned MV storage followed by one aligned CDF table per picture.
       s->stride = align_to(((s->width+63)/64)*((s->height+63)/64)*1024, UNIT);
@@ -749,6 +619,7 @@ static Status create_locked(V c, const struct active_config *cfg, int w, int h, 
    }
    s->dec.depth=depth;
    REQ(drm && drm->fd >= 0 && !init_queue(&s->gpu,drm->fd,depth*POOL+extra,GPUP_DECODE,s->shared));
+   s->gpu.extended_decode = s->codec == VVC_CONFIG;
    *ctx = 1;
    return 0;
 }
@@ -834,7 +705,12 @@ static Status buffer(V c, VAContextID ctx, VABufferType t, unsigned size, unsign
       REQ(ctx == ENCODE_CTX && s->enc.active && n == 1 && size && size <= 64 * 1024 * 1024 && !data);
       size += sizeof(VACodedBufferSegment);
    } else {
-      REQ(n == 1 && size && size <= 4 * 1024 * 1024);
+      REQ(n && size && size <= 4 * 1024 * 1024 / n);
+      if (n > 1) {
+         // VVC sends packed arrays of APS records and tile dimensions.
+         REQ(ctx == 1 && s->codec == VVC_CONFIG && size*n <= vvc_aux_capacity(t));
+         size *= n;
+      }
    }
    uint8_t *payload = calloc(1, size);
    if (!payload)
@@ -963,6 +839,10 @@ static Status begin_locked(V c, VAContextID ctx, VASurfaceID id) {
    s->ready = false;
    s->valid[id] = false;
    s->par = s->iq = s->ns = s->nd = 0;
+   if (s->codec == VVC_CONFIG) {
+      s->vvc.request.count = 0;
+      s->vvc.refs[id].w = 0;
+   }
    return 0;
 }
 static Status begin(V c, VAContextID ctx, VASurfaceID id) {
@@ -971,6 +851,31 @@ static Status begin(V c, VAContextID ctx, VASurfaceID id) {
    Status rc=begin_locked(c,ctx,id);
    pthread_mutex_unlock(&s->lock);
    return rc;
+}
+static Status vvc_buffer(struct session *s, unsigned k) {
+   struct vvc_request *r = &s->vvc.request;
+   const struct buffer *b = &s->b[k];
+   switch (b->type) {
+   case VAPictureParameterBufferType:
+      REQ(!s->par && b->bytes == sizeof(VAPictureParameterBufferVVC));
+      s->par = k;
+      return 0;
+   case VASliceParameterBufferType:
+      REQ(s->ns < VVC_SLICES && b->bytes == sizeof(VASliceParameterBufferVVC));
+      if (!s->ns) s->sl[0] = k;
+      r->slice[s->ns++] = k;
+      return 0;
+   case VASliceDataBufferType:
+      REQ(s->nd < VVC_SLICES);
+      r->data[s->nd++] = k;
+      return 0;
+   case VAAlfBufferType: case VALmcsBufferType: case VAIQMatrixBufferType:
+   case VASubPicBufferType: case VATileBufferType: case VASliceStructBufferType:
+      REQ(r->count < SLOTS);
+      r->param[r->count++] = k;
+      return 0;
+   default: return VA_STATUS_ERROR_UNSUPPORTED_BUFFERTYPE;
+   }
 }
 static Status render(V c, VAContextID id, VABufferID *ids, int n) {
    SESSION;
@@ -989,6 +894,11 @@ static Status render(V c, VAContextID id, VABufferID *ids, int n) {
    for (int i = 0; i < n; i++) {
       unsigned k = ids[i];
       REQ(k && k < SLOTS && s->b[k].data);
+      if (s->codec == VVC_CONFIG) {
+         Status rc = vvc_buffer(s,k);
+         if (rc) return rc;
+         continue;
+      }
       unsigned len = s->b[k].bytes;
       switch (s->b[k].type) {
       case VAPictureParameterBufferType:
@@ -1050,6 +960,9 @@ static Status end_locked(V c, VAContextID id) {
       const VADecPictureParameterBufferAV1 *av = (void *)s->b[s->par].data;
       s->frame_width = av->frame_width_minus1 + 1u;
       s->frame_height = av->frame_height_minus1 + 1u;
+   } else if (s->codec == VVC_CONFIG) {
+      s->frame_width = s->vvc.refs[s->target].w;
+      s->frame_height = s->vvc.refs[s->target].h;
    }
    s->dec.jobs[s->dec.offset/POOL]=(struct decode_job){s->target,s->dec.reads};
    s->dec.count++;
@@ -1175,7 +1088,7 @@ static int new_upload_frame(int fd, struct gpup_frame *f, unsigned size) {
    return 0;
 }
 
-static int copy_linear_image(uint8_t *linear, const VAImage *img, int fd,
+static int copy_linear_image(unsigned verx10, uint8_t *linear, const VAImage *img, int fd,
                              const struct video_layout *layout, bool upload) {
    unsigned w=img->width, h=img->height;
    unsigned row_bytes=w*(layout->tenbit?2:1);
@@ -1189,10 +1102,9 @@ static int copy_linear_image(uint8_t *linear, const VAImage *img, int fd,
    }
    for (unsigned j=0;j<h+h/2;j++) {
       unsigned row=j<h?j:j-h+layout->uv/layout->pitch;
-      unsigned start=(row/32)*layout->pitch*32+(row%32/8)*1024+(row%8/4)*256+(row%4)*16;
       unsigned offset=j<h?j*img->pitches[0]:img->offsets[1]+(j-h)*img->pitches[1];
       for (unsigned i=0;i<row_bytes;i+=16) {
-         unsigned off=start+i/128*4096+i%128/64*512+(i%64/16)*64;
+         unsigned off=gpup_tiled_byte(verx10, layout->pitch, i, row);
          unsigned len=row_bytes-i<16?row_bytes-i:16;
          if (upload) memcpy(tiles+off,linear+offset+i,len);
          else memcpy(linear+offset+i,tiles+off,len);
@@ -1226,7 +1138,7 @@ static Status upload_video(V c, VASurfaceID id, unsigned index, unsigned w, unsi
                                  layout->uv/layout->pitch,layout->tenbit,true))
          return VA_STATUS_ERROR_OPERATION_FAILED;
       s->gpu_uploads++;
-   } else if (copy_linear_image(pixels,img,f->prime,layout,true))
+   } else if (copy_linear_image(s->hw->family->verx10,pixels,img,f->prime,layout,true))
       return VA_STATUS_ERROR_OPERATION_FAILED;
    s->uploads++;
    s->valid[id]=true;
@@ -1296,7 +1208,7 @@ static Status download(V c, VASurfaceID id, int x, int y, unsigned w, unsigned h
    const struct video_layout *layout = &s->views[id].layout;
    REQ(!s->captions[id].width && w <= layout->width && h <= layout->height &&
        s->dl[image - SLOTS].img.format.fourcc == (layout->tenbit ? VA_FOURCC_P010 : VA_FOURCC_NV12));
-   // Tile4 to linear NV12/P010 for explicitly requested CPU downloads.
+   // Native tiles to linear NV12/P010 for explicitly requested CPU downloads.
    const VAImage *img = &s->dl[image - SLOTS].img;
    int fd = s->frames[id].prime;
    uint8_t *dst = s->dl[image - SLOTS].data;
@@ -1310,7 +1222,7 @@ static Status download(V c, VASurfaceID id, int x, int y, unsigned w, unsigned h
       s->images++;
       return 0;
    }
-   if (copy_linear_image(dst,img,fd,layout,false)) return VA_STATUS_ERROR_OPERATION_FAILED;
+   if (copy_linear_image(s->hw->family->verx10,dst,img,fd,layout,false)) return VA_STATUS_ERROR_OPERATION_FAILED;
    s->images++;
    return 0;
 }
@@ -1357,7 +1269,7 @@ static Status export_locked(V c, VASurfaceID id, uint32_t type, uint32_t flags, 
             return VA_STATUS_ERROR_SURFACE_BUSY;
    }
    // A display client may export separate R/GR textures before any decode.
-   // Keep that linear output stable. Decode references remain in Tile4.
+   // Keep that linear output stable. Decode references remain tiled.
    // Explicitly negotiated or already allocated storage never changes layout.
    if (!write && (flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) && !s->explicit_layout[id] &&
        id<=MAX_SURFACES && s->destinations[id].fd<0 && !s->frames[id].size && !s->valid[id]) {
@@ -1378,7 +1290,7 @@ static Status export_locked(V c, VASurfaceID id, uint32_t type, uint32_t flags, 
    *d = (VADRMPRIMESurfaceDescriptor){
        .fourcc = layout->tenbit ? VA_FOURCC_P010 : VA_FOURCC_NV12, .width = layout->width, .height = layout->height,
        .num_objects = 1, .objects = {{.fd = fd, .size = layout->size,
-                                      .drm_format_modifier = linear ? DRM_FORMAT_MOD_LINEAR : I915_FORMAT_MOD_4_TILED}},
+                                      .drm_format_modifier = linear ? DRM_FORMAT_MOD_LINEAR : gpup_video_modifier(s->hw->family->verx10)}},
        .num_layers = 1, .layers = {{.drm_format = layout->tenbit ? DRM_FORMAT_P010 : DRM_FORMAT_NV12, .num_planes = 2,
                                    .offset = {0, layout->uv}, .pitch = {layout->pitch, layout->pitch}}}};
    if (flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) {
@@ -1483,9 +1395,16 @@ VAStatus __vaDriverInit_1_22(V c) {
    if (!c->drm_state || (c->display_type != VA_DISPLAY_DRM && c->display_type != VA_DISPLAY_DRM_RENDERNODES))
       return VA_STATUS_ERROR_OPERATION_FAILED;
    const struct drm_state *drm = c->drm_state;
-   const struct gpup_backend *hw = open_backend(drm->fd, NULL);
-   const struct video_ops *video = hw ? video_backend(hw->video) : NULL;
-   if (!video) return VA_STATUS_ERROR_OPERATION_FAILED;
+   struct gpu probe = {.fd = drm->fd};
+   const struct gpup_backend *hw = open_backend(drm->fd, &probe.adapter);
+   if (!hw) return VA_STATUS_ERROR_OPERATION_FAILED;
+   probe.hw = hw;
+   int failed = discover_routes(&probe);
+   if (close_adapter(drm->fd, probe.adapter) || failed)
+      return VA_STATUS_ERROR_OPERATION_FAILED;
+   const struct video_ops *video = video_backend(hw->family->video);
+   const struct gpup_packets *packets = packets_for(hw->family->video);
+   if (!video || !packets) return VA_STATUS_ERROR_OPERATION_FAILED;
    struct session *s = calloc(1, sizeof *s);
    if (!s)
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
@@ -1495,6 +1414,12 @@ VAStatus __vaDriverInit_1_22(V c) {
    }
    for (unsigned i=1;i<=MAX_SURFACES;i++) s->destinations[i].fd=-1;
    s->video = video;
+   s->hw = hw;
+   s->packets = packets;
+   s->can_decode = gpup_route_at(&probe.routes, GPUP_DECODE, 0);
+   s->can_encode = gpup_route_at(&probe.routes, GPUP_ENCODE, 0);
+   s->compute_vpp = !gpup_has_lpg_shaders(hw) || !gpup_route_at(&probe.routes, GPUP_RENDER, 0);
+   s->can_process = gpup_route_at(&probe.routes, s->compute_vpp ? GPUP_COMPUTE : GPUP_RENDER, 0);
    s->shared=getenv("GPUP_SEPARATE_DEVICES") ? NULL : &s->group;
    s->serial_video = getenv("GPUP_SERIAL_VIDEO") != NULL;
    s->cpu_wait = s->serial_video || !s->shared || getenv("GPUP_CPU_WAIT");

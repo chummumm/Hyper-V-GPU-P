@@ -10,31 +10,20 @@ struct gpup_node_info {
 	__u8 gpu_mmu, io_mmu;
 } __attribute__((packed));
 
-static inline unsigned int gpup_profile_for(__u32 vendor, __u32 device)
-{
-	static const struct { __u32 vendor, device, profile; } ids[] = {
-		{ 0x8086, 0x7d67, 1 },
-	};
-	unsigned int i;
-
-	for (i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i)
-		if (vendor == ids[i].vendor && device == ids[i].device)
-			return ids[i].profile;
-	return 0;
-}
+#include "intel_devices.h"
 
 static inline unsigned int gpup_engine(unsigned int profile, unsigned int node,
 				       const struct gpup_node_info *info)
 {
-	static const __u8 types[] = { 1, 2, 6, 4, 2, 0 };
-	static const __u8 umd[] = { 4, 1, 4, 1, 1, 5 };
-	static const __u16 compute[] = {'C','o','m','p','u','t','e',0};
+	unsigned int kind;
 
-	if (profile != 1 || node >= sizeof(types) || info->ordinal != node ||
-	    info->engine != types[node] || info->gpu_mmu != 1 ||
-	    (node == 5 && memcmp(info->name, compute, sizeof(compute))))
+	if (!profile || profile >= GPUP_PLATFORM_COUNT || info->ordinal != node)
 		return 0;
-	return umd[node];
+	kind = gpup_classify_node(node, info->engine, info->name, info->gpu_mmu);
+	/* Xe-LP dispatches compute on the render engine. */
+	if (profile >= GPUP_TGL && profile <= GPUP_RPLP && kind == GPUP_NODE_COMPUTE)
+		return 0;
+	return gpup_umd_for_kind(kind);
 }
 
 static inline int gpup_context_ok(const void *data, unsigned int size,
