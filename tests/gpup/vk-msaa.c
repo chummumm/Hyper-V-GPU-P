@@ -4,7 +4,7 @@
 // both results after each pair of submissions. Inspect the real tiling
 // separately with INTEL_DEBUG=bat,nocolor on platforms that use Tile64.
 #include <stdbool.h>
-#include <stdint.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,7 +14,15 @@
    fprintf(stderr, "%s returned %d\n", #expr, r); exit(1); } } while (0)
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "failed: %s\n", #expr); exit(2); } } while (0)
 #define TYPE(t) .sType = VK_STRUCTURE_TYPE_##t
-enum { W = 509, H = 277, SIZE = W * H * 4 };
+static unsigned width = 509, height = 277;
+
+static unsigned parse_count(const char *arg, unsigned minimum, unsigned maximum)
+{
+   char *end;
+   unsigned long n = strtoul(arg, &end, 10);
+   CHECK(end != arg && !*end && n >= minimum && n <= maximum);
+   return (unsigned)n;
+}
 
 struct target {
    VkDevice d;
@@ -69,7 +77,7 @@ static void init(VkPhysicalDevice pd, struct target *t, bool low)
    vkGetDeviceQueue(d, 0, 0, &t->queue);
    for (int i = 0; i < 2; ++i) {
       VkImageCreateInfo info = {TYPE(IMAGE_CREATE_INFO), .imageType = VK_IMAGE_TYPE_2D,
-         .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {W, H, 1}, .mipLevels = 1,
+         .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {width, height, 1}, .mipLevels = 1,
          .arrayLayers = 1, .samples = i ? VK_SAMPLE_COUNT_1_BIT : VK_SAMPLE_COUNT_4_BIT,
          .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                                     (i ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0)};
@@ -82,7 +90,7 @@ static void init(VkPhysicalDevice pd, struct target *t, bool low)
          .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = info.format, .subresourceRange = color};
       VK(vkCreateImageView(d, &view, NULL, &t->view[i]));
    }
-   VkBufferCreateInfo buf = {TYPE(BUFFER_CREATE_INFO), .size = SIZE,
+   VkBufferCreateInfo buf = {TYPE(BUFFER_CREATE_INFO), .size = 4 * width * height,
                              .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
    VK(vkCreateBuffer(d, &buf, NULL, &t->buffer));
    VkMemoryRequirements req;
@@ -91,7 +99,7 @@ static void init(VkPhysicalDevice pd, struct target *t, bool low)
                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
    VK(vkBindBufferMemory(d, t->buffer, t->read_mem, 0));
    void *mapped;
-   VK(vkMapMemory(d, t->read_mem, 0, SIZE, 0, &mapped));
+   VK(vkMapMemory(d, t->read_mem, 0, 4 * width * height, 0, &mapped));
    t->pixels = mapped;
    VkCommandPoolCreateInfo pool = {TYPE(COMMAND_POOL_CREATE_INFO)};
    VK(vkCreateCommandPool(d, &pool, NULL, &t->pool));
@@ -126,11 +134,11 @@ static void submit(struct target *t, unsigned index)
       .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
       .clearValue.color.float32 = {0, 0, 0, 1}};
    VkRenderingInfo render = {TYPE(RENDERING_INFO), .layerCount = 1,
-      .renderArea.extent = {W, H}, .colorAttachmentCount = 1, .pColorAttachments = &attachment};
+      .renderArea.extent = {width, height}, .colorAttachmentCount = 1, .pColorAttachments = &attachment};
    vkCmdBeginRendering(cmd, &render);
    t->channel = index % 3;
    t->rect = (VkRect2D){{(int)(13 * index % 127), (int)(33 * index % 63)},
-                        {W - 127, H - 63}};
+                        {width - 127, height - 63}};
    VkClearAttachment clear = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                               .clearValue.color.float32 = {0, 0, 0, 1}};
    clear.clearValue.color.float32[t->channel] = 1;
@@ -144,7 +152,7 @@ static void submit(struct target *t, unsigned index)
    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barriers[1]);
    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                             .imageExtent = {W, H, 1}};
+                             .imageExtent = {width, height, 1}};
    vkCmdCopyImageToBuffer(cmd, t->image[1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->buffer, 1, &copy);
    VkMemoryBarrier host = {TYPE(MEMORY_BARRIER), .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                            .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
@@ -158,13 +166,13 @@ static void submit(struct target *t, unsigned index)
 static void verify(struct target *t)
 {
    VK(vkWaitForFences(t->d, 1, &t->fence, VK_TRUE, 3000000000ull));
-   for (unsigned y = 0; y < H; ++y) {
-      for (unsigned x = 0; x < W; ++x) {
+   for (unsigned y = 0; y < height; ++y) {
+      for (unsigned x = 0; x < width; ++x) {
          bool inside = x - t->rect.offset.x < t->rect.extent.width &&
                        y - t->rect.offset.y < t->rect.extent.height;
          uint8_t expected[] = {0, 0, 0, 255};
          if (inside) expected[t->channel] = 255;
-         if (memcmp(t->pixels + 4 * (y * W + x), expected, 4)) {
+         if (memcmp(t->pixels + 4 * (y * width + x), expected, 4)) {
             fprintf(stderr, "wrong channel %u at %u,%u\n", t->channel, x, y);
             exit(2);
          }
@@ -190,8 +198,13 @@ static void finish(struct target *t)
 
 int main(int argc, char **argv)
 {
-   const unsigned rounds = argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : 16;
-   CHECK(rounds && rounds <= 1024);
+   CHECK(argc == 1 || argc == 2 || argc == 4);
+   const unsigned rounds = argc > 1 ? parse_count(argv[1], 1, 1024) : 16;
+   if (argc == 4) {
+      // Retain a nonempty interior as the scissor moves across the surface.
+      width = parse_count(argv[2], 128, 3840);
+      height = parse_count(argv[3], 64, 2160);
+   }
    VkApplicationInfo app = {TYPE(APPLICATION_INFO), .apiVersion = VK_API_VERSION_1_3};
    VkInstanceCreateInfo info = {TYPE(INSTANCE_CREATE_INFO), .pApplicationInfo = &app};
    VkInstance instance;
@@ -217,7 +230,7 @@ int main(int argc, char **argv)
    verify(&normal);
    finish(&normal);
    vkDestroyInstance(instance, NULL);
-   printf("EXT LOW + default: %u MSAA4 resolves, %u pixels, peer survived teardown\n",
-          2 * rounds + 1, (2 * rounds + 1) * W * H);
+   printf("EXT LOW + default: %u MSAA4 resolves, %ux%u, %" PRIu64 " pixels, peer survived teardown\n",
+          2 * rounds + 1, width, height, (uint64_t)(2 * rounds + 1) * width * height);
    return 0;
 }

@@ -24,10 +24,19 @@ if [[ ${GPUP_TEST_VK14:-0} == 1 ]]; then
     ./priority
     gpup-run ./vk-msaa
     if [[ ${GPUP_TEST_TILE64:-0} == 1 ]]; then
-        INTEL_DEBUG=bat,nocolor gpup-run ./vk-msaa 1 >"$out/batch" 2>&1
-        # Assert actual surface state. Vulkan OPTIMAL alone is ambiguous.
-        grep -Eq 'Tile Mode: [[:digit:]]+ \(TILE64\)' "$out/batch"
-        echo 'Tile64 surface state seen in the submitted commands'
+        check_tile64() {
+            INTEL_DEBUG=bat,nocolor gpup-run ./vk-msaa 1 "$@" >"$out/batch" 2>&1 || {
+                tail -n 4 "$out/batch" >&2
+                return 1
+            }
+            # Assert actual surface state. Vulkan OPTIMAL alone is ambiguous.
+            grep -Eq 'Tile Mode: [[:digit:]]+ \(TILE64\)' "$out/batch"
+            echo "Tile64 surface state and MSAA4 pixels verified at $1x$2"
+        }
+        check_tile64 509 277
+        check_tile64 1280 720
+        check_tile64 1920 1080
+        if [[ ${GPUP_TEST_1G:-0} == 1 ]]; then check_tile64 3840 2160; fi
     fi
     large=()
     if [[ ${GPUP_TEST_1G:-0} == 1 ]]; then large+=(--large); fi
