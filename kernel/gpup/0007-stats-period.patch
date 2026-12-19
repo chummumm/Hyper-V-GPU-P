@@ -1,0 +1,23 @@
+--- a/dxgkrnl.h
++++ b/dxgkrnl.h
+@@ -405,0 +406,4 @@
++	/* Device creation/teardown only. Odd periods have a live WDDM device. */
++	spinlock_t gpup_device_lock;
++	u32 gpup_devices;
++	u64 gpup_stats_period, gpup_sampled_period;
+@@ -408 +412 @@
+-		u64 ns, jobs;
++		u64 ns, jobs, base;
+@@ -454,0 +459 @@
++void gpup_stats_device_change(struct dxgprocess *p, bool active);
+--- a/ioctl.c
++++ b/ioctl.c
+@@ -747,0 +748 @@
++			gpup_stats_device_change(process, true);
+--- a/dxgadapter.c
++++ b/dxgadapter.c
+@@ -309,0 +310,2 @@
++	if (device->object_state == DXGOBJECTSTATE_ACTIVE)
++		gpup_stats_device_change(device->process, false);
+@@ -327,0 +330 @@
++	gpup_stats_device_change(process, false);

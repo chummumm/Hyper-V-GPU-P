@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""On a dedicated guest without monitors, sample two of our own VA clients."""
+"""On a dedicated guest without monitors, sample VA clients and reuse a DRM file."""
 from pathlib import Path
+import ctypes as ct
+import os
 import signal
 import subprocess
 import time
@@ -36,6 +38,47 @@ def sample(proc):
         clients[fields['drm-client-id']] = engines
     assert clients and any('drm-engine-video0' in v for v in clients.values()), clients
     return sum(sum(v.values()) for v in clients.values()), set(clients), aliases
+
+
+def reused_file():
+    """A browser can keep one render file across many short GPU sessions."""
+    prefix = Path(os.environ.get('GPUP_PREFIX', '/opt/gpup'))
+    lib = ct.CDLL(str(prefix / 'lib/gpup.so'))
+    lib.gpup_3d_open.argtypes = [ct.c_int, ct.c_uint32]
+    lib.gpup_3d_open.restype = ct.c_void_p
+    lib.gpup_3d_close.argtypes = lib.gpup_3d_queue.argtypes = [ct.c_void_p]
+    fd = os.open('/dev/dri/renderD128', os.O_RDWR | os.O_CLOEXEC)
+
+    def engine_time():
+        lines = Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines()
+        return sum(int(line.split()[1]) for line in lines if line.startswith('drm-engine-'))
+
+    total = 0
+    try:
+        # The second workload is shorter than the first. Merely taking the
+        # maximum of two per-session counters would lose its contribution.
+        for count in (96, 8, 16):
+            dev = lib.gpup_3d_open(fd, 65536)
+            if not dev:
+                raise RuntimeError('cannot create render workload')
+            try:
+                for _ in range(count):
+                    if lib.gpup_3d_queue(dev):
+                        raise RuntimeError('failed to submit marker')
+                time.sleep(.15)
+                current = engine_time()
+                assert current > total, ('stale client counter', total, current)
+                total = current
+            finally:
+                if lib.gpup_3d_close(dev):
+                    raise RuntimeError('render device did not close')
+            time.sleep(.15)
+            queries = counter('stats_queries')
+            assert engine_time() == total
+            assert counter('stats_queries') == queries, 'sampled a closed device'
+        print('DRM file reuse, 3 active periods, no closed-device queries')
+    finally:
+        os.close(fd)
 
 
 def main():
@@ -86,6 +129,7 @@ def main():
                 except subprocess.TimeoutExpired:
                     p.kill()
                     p.wait(timeout=4)
+    reused_file()
     assert counter('stats_errors') == errors and counter('device_losses') == lost
     assert counter('open_files') == 0 and counter('bound_bytes') == 0
     print('fdinfo: PASS')

@@ -176,29 +176,66 @@ static struct dxgadapter *gpup_stats_adapter(struct drm_device *dev)
 	return match;
 }
 
+/* PROCESS_NODE accounts for a live set of WDDM devices. A VA display
+ * may discard that entire set and reuse the same DRM file later. Keep
+ * this transition independent of the (potentially sleeping) sampler.
+ */
+void gpup_stats_device_change(struct dxgprocess *p, bool active)
+{
+	bool was_active;
+
+	spin_lock(&p->gpup_device_lock);
+	was_active = p->gpup_devices != 0;
+	if (active)
+		p->gpup_devices++;
+	else
+		p->gpup_devices--;
+	if (was_active != (p->gpup_devices != 0))
+		smp_store_release(&p->gpup_stats_period, p->gpup_stats_period + 1);
+	spin_unlock(&p->gpup_device_lock);
+}
+
 static void gpup_sample(struct dxgprocess *p, struct drm_device *dev)
 {
 	struct dxgadapter *a;
 	unsigned long now = jiffies;
+	u64 period;
 	int idx, i;
 
 	if (!atomic64_read(&p->gpup_submits) || !mutex_trylock(&p->gpup_stats_lock))
 		return;
-	if (time_before(now, p->gpup_stats_next) || atomic_read(&p->gpup_error) ||
+	period = smp_load_acquire(&p->gpup_stats_period);
+	if (!(period & 1) || atomic_read(&p->gpup_error) ||
+	    (period == p->gpup_sampled_period && time_before(now, p->gpup_stats_next)) ||
 	    p->gpup_epoch != atomic64_read(&generation) || !drm_dev_enter(dev, &idx))
 		goto out;
 	a = gpup_stats_adapter(dev);
 	if (!a)
 		goto leave;
+	if (p->gpup_sampled_period != period) {
+		/* The host counter restarts with the first new device. The
+		 * DRM client keeps its previously observed running time. */
+		for (i = 0; i < ARRAY_SIZE(p->gpup_stats); i++)
+			p->gpup_stats[i].base = p->gpup_stats[i].ns;
+		p->gpup_sampled_period = period;
+	}
 	/* A dup() or another monitor shares the snapshot. Poll only used nodes.
 	 * After a quiet interval keep the last value until a new submission. */
 	for (i = 0; i < ARRAY_SIZE(p->gpup_stats); ++i) {
 		u64 jobs = atomic64_read(&p->gpup_jobs[i]);
 		u64 ns;
+		int ret;
 
 		if (!jobs || (jobs == p->gpup_stats[i].jobs && p->gpup_stats[i].settled))
 			continue;
-		if (gpup_running_ns(p, a, i, &ns)) {
+		if (smp_load_acquire(&p->gpup_stats_period) != period)
+			goto release;
+		ret = gpup_running_ns(p, a, i, &ns);
+		/* An in-flight reply from a retired period is stale. Do not
+		 * apply its result or its retry delay to the next device. */
+		if (smp_load_acquire(&p->gpup_stats_period) != period)
+			goto release;
+		if (ret || check_add_overflow(ns, p->gpup_stats[i].base, &ns)) {
 			/* Telemetry failure must never retire this client. */
 			atomic64_inc(&stats_errors);
 			p->gpup_stats_next = jiffies + 5 * HZ;
@@ -302,6 +339,7 @@ static int gpup_open(struct drm_device *dev, struct drm_file *file)
 	if (!p)
 		return -ENODEV;
 	mutex_init(&p->gpup_stats_lock);
+	spin_lock_init(&p->gpup_device_lock);
 	p->gpup_stats_next = jiffies;
 	p->gpup_epoch = epoch;
 	p->gpup_cookie = atomic64_inc_return(&cookies);
