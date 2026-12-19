@@ -6,7 +6,8 @@
 #include "gpup_policy.h"
 
 _Static_assert(sizeof(struct gpup_health) == 64 && sizeof(struct gpup_info) == 16 &&
-               sizeof(struct gpup_bind) == 24 && sizeof(struct gpup_request) == 24, "UAPI drift");
+               sizeof(struct gpup_bind) == 24 && sizeof(struct gpup_request) == 24 &&
+               sizeof(struct gpup_new_client) == 8, "UAPI drift");
 
 static void check_records(void)
 {
@@ -70,10 +71,23 @@ int main(int argc, char **argv)
       return 0;
    }
    assert(a >= 0 && b >= 0);
+   struct gpup_info info = {0};
+   assert(!ioctl(a, DRM_IOCTL_GPUP_INFO, &info));
+   assert(info.flags & GPUP_CAP_NEW_CLIENT);
+   struct gpup_new_client req_peer = {.abi = GPUP_ABI + 1};
+   assert(ioctl(a, DRM_IOCTL_GPUP_NEW_CLIENT, &req_peer) < 0 && errno == EOPNOTSUPP);
+   req_peer.abi = GPUP_ABI;
+   req_peer.flags = 1;
+   assert(ioctl(a, DRM_IOCTL_GPUP_NEW_CLIENT, &req_peer) < 0 && errno == EINVAL);
+   req_peer.flags = 0;
+   int client = ioctl(a, DRM_IOCTL_GPUP_NEW_CLIENT, &req_peer);
+   assert(client >= 0 && fcntl(client, F_GETFD) == FD_CLOEXEC);
+   assert(health(client).generation == health(a).generation);
    assert(!init_hw(&g, a, 4*UNIT, GPUP_RENDER));
    struct gpup_health h = health(a);
    assert(h.profile && h.bound_bytes == 4*UNIT && !h.error && !health(b).bound_bytes);
    assert(health(g.fd).generation == h.generation);
+   assert(!health(client).bound_bytes && !health(client).error);
    struct d3dkmt_createsyncfile req = {.device=g.dev, .monitored_fence=g.fence.sync_object,
                                       .fence_value=1};
    assert(!GPUP_CALL(a, CREATESYNCFILE, &req));
@@ -85,10 +99,15 @@ int main(int argc, char **argv)
    assert(!ioctl(pfd.fd, SYNC_IOC_FILE_INFO, &si) && si.status == -ETIMEDOUT);
    close(pfd.fd);
    assert(health(g.fd).error == -ETIMEDOUT && !health(b).error);
+   assert(ioctl(a, DRM_IOCTL_GPUP_NEW_CLIENT, &req_peer) < 0 && errno == ETIMEDOUT);
+   assert(!health(client).error);
    struct d3dkmt_enumadapters3 list = {0};
    assert(GPUP_CALL(a, ENUMADAPTERS3, &list) < 0 && errno == ETIMEDOUT);
    shutdown_hw(&g);
    close(a);
+   assert(!init_hw(&peer, client, 4*UNIT, GPUP_RENDER));
+   assert(!shutdown_hw(&peer) && !health(client).bound_bytes);
+   close(client);
    assert(!init_hw(&peer, b, 4*UNIT, GPUP_RENDER));
    assert(!shutdown_hw(&peer) && !health(b).bound_bytes);
    close(b);

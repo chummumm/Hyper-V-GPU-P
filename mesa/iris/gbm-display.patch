@@ -10,17 +10,18 @@
  _gbm_create_device(int fd);
 --- a/src/gbm/main/backend.c
 +++ b/src/gbm/main/backend.c
-@@ -29,4 +29,9 @@
+@@ -29,4 +29,10 @@
  
  #include <stdio.h>
 +#include <pthread.h>
++#include "gallium/drivers/iris/gpup/render-client.h"
 +#include <fcntl.h>
 +#include <sys/stat.h>
 +#include <sys/sysmacros.h>
 +#include <unistd.h>
  #include <stddef.h>
  #include <stdlib.h>
-@@ -46,4 +51,7 @@
+@@ -46,4 +52,7 @@
     const struct gbm_backend *backend;
     void *lib;
 +   /* Per-device state, private to this loader, outside the backend ABI. */
@@ -28,7 +29,7 @@
 +   struct gbm_device *render;
  };
  
-@@ -59,4 +67,11 @@
+@@ -59,4 +68,11 @@
     assert(backend_desc->lib);
  
 +   struct gbm_backend_desc *desc = (struct gbm_backend_desc *)backend_desc;
@@ -40,7 +41,7 @@
 +   pthread_mutex_destroy(&desc->render_mutex);
     dlclose(backend_desc->lib);
     free((void *)backend_desc->name);
-@@ -81,4 +96,9 @@
+@@ -81,4 +97,9 @@
     }
  
 +   if (pthread_mutex_init(&new_desc->render_mutex, NULL)) {
@@ -50,7 +51,7 @@
 +   }
     new_desc->backend = backend;
     new_desc->lib = lib;
-@@ -144,4 +164,43 @@
+@@ -144,4 +165,47 @@
  }
  
 +/* Media-only clients should not have to create an Iris screen. When
@@ -70,11 +71,15 @@
 +   if (!bd->render) {
 +      struct stat parent, child;
 +      if (fstat(gbm->v0.fd, &parent) == 0 && S_ISCHR(parent.st_mode)) {
-+         char path[64];
-+         unsigned id = minor(parent.st_rdev);
-+         snprintf(path, sizeof(path), "/dev/dri/%s%u",
-+                  id >= 128 ? "renderD" : "card", id);
-+         int render_fd = open(path, O_RDWR | O_CLOEXEC);
++         bool legacy;
++         int render_fd = gpup_render_peer(gbm->v0.fd, &legacy);
++         if (legacy) {
++            char path[64];
++            unsigned id = minor(parent.st_rdev);
++            snprintf(path, sizeof(path), "/dev/dri/%s%u",
++                     id >= 128 ? "renderD" : "card", id);
++            render_fd = open(path, O_RDWR | O_CLOEXEC);
++         }
 +         if (render_fd >= 0) {
 +            if (fstat(render_fd, &child) == 0 && S_ISCHR(child.st_mode) &&
 +                child.st_rdev == parent.st_rdev) {
@@ -114,10 +119,14 @@
                                   modifiers, count);
 --- a/src/egl/drivers/dri2/platform_drm.c
 +++ b/src/egl/drivers/dri2/platform_drm.c
-@@ -413,4 +413,36 @@
+@@ -413,4 +413,40 @@
                                   const EGLint *attr_list)
  {
 +   struct gbm_bo *bo = (struct gbm_bo *)buffer;
++   if (!bo) {
++      _eglError(EGL_BAD_PARAMETER, "missing GBM pixmap");
++      return NULL;
++   }
 +   if (strcmp(gbm_device_get_backend_name(gbm_bo_get_device(bo)), "gpup") == 0) {
 +      /* A media BO is not a gbm_dri_bo. Import its planes by PRIME. */
 +      int fd = gbm_bo_get_fd(bo);
@@ -151,7 +160,7 @@
 +   }
     struct gbm_dri_bo *dri_bo = gbm_dri_bo((struct gbm_bo *)buffer);
     struct dri2_egl_image *dri2_img;
-@@ -614,4 +646,10 @@
+@@ -614,4 +650,10 @@
  }
  
 +/* A distribution libgbm has no knowledge of the paired backend.
@@ -162,7 +171,7 @@
 +
  EGLBoolean
  dri2_initialize_drm(_EGLDisplay *disp)
-@@ -674,4 +712,19 @@
+@@ -674,4 +716,19 @@
        }
     }
 +   if (strcmp(gbm_device_get_backend_name(gbm), "gpup") == 0) {
@@ -182,7 +191,7 @@
 +   }
     dri2_dpy->gbm_dri = gbm_dri_device(gbm);
     if (!dri2_dpy->gbm_dri->software) {
-@@ -684,9 +737,4 @@
+@@ -684,9 +741,4 @@
     }
  
 -   if (strcmp(gbm_device_get_backend_name(gbm), "drm") != 0) {
@@ -192,7 +201,7 @@
 -
     dri2_dpy->driver_name = strdup(dri2_dpy->gbm_dri->driver_name);
  
-@@ -743,5 +791,5 @@
+@@ -743,5 +795,5 @@
  dri2_teardown_drm(struct dri2_egl_display *dri2_dpy)
  {
 -   if (dri2_dpy->own_device)

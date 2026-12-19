@@ -157,7 +157,8 @@ def run(opts):
     if not (graphics.get('glSamples', 0) >= 4 and graphics.get('stencilDraws') == 32 and graphics.get('webglPixel') == [51,102,204,255]
             and graphics.get('webgpu') and graphics.get('webgpuDraw')
             and graphics.get('canvasPixel') == [0,255,0,255] and not graphics['gpu'][2]
-            and 'intel' in graphics['gpu'][0].lower() and (opts.default or graphics.get('core'))):
+            and 'intel' in graphics['gpu'][0].lower() and (opts.default or graphics.get('core'))
+            and (not graphics.get('core') or graphics.get('peer'))):
         raise RuntimeError('GPU pixel or adapter check failed')
     if any(not (states[k] or '').startswith('enabled') for k in
            ('gpu_compositing', 'rasterization', 'webgl')):

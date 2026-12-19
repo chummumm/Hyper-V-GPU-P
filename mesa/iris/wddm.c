@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "wddm.h"
+#include "render-client.h"
 #include "device.h"
 #include <pthread.h>
 #include <sys/mman.h>
@@ -16,13 +17,17 @@ bool gpup_drm_fd(int fd)
 }
 /* WDDM addresses belong to the DRM file. Each logical Vulkan device
  * needs its own file, including siblings on one physical device. A
- * sandbox that supplies only the existing render file can use it for
- * one ANV address allocator at a time. */
+ * render handle can create independent peers without a pathname. Only
+ * pre-0.6 modules need the path and single-client fallback below. */
 static pthread_mutex_t fallback_lock = PTHREAD_MUTEX_INITIALIZER;
 static int fallback_fd = -1;
 
 int gpup_vk_open(int parent, const char *path)
 {
+   bool legacy;
+   int peer = gpup_render_peer(parent, &legacy);
+   if (!legacy)
+      return peer;
    /* In a mixed GL/Vulkan process the loader can deliver the Iris fd
     * before enumerating DRM nodes. Resolve its node by device number. */
    char node[64];

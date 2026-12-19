@@ -87,7 +87,24 @@
     dst.drawImage(view,0,0);
     r.canvasPixel=[...dst.getImageData(32,16,1,1).data];
     context.unconfigure();
-    y.unmap();d.destroy();
+    y.unmap();
+    if(r.core){
+      // Keep both Vulkan devices live, then use the survivor again.
+      const other=await navigator.gpu.requestAdapter();
+      const peer=await other.requestDevice();
+      const src=peer.createBuffer({size:256,usage:h.COPY_SRC|h.COPY_DST});
+      const dst=peer.createBuffer({size:256,usage:h.COPY_DST|h.MAP_READ});
+      const values=Uint32Array.from({length:64},(_,i)=>31*i+17);
+      peer.queue.writeBuffer(src,0,values);
+      const copy=peer.createCommandEncoder();
+      copy.copyBufferToBuffer(src,0,dst,0,256);
+      d.destroy();
+      peer.queue.submit([copy.finish()]);
+      await dst.mapAsync(GPUMapMode.READ);
+      r.peer=other.info.vendor===r.gpu[0] && !other.info.isFallbackAdapter &&
+             new Uint32Array(dst.getMappedRange()).every((n,i)=>n===values[i]);
+      dst.unmap();peer.destroy();
+    }else d.destroy();
   }
  }catch(e){r.gpuError=e.name;}
  r.done=true;

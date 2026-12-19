@@ -69,6 +69,15 @@ struct gpup_bind {
  * allocation bound for older kernels and for the media/compute APIs. */
 #define GPUP_CAP_LARGE_GEM (1U << 4)
 #define GPUP_LARGE_GEM_SIZE (1ULL << 30)
+/* Independent same-node render clients. No path, device or access flags
+ * are accepted. The ioctl return value is the new close-on-exec fd. */
+#define GPUP_CAP_NEW_CLIENT (1U << 5)
+struct gpup_new_client {
+	__u32 abi;
+	__u32 flags;
+};
+#define DRM_GPUP_NEW_CLIENT 0x06
+#define DRM_IOCTL_GPUP_NEW_CLIENT DRM_IOW(DRM_COMMAND_BASE + DRM_GPUP_NEW_CLIENT, struct gpup_new_client)
 #define GPUP_CAP_REQUIRED  (GPUP_CAP_GEM_BIND | GPUP_CAP_GUARDED | GPUP_CAP_HEALTH)
 
 struct gpup_health {

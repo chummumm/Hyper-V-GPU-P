@@ -2,6 +2,7 @@
 /* One GPU-P adapter per guest for this prototype. GPU state is associated
  * with a DRM file. PRIME and GEM remain managed by DRM core. */
 #include <linux/module.h>
+#include <linux/file.h>
 #include <linux/pci.h>
 #include <linux/compat.h>
 #include <drm/drm_drv.h>
@@ -339,13 +340,68 @@ static int gpup_info_ioctl(struct drm_device *dev, void *data, struct drm_file *
 	if (!file->driver_priv)
 		return -EACCES;
 	info->abi = GPUP_ABI;
-	info->flags = GPUP_CAP_REQUIRED | GPUP_CAP_XE_ROUTES;
+	info->flags = GPUP_CAP_REQUIRED | GPUP_CAP_XE_ROUTES | GPUP_CAP_NEW_CLIENT;
 	if (gpup_large_gem())
 		info->flags |= GPUP_CAP_LARGE_GEM;
 #define GPUP_BIT(name, id) | BIT_ULL(id)
 	info->operations = 0 GPUP_OPS(GPUP_BIT);
 #undef GPUP_BIT
 	return 0;
+}
+
+/* Each independent VA allocator needs its own drm_file and dxgprocess.
+ * Derive a peer of this render client, never a primary node or a path
+ * supplied by userspace. As in DRM leasing, opening the same file gives
+ * DRM core a fresh handle table. Recheck access and use current credentials
+ * even when a different task originally opened the underlying device.
+ */
+static int gpup_new_client_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	const struct gpup_new_client *req = data;
+	struct dxgprocess *p = file->driver_priv;
+	struct file *source = file->filp, *peer;
+	struct drm_file *new_file;
+	int ret, fd;
+
+	if (!p || p->tgid != current->tgid || !drm_is_render_client(file) ||
+	    !source || (source->f_flags & O_ACCMODE) != O_RDWR)
+		return -EACCES;
+	if (in_compat_syscall() || req->abi != GPUP_ABI)
+		return -EOPNOTSUPP;
+	if (req->flags)
+		return -EINVAL;
+	ret = gpup_status(p, 0);
+	if (ret)
+		return ret;
+	ret = file_permission(source, MAY_READ | MAY_WRITE);
+	if (ret)
+		return ret;
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0)
+		return fd;
+	peer = dentry_open(&source->f_path, O_RDWR, current_cred());
+	if (IS_ERR(peer)) {
+		ret = PTR_ERR(peer);
+		goto fail;
+	}
+	new_file = peer->private_data;
+	if (peer->f_op != source->f_op || !new_file || new_file == file ||
+	    new_file->minor != file->minor || !new_file->driver_priv) {
+		ret = -ENODEV;
+		goto drop;
+	}
+	ret = gpup_status(p, 0);
+	if (ret)
+		goto drop;
+	/* Returning the fd directly avoids a copy_to_user after fd_install. */
+	fd_install(fd, peer);
+	return fd;
+
+drop:
+	fput(peer);
+fail:
+	put_unused_fd(fd);
+	return ret;
 }
 
 static int gpup_submit_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
@@ -469,6 +525,7 @@ static int create_buffer(struct drm_device *dev, void *data, struct drm_file *fi
 
 static const struct drm_ioctl_desc gpup_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(DXGDRM_CREATE, create_buffer, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(GPUP_NEW_CLIENT, gpup_new_client_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(GPUP_BIND, gpup_bind_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(GPUP_RETIRE, gpup_retire_ioctl, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(GPUP_HEALTH, gpup_health_ioctl, DRM_RENDER_ALLOW),

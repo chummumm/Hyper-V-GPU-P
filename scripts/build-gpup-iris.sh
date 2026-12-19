@@ -30,7 +30,7 @@ patch -s --batch --fuzz=0 -p1 <"$src/wait-loss.patch"
 cp "$src/gpup_anv.c" "$src/gpup_external.h" src/intel/vulkan/
 dest=src/gallium/drivers/iris/gpup
 mkdir "$dest"
-cp "$src"/{wddm.c,wddm.h,iris_gpup.h} "$root/native/gpup"/{device.h,transport.h,nodes.h,hw.h,backend.h,intel_backend.h,intel_targets.h,arl_backend.h,arl_abi.h} \
+cp "$src"/{wddm.c,wddm.h,iris_gpup.h,render-client.h} "$root/native/gpup"/{device.h,transport.h,nodes.h,hw.h,backend.h,intel_backend.h,intel_targets.h,arl_backend.h,arl_abi.h} \
    "$root"/kernel/gpup/{gpup_drm.h,dxgdrm.h,intel_devices.h} "$dxg/d3dkmthk.h" "$dest/"
 if [[ ${GPUP_RUSTICL_ONLY:-0} == 1 ]]; then
    patch -s --batch --fuzz=0 -p1 < "$root/mesa/rusticl/va-sharing.patch"
