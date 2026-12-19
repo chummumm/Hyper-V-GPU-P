@@ -97,15 +97,21 @@ struct vpp_program {
 
 
 enum { FIRST_STATE = 8192, SECOND_STATE = 12288 };
+struct caption_texture {
+   struct gpup_frame frame;
+   uint64_t serial;
+   unsigned stride, height, first, end;
+   float alpha;
+   bool premultiplied;
+};
 struct render_context {
    struct gpu gpu;
    struct import_cache cache;
    uint64_t submitted, completions;
-   struct gpup_frame atlas;
-   uint64_t serial;
-   unsigned atlas_stride, atlas_height, first, end;
-   float alpha;
-   bool premultiplied, scale;
+   // Allocate the second texture only on a change with a reader in flight.
+   struct caption_texture atlas[2];
+   unsigned recent;
+   bool sampled, scale;
 };
 
 void gpup_3d_counters(struct gpu *g, struct gpup_3d_stats *out) {
@@ -157,7 +163,7 @@ int gpup_3d_close(struct gpu *g) {
       rc=gpup_finish_planes(g);
    if (!rc && g->pending) rc=complete_hw(g);
    rc |= clear_imports(g, &ctx->cache);
-   rc |= release_frame(g, &ctx->atlas);
+   for (unsigned i = 0; i < 2; i++) rc |= release_frame(g, &ctx->atlas[i].frame);
    rc |= shutdown_hw(g);
    free(g);
    return rc;
@@ -272,20 +278,32 @@ static struct intel_buf plane(const struct video_view *v, uintptr_t base, unsign
 
 // Upload only the subtitle texture. A retained subtitle stays resident
 // across video frames. Filtering premultiplied pixels avoids colored halos.
-static int caption_texture(struct render_context *ctx, const struct caption *c, struct intel_buf *out) {
+static bool caption_matches(const struct caption_texture *t, const struct caption *c) {
+   return t->serial == c->serial && t->alpha == c->alpha && t->premultiplied == c->premultiplied;
+}
+
+static int caption_texture(struct render_context *ctx, const struct caption *c, struct intel_buf *out,
+                           unsigned *index, bool busy) {
    if (!c->width || !c->height || c->width > 3840 || c->height > 2160 || !c->serial ||
        c->end>c->height || c->first>c->end || !(c->alpha>=0.f && c->alpha<=1.f))
       return -1;
    unsigned stride = (c->width*4 + 127) & ~127u;
    unsigned size = (stride*c->height + UNIT-1) & ~(UNIT-1);
-   struct gpup_frame *f = &ctx->atlas;
+   unsigned i = ctx->recent;
+   if (!caption_matches(&ctx->atlas[i], c) &&
+       ((busy && ctx->sampled) || caption_matches(&ctx->atlas[i ^ 1], c)))
+      i ^= 1;
+   struct caption_texture *t = &ctx->atlas[i];
+   struct gpup_frame *f = &t->frame;
+   *index = i;
    if (f->size != size) {
-      ctx->serial = 0;
-      ctx->atlas_stride = 0;
-      if (release_frame(&ctx->gpu, f) || acquire_frame(&ctx->gpu, f, size, -1))
-         return -1;
+      t->serial = 0;
+      t->stride = 0;
+      if (release_frame(&ctx->gpu, f)) return -1;
+      if (acquire_frame(&ctx->gpu, f, size, -1))
+         return busy && ctx->sampled && !ctx->gpu.failed ? -EAGAIN : -1;
    }
-   if (ctx->serial != c->serial || ctx->alpha != c->alpha || ctx->premultiplied != c->premultiplied) {
+   if (!caption_matches(t,c)) {
       struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE};
       uint8_t *base = mmap(NULL, size, PROT_WRITE | PROT_READ, MAP_SHARED, f->prime, 0);
       if (base == MAP_FAILED)
@@ -294,20 +312,20 @@ static int caption_texture(struct render_context *ctx, const struct caption *c, 
          munmap(base, size);
          return -1;
       }
-      ctx->serial = 0;
+      t->serial = 0;
       // Clear only rows left behind by the previous caption. A new atlas
       // or a changed layout has no valid row history.
-      if (ctx->atlas_stride != stride || ctx->atlas_height != c->height) {
+      if (t->stride != stride || t->height != c->height) {
          memset(base, 0, size);
       } else {
-         unsigned top = c->first < ctx->end ? c->first : ctx->end;
-         unsigned bottom = c->end > ctx->first ? c->end : ctx->first;
-         if (ctx->first < top)
-            memset(base + ctx->first*stride, 0, (top-ctx->first)*stride);
-         if (bottom < ctx->end)
-            memset(base + bottom*stride, 0, (ctx->end-bottom)*stride);
+         unsigned top = c->first < t->end ? c->first : t->end;
+         unsigned bottom = c->end > t->first ? c->end : t->first;
+         if (t->first < top)
+            memset(base + t->first*stride, 0, (top-t->first)*stride);
+         if (bottom < t->end)
+            memset(base + bottom*stride, 0, (t->end-bottom)*stride);
       }
-      ctx->atlas_stride = 0;
+      t->stride = 0;
       for (unsigned y = c->first; y < c->end; y++) {
          const uint8_t *in = c->pixels + y*c->width*4;
          uint8_t *row = base + y*stride;
@@ -326,13 +344,13 @@ static int caption_texture(struct render_context *ctx, const struct caption *c, 
       int err = ioctl(f->prime, DMA_BUF_IOCTL_SYNC, &sync);
       munmap(base, size);
       if (err) return -1;
-      ctx->atlas_stride = stride;
-      ctx->atlas_height = c->height;
-      ctx->first = c->first;
-      ctx->end = c->end;
-      ctx->serial = c->serial;
-      ctx->alpha = c->alpha;
-      ctx->premultiplied = c->premultiplied;
+      t->stride = stride;
+      t->height = c->height;
+      t->first = c->first;
+      t->end = c->end;
+      t->serial = c->serial;
+      t->alpha = c->alpha;
+      t->premultiplied = c->premultiplied;
    }
    *out = (struct intel_buf){.width=c->width, .height=c->height, .handle=4,
                              .bpp=32, .depth=32, .mocs_index=5, .tiling=I915_TILING_NONE,
@@ -395,8 +413,12 @@ static int process_planes(struct gpu *g, bool extend, int prime, uintptr_t sourc
    bool dual = plan->color != VIDEO_KEEP;
    bool transform = !extend && (plan->rotation || plan->mirror ||
                                plan->width != src->width || plan->height != src->height);
-   if (blend && (!plan->caption || caption_texture(ctx, overlay, &layer)))
-      return -1;
+   unsigned atlas = ctx->recent;
+   if (blend) {
+      if (!plan->caption) return -1;
+      int rc = caption_texture(ctx, overlay, &layer, &atlas, ahead != 0);
+      if (rc) return rc;
+   }
    if (compute) {
       struct gpup_vpp v={
          .in_pitch=src->layout.pitch, .in_uv=src->layout.uv, .in_10=src->layout.tenbit,
@@ -405,7 +427,7 @@ static int process_planes(struct gpu *g, bool extend, int prime, uintptr_t sourc
          .height=extend?src->height:plan->height, .rotation=plan->rotation, .mirror=plan->mirror,
          .linear=plan->linear, .extend=extend, .conversion=plan->color,
          .caption=blend ? plan->caption : SUB_NONE, .atlas_lo=layer.addr.offset,
-         .atlas_hi=layer.addr.offset>>32, .caption_pitch=ctx->atlas_stride,
+         .atlas_hi=layer.addr.offset>>32, .caption_pitch=layer.surface[0].stride,
          .caption_width=layer.width, .caption_height=layer.height,
          .first=overlay->first, .end=overlay->end
       };
@@ -420,6 +442,8 @@ static int process_planes(struct gpu *g, bool extend, int prime, uintptr_t sourc
                                        batch,CS_SLOT,source,target,args,groups);
       if (!words || submit_slot(g,words,GPUP_COMPUTE,offset,ahead)) return -1;
       ctx->submitted++;
+      ctx->recent = atlas;
+      ctx->sampled = blend;
       return extend ? gpup_finish_planes(g) : 0;
    }
    _Static_assert(SECOND_STATE+PQ_PROGRAM+4096<=UNIT, "render state fits one slot");
@@ -459,6 +483,8 @@ static int process_planes(struct gpu *g, bool extend, int prime, uintptr_t sourc
       len[i] = b.pos;
    }
    if (submit_planes(g, len[0], len[1], offset, ahead)) return -1;
+   ctx->recent = atlas;
+   ctx->sampled = blend;
    // The padding scratch image is consumed immediately by the encoder.
    return extend ? gpup_finish_planes(g) : 0;
 }

@@ -48,8 +48,17 @@ grep "native-VA AVC encoded=$n IDR=$(((n+gop-1)/gop)) P=$((n-(n+gop-1)/gop))$" "
 if cmp -s "$scratch/prime.264" "$scratch/va.264"; then
   echo 'VA-vs-PRIME=identical'
 else
-  echo 'VA-vs-PRIME=different' >&2
-  exit 1
+  # The VA application can supply its own SPS/PPS, level, VUI and SEI.
+  # Keep byte identity mandatory above for two runs of the same API.
+  # Compare all reconstructed pictures across different header producers.
+  for mode in prime va; do
+    "$ff" -nostdin -v error -xerror -i "$scratch/$mode.264" -an -fps_mode passthrough \
+      -pix_fmt nv12 -f framehash -hash sha256 "$scratch/$mode.hash"
+    awk -F, '!/^#/ {print $5, $6}' "$scratch/$mode.hash" >"$scratch/$mode.pixels"
+    [[ $(wc -l <"$scratch/$mode.pixels") == "$n" ]]
+  done
+  cmp "$scratch/prime.pixels" "$scratch/va.pixels"
+  echo 'VA-vs-PRIME=different bitstreams, identical reconstructed pictures'
 fi
 for mode in prime upload va; do
   "$ff" -nostdin -v error -xerror -i "$scratch/$mode.264" -f null -

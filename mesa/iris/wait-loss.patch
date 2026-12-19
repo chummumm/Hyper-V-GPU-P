@@ -1,0 +1,54 @@
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -1476,4 +1476,5 @@
+     struct vk_physical_device                   vk;
+    bool is_gpup;
++   bool gpup_low_priority;
+ 
+     /* Link in anv_instance::physical_devices */
+@@ -1717,4 +1718,5 @@
+ 
+     struct vk_sync_type                         sync_syncobj_type;
++    struct vk_sync_type                         gpup_drm_sync;
+     const struct vk_sync_type *                 sync_types[2];
+ 
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -38,4 +38,28 @@
+ static simple_mtx_t physical_budgets_mutex = SIMPLE_MTX_INITIALIZER;
+ static struct list_head physical_budgets = {&physical_budgets, &physical_budgets};
++
++/* A failed submission cannot signal a userspace-owned DRM syncobj.
++ * Split long waits so a blocked client notices a retired render file,
++ * including waits already in the kernel when the loss occurred.
++ * The ordinary path only waits for the requested objects. */
++static VkResult
++anv_gpup_wait_many(struct vk_device *vk, uint32_t count,
++                   const struct vk_sync_wait *waits,
++                   enum vk_sync_wait_flags flags, uint64_t deadline)
++{
++   struct anv_device *dev = (struct anv_device *)vk;
++   const struct vk_sync_type *sync = &dev->physical->gpup_drm_sync;
++
++   for (;;) {
++      if (vk_device_is_lost_no_report(vk))
++         return VK_ERROR_DEVICE_LOST;
++      uint64_t end = deadline ? MIN2(deadline, os_time_get_absolute_timeout(100000000ull)) : 0;
++      VkResult result = sync->wait_many(vk, count, waits, flags, end);
++      if (result != VK_TIMEOUT || end == deadline)
++         return result;
++      if (gpup_device_lost(dev->gpup))
++         return vk_device_set_lost(vk, "GPU-P context retired during syncobj wait");
++   }
++}
+ 
+ static void
+@@ -3185,4 +3209,8 @@
+    assert(device->sync_syncobj_type.features & VK_SYNC_FEATURE_CPU_WAIT);
+ 
++   if (device->is_gpup && device->sync_syncobj_type.wait_many) {
++      device->gpup_drm_sync = device->sync_syncobj_type;
++      device->sync_syncobj_type.wait_many = anv_gpup_wait_many;
++   }
+    device->sync_types[0] = &device->sync_syncobj_type;
+    device->sync_types[1] = NULL;

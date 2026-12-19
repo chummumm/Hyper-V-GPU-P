@@ -1,0 +1,78 @@
+--- a/dxgkrnl.h
++++ b/dxgkrnl.h
+@@ -453 +453 @@
+-extern atomic64_t gpup_host_reads;
++extern atomic64_t gpup_host_reads, gpup_live_fences;
+--- a/dxgmodule.c
++++ b/dxgmodule.c
+@@ -176,10 +175,0 @@
+-}
+-
+-static void dxg_signal_dma_fence(struct dxghostevent *eventhdr)
+-{
+-	struct dxgsyncpoint *event = (struct dxgsyncpoint *)eventhdr;
+-
+-	DXG_TRACE("syncpoint: %px, fence: %lld", event, event->fence_value);
+-	event->fence_value++;
+-	list_del(&eventhdr->host_event_list_entry);
+-	dma_fence_signal(&event->base);
+@@ -245,0 +236 @@
++	struct dxgsyncpoint *signal = NULL;
+@@ -258,3 +249,9 @@
+-			else if (event->event_type == dxghostevent_dma_fence)
+-				dxg_signal_dma_fence(event);
+-			else
++			else if (event->event_type == dxghostevent_dma_fence) {
++				struct dxgsyncpoint *pt;
++
++				pt = container_of(event, struct dxgsyncpoint, hdr);
++				if (kref_get_unless_zero(&pt->base.refcount)) {
++					list_del_init(&event->host_event_list_entry);
++					signal = pt;
++				}
++			} else
+@@ -265,0 +263,6 @@
++	/* A callback may drop the last sync_file. Neither the callback nor
++	 * the final put may run under the event-list lock. */
++	if (signal) {
++		dma_fence_signal(&signal->base);
++		dma_fence_put(&signal->base);
++	}
+@@ -269,0 +273 @@
++	unsigned long flags;
+@@ -274 +278 @@
+-	spin_lock_irq(&dxgglobal->host_event_list_mutex);
++	spin_lock_irqsave(&dxgglobal->host_event_list_mutex, flags);
+@@ -284 +288 @@
+-	spin_unlock_irq(&dxgglobal->host_event_list_mutex);
++	spin_unlock_irqrestore(&dxgglobal->host_event_list_mutex, flags);
+@@ -990 +994 @@
+-MODULE_VERSION("0.5.0");
++MODULE_VERSION("0.6.0");
+--- a/dxgsyncfile.c
++++ b/dxgsyncfile.c
+@@ -60,0 +61 @@
++	bool shared = false;
+@@ -105,0 +107 @@
++	atomic64_inc(&gpup_live_fences);
+@@ -132,0 +135 @@
++			shared = true;
+@@ -172 +175 @@
+-	if (syncobj && syncobj->shared)
++	if (shared)
+@@ -455,0 +459 @@
++	atomic64_dec(&gpup_live_fences);
+@@ -457,11 +460,0 @@
+-}
+-
+-static bool dxgdmafence_signaled(struct dma_fence *fence)
+-{
+-	struct dxgsyncpoint *syncpoint;
+-
+-	syncpoint = to_syncpoint(fence);
+-	if (syncpoint == 0)
+-		return true;
+-	return __dma_fence_is_later(syncpoint->fence_value, fence->seqno,
+-		fence->ops);
+@@ -479 +471,0 @@
+-	.signaled = dxgdmafence_signaled,

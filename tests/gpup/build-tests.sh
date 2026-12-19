@@ -20,7 +20,14 @@ cd "$1"
  -l:libva.so.2 -l:libva-drm.so.2 -lm -o check-vpp
 "${CC:-cc}" -O2 -Wall -Werror -I"$MESA/include" "$root/tests/gpup/check-vulkan12.c" \
  -l:libvulkan.so.1 -o check-vulkan12
-for test in backend xe nodes engines state fences identity contract; do
+"${CC:-cc}" -O2 -Wall -Werror -I"$MESA/include" "$root/tests/gpup/vk-msaa.c" \
+ -l:libvulkan.so.1 -o vk-msaa
+"${CC:-cc}" -O2 -Wall -Werror -pthread -D_GNU_SOURCE -I"$MESA/include" -I"$root/kernel/gpup" \
+ -isystem "${DRMINC:-/usr/include/libdrm}" "$root/tests/gpup/vk-retire.c" -l:libvulkan.so.1 -o vk-retire
+"${CC:-cc}" -fPIC -shared -O2 -Wall -Werror -I"$MESA/include" -I"$MESA/src/gbm/main" \
+ -isystem "${DRMINC:-/usr/include/libdrm}" "$root/tests/gpup/image-share.c" \
+ -l:libvulkan.so.1 -l:libEGL.so.1 -l:libGL.so.1 -l:libgbm.so.1 -o image-share.so
+for test in backend xe nodes engines state fences priority identity contract; do
   "${CC:-cc}" -O2 -Wall -Werror -Wno-unused-function -I"$root/native/gpup" \
     -I"$root/kernel/gpup" -isystem "${DRMINC:-/usr/include/libdrm}" -I"$DXG" \
     "$root/tests/gpup/$test.c" -o "$test"

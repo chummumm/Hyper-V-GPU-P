@@ -1,0 +1,18 @@
+--- a/src/gallium/drivers/iris/iris_resource.c
++++ b/src/gallium/drivers/iris/iris_resource.c
+@@ -2472,2 +2472,15 @@
+ 
++   /* Local GPU-P buffers are CPU-mappable shmem. After synchronizing
++    * the existing BO, read that mapping directly. This avoids the
++    * extra BLORP staging blit seen on short non-aligned readbacks.
++    * Keep the normal checks for images, imports and nonblocking maps.
++    */
++   if (read && !(usage & PIPE_MAP_DONTBLOCK) &&
++       res->base.b.target == PIPE_BUFFER &&
++       res->surf.tiling == ISL_TILING_LINEAR &&
++       !iris_bo_is_imported(res->bo) &&
++       iris_gpup_device(res->bo->bufmgr) &&
++       !isl_aux_usage_has_compression(res->aux.usage))
++      return !iris_has_invalid_primary(res, level, 1, box->z, box->depth);
++
+    /* We want to avoid uncached reads because they are slow. */

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Use a dedicated guest. RETIRE intentionally increments the loss counter once.
+# Use a dedicated guest. RETIRE increments the loss counter once, twice with GPUP_TEST_VK14.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 objects=$(realpath -e "$1")
@@ -20,8 +20,26 @@ fi
 ./contract
 ./fences
 gpup-run ./check-vulkan12 --core13
-gpup-run vainfo --display drm --device /dev/dri/renderD128 >"$out/va" 2>&1
-grep 'Driver version' "$out/va"
+if [[ ${GPUP_TEST_VK14:-0} == 1 ]]; then
+    ./priority
+    gpup-run ./vk-msaa
+    if [[ ${GPUP_TEST_TILE64:-0} == 1 ]]; then
+        INTEL_DEBUG=bat,nocolor gpup-run ./vk-msaa 1 >"$out/batch" 2>&1
+        # Assert actual surface state. Vulkan OPTIMAL alone is ambiguous.
+        grep -Eq 'Tile Mode: [[:digit:]]+ \(TILE64\)' "$out/batch"
+        echo 'Tile64 surface state seen in the submitted commands'
+    fi
+    large=()
+    if [[ ${GPUP_TEST_1G:-0} == 1 ]]; then large+=(--large); fi
+    gpup-run ./check-vulkan12 --core14 128 "${large[@]}"
+    gpup-run ./vk-retire
+fi
+gpup-run python3 -B "$here/image-share.py"
+gpup-run ./check-vpp
+if command -v vainfo >/dev/null; then
+    gpup-run vainfo --display drm --device /dev/dri/renderD128 >"$out/va" 2>&1
+    grep 'Driver version' "$out/va"
+fi
 if [[ ${GPUP_TEST_RUSTICL:-0} == 1 ]]; then
     gpup-rusticl python3 "$here/rusticl.py" "${GPUP_PREFIX:-/opt/gpup}/rusticl/libRusticlOpenCL.so.1"
 fi

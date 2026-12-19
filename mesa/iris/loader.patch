@@ -1,0 +1,24 @@
+--- a/src/loader/loader.c
++++ b/src/loader/loader.c
+@@ -825,12 +825,15 @@
+ #endif
+ 
++   /* The Microsoft virtual PCI adapter identifies the transport,
++    * not the GPU. Resolve our DRM node before matching PCI vendors. */
++   char *kernel_driver = loader_get_kernel_driver_name(fd);
++   if (kernel_driver && !strcmp(kernel_driver, "gpup")) {
++      free(kernel_driver);
++      return strdup("iris");
++   }
+    driver = loader_get_pci_driver(fd);
+    if (!driver)
+-      driver = loader_get_kernel_driver_name(fd);
+-
+-   if (driver && !strcmp(driver, "gpup")) {
+-      free(driver);
+-      return strdup("iris");
+-   }
++      return kernel_driver;
++   free(kernel_driver);
+    return driver;
+ }

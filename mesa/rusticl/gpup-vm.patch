@@ -1,0 +1,186 @@
+--- a/src/gallium/drivers/iris/iris_screen.c
++++ b/src/gallium/drivers/iris/iris_screen.c
+@@ -485,0 +486,5 @@
++   if (iris_gpup_device(screen->bufmgr)) {
++      /* Match the usable IRIS_MEMZONE_OTHER interval in the GPU-P backend. */
++      caps->min_vma = (1ull << 39);
++      caps->max_vma = devinfo->gtt_size - (4ull << 30) - 1;
++   }
+--- a/src/gallium/drivers/iris/iris_bufmgr.c
++++ b/src/gallium/drivers/iris/iris_bufmgr.c
+@@ -424,3 +424 @@
+-   if (address)
+-      return bufmgr->kmd_backend->gem_vm_bind(bo, 0);
+-   else
++   if (!address)
+@@ -427,0 +426,5 @@
++   if (bufmgr->kmd_backend->gem_vm_bind(bo, 0))
++      return true;
++   /* The frontend still owns this range on failure. */
++   bo->address = 0;
++   return false;
+--- a/src/gallium/frontends/rusticl/core/platform.rs
++++ b/src/gallium/frontends/rusticl/core/platform.rs
+@@ -206,4 +206,6 @@
+-        // Allocate 1/8 of the available VM. No specific reason for this limit. Might have to bump
+-        // this later, but it's probably fine as there is plenty of VM available.
+-        let size = NonZeroU64::new((end.get() / 8).next_power_of_two())?;
+-        if start > size {
++        // Only the intersection of the devices' usable heaps is reservable.
++        // The first aligned address can be well above the heap's length.
++        let bytes = end.get().checked_sub(start.get())?.checked_add(1)?;
++        let size = NonZeroU64::new((bytes / 8).checked_next_power_of_two()?)?;
++        let base = NonZeroU64::new(start.get().checked_next_multiple_of(size.get())?)?;
++        if base.get().checked_add(size.get() - 1)? > end.get() {
+@@ -215 +217 @@
+-            allocs.push(dev.screen().alloc_vm(size, size)?);
++            allocs.push(dev.screen().alloc_vm(base, size)?);
+@@ -219 +221 @@
+-            vm: Mutex::new(VM::new(size, size)),
++            vm: Mutex::new(VM::new(base, size)),
+--- a/src/gallium/frontends/rusticl/core/context.rs
++++ b/src/gallium/frontends/rusticl/core/context.rs
+@@ -55 +55,3 @@
+-struct SVMAlloc {
++// Retain the reservation even when mmap or a later pipe allocation
++// fails. Drop the bindings before recycling an address for another buffer.
++struct SvmStorage {
+@@ -57,0 +60,20 @@
++    host: usize,
++}
++
++impl Drop for SvmStorage {
++    fn drop(&mut self) {
++        if let Some(vma) = self.vma {
++            if self.host != 0 {
++                // SAFETY: the fixed mapping succeeded for this reservation.
++                unsafe { munmap(self.host as *mut c_void, self.layout.size()); }
++            }
++            let size = NonZeroU64::new(self.layout.pad_to_align().size() as u64).unwrap();
++            Platform::get().vm.as_ref().unwrap().lock().unwrap().free(vma, size);
++        } else if self.host != 0 {
++            // SAFETY: this storage owns the allocation made with this layout.
++            unsafe { alloc::dealloc(self.host as *mut u8, self.layout); }
++        }
++    }
++}
++
++struct SVMAlloc {
+@@ -58,0 +81 @@
++    storage: SvmStorage,
+@@ -63 +86 @@
+-        self.layout.size()
++        self.storage.layout.size()
+@@ -69,7 +92 @@
+-        if let Some(vma) = self.vma {
+-            let address = vma.get() as usize as *mut c_void;
+-            unsafe {
+-                let ret = munmap(address, self.size());
+-                debug_assert_eq!(0, ret);
+-            }
+-
++        if self.storage.vma.is_some() {
+@@ -80,14 +96,0 @@
+-            }
+-
+-            Platform::get()
+-                .vm
+-                .as_ref()
+-                .unwrap()
+-                .lock()
+-                .unwrap()
+-                .free(vma, NonZeroU64::new(self.size() as u64).unwrap());
+-        } else {
+-            // SAFETY: we make sure that svm_pointer is a valid allocation and reuse the same layout
+-            // from the allocation
+-            unsafe {
+-                alloc::dealloc(self.alloc.host_ptr().cast(), self.layout);
+@@ -292 +295,2 @@
+-        alignment = cmp::max(alignment, NonZeroU64::new(0x1000).unwrap());
++        // GPU-P uses a separate 64 KiB binding for every GEM object.
++        alignment = cmp::max(alignment, NonZeroU64::new(0x10000).unwrap());
+@@ -299,10 +303 @@
+-        // clSVMAlloc will fail if size is 0 or > CL_DEVICE_MAX_MEM_ALLOC_SIZE value
+-        // for any device in context.
+-        // Verify that the requested size, once adjusted to be a multiple of
+-        // alignment, fits within the maximum allocation size. While
+-        // `from_size_align()` ensures that the allocation will fit in host memory,
+-        // the maximum allocation may be smaller due to limitations from gallium or
+-        // devices.
+-        // let size_aligned = layout.pad_to_align().size();
+-
+-        // allocate a vma if one of the devices doesn't support system SVM
++        let span = NonZeroU64::new(layout.pad_to_align().size() as u64).unwrap();
+@@ -313 +308 @@
+-                    .alloc(size, alignment)
++                    .alloc(span, alignment)
+@@ -319,0 +315 @@
++        let mut storage = SvmStorage { layout, vma, host: 0 };
+@@ -369,0 +366 @@
++        storage.host = ptr as usize;
+@@ -372,20 +369,26 @@
+-        for dev in self.svm_devs() {
+-            let size: u32 = size.get().try_into().map_err(|_| CL_OUT_OF_HOST_MEMORY)?;
+-
+-            // For system SVM devices we simply create a userptr resource.
+-            let res = if dev.system_svm_supported() {
+-                dev.screen()
+-                    .resource_create_buffer_from_user(size, ptr, PIPE_BIND_GLOBAL, 0)
+-            } else {
+-                dev.screen().resource_create_buffer(
+-                    size,
+-                    ResourceType::Normal,
+-                    PIPE_BIND_GLOBAL,
+-                    PIPE_RESOURCE_FLAG_FRONTEND_VM,
+-                )
+-            };
+-
+-            let res = res.ok_or(CL_OUT_OF_RESOURCES)?;
+-            if !dev.system_svm_supported() {
+-                if Platform::dbg().memory {
+-                    eprintln!("assigning {address:x} to {res:?}");
++        let result = (|| -> CLResult<()> {
++            for dev in self.svm_devs() {
++                let size: u32 = size.get().try_into().map_err(|_| CL_OUT_OF_HOST_MEMORY)?;
++
++                // For system SVM devices we simply create a userptr resource.
++                let res = if dev.system_svm_supported() {
++                    dev.screen()
++                        .resource_create_buffer_from_user(size, ptr, PIPE_BIND_GLOBAL, 0)
++                } else {
++                    dev.screen().resource_create_buffer(
++                        size,
++                        ResourceType::Normal,
++                        PIPE_BIND_GLOBAL,
++                        PIPE_RESOURCE_FLAG_FRONTEND_VM,
++                    )
++                };
++
++                let res = res.ok_or(CL_OUT_OF_RESOURCES)?;
++                if !dev.system_svm_supported() {
++                    if Platform::dbg().memory {
++                        eprintln!("assigning {address:x} to {res:?}");
++                    }
++
++                    if !dev.screen().resource_assign_vma(&res, address) {
++                        return Err(CL_OUT_OF_RESOURCES);
++                    }
+@@ -394,2 +397,8 @@
+-                if !dev.screen().resource_assign_vma(&res, address) {
+-                    return Err(CL_OUT_OF_RESOURCES);
++                buffers.insert(dev, res);
++            }
++            Ok(())
++        })();
++        if let Err(err) = result {
++            for (dev, res) in &buffers {
++                if !dev.system_svm_supported() {
++                    dev.screen().resource_assign_vma(res, 0);
+@@ -398,2 +407 @@
+-
+-            buffers.insert(dev, res);
++            return Err(err);
+@@ -405,2 +413 @@
+-                layout: layout,
+-                vma,
++                storage,

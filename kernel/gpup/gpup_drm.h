@@ -27,7 +27,9 @@
  X(SIGNALSYNCHRONIZATIONOBJECTFROMGPU, 17) \
  X(CREATESYNCFILE, 18) \
  X(GETDEVICESTATE, 19) \
- X(WAITFORSYNCHRONIZATIONOBJECTFROMGPU, 20)
+ X(WAITFORSYNCHRONIZATIONOBJECTFROMGPU, 20) \
+ X(SETCONTEXTSCHEDULINGPRIORITY, 21) \
+ X(GETCONTEXTSCHEDULINGPRIORITY, 22)
 
 enum gpup_operation {
 #define GPUP_ENUM(name, id) GPUP_OP_##name = id,
@@ -63,6 +65,10 @@ struct gpup_bind {
 #define GPUP_CAP_HEALTH    (1U << 2)
 /* Automatic Xe family selection and metadata-based node routing. */
 #define GPUP_CAP_XE_ROUTES (1U << 3)
+/* One GiB GEM objects require the page-list transport. Keep the original
+ * allocation bound for older kernels and for the media/compute APIs. */
+#define GPUP_CAP_LARGE_GEM (1U << 4)
+#define GPUP_LARGE_GEM_SIZE (1ULL << 30)
 #define GPUP_CAP_REQUIRED  (GPUP_CAP_GEM_BIND | GPUP_CAP_GUARDED | GPUP_CAP_HEALTH)
 
 struct gpup_health {

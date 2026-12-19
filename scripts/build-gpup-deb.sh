@@ -11,8 +11,8 @@ inputs=$(realpath -e "$1")
 out=$(realpath -m "$2")
 shift 2
 : "${WSL_SRC:?pinned WSL source}" "${MESA:?Mesa source}" "${DRM_SRC:?libdrm source}"
-: "${VA_SRC:?libva source}" "${VA:?libva headers}"
-for src in "$MESA" "$DRM_SRC" "$VA_SRC" "$WSL_SRC"; do
+: "${MESA_LIBCLC_SRC:?mesa-libclc llvm_21 checkout}" "${VA_SRC:?libva source}" "${VA:?libva headers}"
+for src in "$MESA" "$DRM_SRC" "$VA_SRC" "$WSL_SRC" "$MESA_LIBCLC_SRC"; do
     case "$out/" in "$(realpath -e "$src")/"*) echo "Choose an output outside source directories" >&2; exit 2;; esac
 done
 for path in licenses runtime-licenses compiler/usr runtime igc-license; do
@@ -27,6 +27,10 @@ for dir in runtime compiler; do ln -s "$inputs/$dir" "$stage/$dir"; done
 cp -a "$inputs"/{licenses,runtime-licenses,igc-license} "$stage/"
 "$scripts/prepare-gpup.sh" "$WSL_SRC" "$stage/src/gpup-$module"
 export DXG="$stage/src/gpup-$module/include/uapi/misc"
+export GPUP_CLC="$out/mesa-libclc"
+"$scripts/build-mesa-libclc.sh" "$MESA_LIBCLC_SRC" "$GPUP_CLC"
+install -d "$stage/licenses/mesa-libclc"
+install -m644 "$GPUP_CLC"/{revision,builtins.sha256,src/LICENSE.TXT} "$stage/licenses/mesa-libclc/"
 unset GPUP_RUSTICL_ONLY
 "$scripts/build-gpup.sh" "$out/driver" "$@"
 GPUP_RUSTICL_ONLY=1 "$scripts/build-gpup-iris.sh" "$out/driver/objects" "$out/rusticl" "$@"

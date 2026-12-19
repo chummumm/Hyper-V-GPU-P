@@ -43,7 +43,7 @@ export VK_DRIVER_FILES="$manifest" VK_LOADER_LAYERS_DISABLE='~implicit~'
 info=$(timeout -k 3 20 vulkaninfo --summary)
 grep -Eq 'Intel.*\(GPU-P [[:xdigit:]]{4}\)' <<<"$info"
 grep -Fq 'Mesa 26.3.2' <<<"$info"
-grep -Eq 'apiVersion[[:space:]]*=[[:space:]]*1\.3\.' <<<"$info"
+grep -Eq 'apiVersion[[:space:]]*=[[:space:]]*1\.[34]\.' <<<"$info"
 # The kiosk shell rejects surfaces larger than its configured output.
 for dim in 320x240 800x600 1280x720; do
   timeout -k 3 30 vkcube --wsi wayland --c 60 --width "${dim%x*}" --height "${dim#*x}"

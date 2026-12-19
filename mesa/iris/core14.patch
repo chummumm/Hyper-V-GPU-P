@@ -1,0 +1,161 @@
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -2987,5 +2987,13 @@
+          .engine_class = INTEL_ENGINE_CLASS_RENDER,
+       };
+-      family_count = 1;
++      if (pdevice->is_gpup) {
++         /* A compute-only API family backed by an independent WDDM
++          * context on the same physical render engine. */
++         pdevice->queue.families[family_count++] = (struct anv_queue_family) {
++            .queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
++            .queueCount = 1,
++            .engine_class = INTEL_ENGINE_CLASS_RENDER,
++         };
++      }
+    }
+    assert(family_count <= ANV_MAX_QUEUE_FAMILIES);
+@@ -3115,4 +3123,5 @@
+    device->info = devinfo;
+    device->is_gpup = true;
++   device->gpup_low_priority = gpup_has_low_priority(fd);
+    device->info.has_flat_ccs = false;
+    device->info.has_mmap_offset = false;
+@@ -3347,7 +3356,4 @@
+    device->vk.supported_extensions.EXT_memory_budget = false;
+    device->vk.supported_extensions.KHR_performance_query = false;
+-   device->vk.supported_extensions.KHR_global_priority = false;
+-   device->vk.supported_extensions.EXT_global_priority = false;
+-   device->vk.supported_extensions.EXT_global_priority_query = false;
+    get_features(device, &device->vk.supported_features);
+    get_properties(device, &device->vk.properties);
+@@ -3370,8 +3376,34 @@
+       f->vulkanMemoryModelDeviceScope && f->inlineUniformBlock && f->bufferDeviceAddress &&
+       f->descriptorBindingInlineUniformBlockUpdateAfterBind;
+-   device->vk.properties.apiVersion = core13 ? VK_API_VERSION_1_3 :
++   const uint64_t limit = gpup_max_bo_size(fd);
++   struct vk_properties *props = &device->vk.properties;
++   props->maxMemoryAllocationSize = MIN2(props->maxMemoryAllocationSize, limit);
++   props->maxBufferSize = MIN2(props->maxBufferSize, props->maxMemoryAllocationSize);
++   /* Check promoted core features, including the conditional protected
++    * pipeline requirement. Do not advertise large heaps to older modules. */
++   const bool core14 = core13 && ANV_API_VERSION >= VK_API_VERSION_1_4 &&
++      f->fullDrawIndexUint32 && f->imageCubeArray && f->independentBlend &&
++      f->sampleRateShading && f->drawIndirectFirstInstance && f->depthClamp &&
++      f->depthBiasClamp && f->samplerAnisotropy && f->fragmentStoresAndAtomics &&
++      f->shaderStorageImageExtendedFormats && f->shaderUniformBufferArrayDynamicIndexing &&
++      f->shaderSampledImageArrayDynamicIndexing && f->shaderStorageBufferArrayDynamicIndexing &&
++      f->shaderStorageImageArrayDynamicIndexing && f->shaderImageGatherExtended &&
++      f->shaderInt16 && f->largePoints && f->samplerYcbcrConversion &&
++      f->storageBuffer16BitAccess && f->variablePointers && f->variablePointersStorageBuffer &&
++      f->samplerMirrorClampToEdge && f->scalarBlockLayout &&
++      f->shaderUniformTexelBufferArrayDynamicIndexing &&
++      f->shaderStorageTexelBufferArrayDynamicIndexing && f->shaderInt8 &&
++      f->storageBuffer8BitAccess && f->globalPriorityQuery && f->shaderSubgroupRotate &&
++      f->shaderSubgroupRotateClustered && f->shaderFloatControls2 && f->shaderExpectAssume &&
++      f->bresenhamLines && f->vertexAttributeInstanceRateDivisor && f->indexTypeUint8 &&
++      f->maintenance5 && f->pushDescriptor && f->dynamicRenderingLocalRead && f->maintenance6 &&
++      f->pipelineRobustness &&
++      (!f->protectedMemory || f->pipelineProtectedAccess) &&
++      f->hostImageCopy &&
++      props->maxBufferSize >= (1ull << 30) &&
++      props->maxPushConstantsSize >= 256 && props->maxBoundDescriptorSets >= 7;
++   props->apiVersion = core14 ? VK_API_VERSION_1_4 : core13 ? VK_API_VERSION_1_3 :
+       core12 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
+-   device->vk.properties.conformanceVersion = (VkConformanceVersion){0};
+-   device->vk.properties.maxMemoryAllocationSize = 256ull << 20;
++   props->conformanceVersion = (VkConformanceVersion){0};
+    snprintf(device->vk.properties.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE,
+             "%.180s (GPU-P %04x)", device->info.name, device->info.pci_device_id);
+@@ -3487,4 +3519,11 @@
+                   (VkQueueFamilyGlobalPriorityPropertiesKHR *)ext;
+ 
++               if (pdevice->is_gpup) {
++                  properties->priorityCount = 0;
++                  if (pdevice->gpup_low_priority)
++                     properties->priorities[properties->priorityCount++] = VK_QUEUE_GLOBAL_PRIORITY_LOW;
++                  properties->priorities[properties->priorityCount++] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
++                  break;
++               }
+                /* Deliberately sorted low to high */
+                VkQueueGlobalPriority all_priorities[] = {
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -853,4 +853,27 @@
+          return vk_error(physical_device, VK_ERROR_INITIALIZATION_FAILED);
+ 
++      if (physical_device->is_gpup) {
++         const VkDeviceQueueGlobalPriorityCreateInfo *global =
++            vk_find_struct_const(pCreateInfo->pQueueCreateInfos[i].pNext,
++                                 DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO);
++         if (global && global->globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM &&
++             !(global->globalPriority == VK_QUEUE_GLOBAL_PRIORITY_LOW &&
++               physical_device->gpup_low_priority)) {
++            const VkPhysicalDeviceGlobalPriorityQueryFeatures *query =
++               vk_find_struct_const(pCreateInfo->pNext,
++                                    PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES);
++            const VkPhysicalDeviceVulkan14Features *core =
++               vk_find_struct_const(pCreateInfo->pNext, PHYSICAL_DEVICE_VULKAN_1_4_FEATURES);
++            /* With an explicit query contract the reported list is binding.
++             * Older clients may request low as a scheduling hint. Never
++             * request an elevated WDDM priority on their behalf. */
++            if ((query && query->globalPriorityQuery) ||
++                (core && core->globalPriorityQuery))
++               return vk_error(physical_device, VK_ERROR_INITIALIZATION_FAILED);
++            if (global->globalPriority > VK_QUEUE_GLOBAL_PRIORITY_MEDIUM)
++               return vk_error(physical_device, VK_ERROR_NOT_PERMITTED);
++         }
++      }
++
+       const struct anv_queue_family *family =
+          &physical_device->queue.families[pCreateInfo->pQueueCreateInfos[i].queueFamilyIndex];
+@@ -944,7 +967,6 @@
+    device->kmd_backend = physical_device->is_gpup ? anv_gpup_backend() : anv_kmd_backend_get(device->info->kmd_type);
+ 
+-   /* The physical device already owns the authorized GPUP render fd. */
+    device->fd = physical_device->is_gpup ?
+-      fcntl(physical_device->local_fd, F_DUPFD_CLOEXEC, 0) :
++      gpup_vk_open(physical_device->local_fd, physical_device->path) :
+       open(physical_device->path, O_RDWR | O_CLOEXEC);
+    if (device->fd == -1) {
+@@ -1489,5 +1511,8 @@
+  fail_fd:
+    intel_virtio_unref_fd(device->fd);
+-   close(device->fd);
++   if (device->physical->is_gpup)
++      gpup_vk_close(device->fd);
++   else
++      close(device->fd);
+  fail_device:
+    vk_device_finish(&device->vk);
+@@ -1643,5 +1668,8 @@
+    }
+ 
+-   close(device->fd);
++   if (device->physical->is_gpup)
++      gpup_vk_close(device->fd);
++   else
++      close(device->fd);
+ 
+    vk_device_finish(&device->vk);
+--- a/src/intel/vulkan/anv_queue.c
++++ b/src/intel/vulkan/anv_queue.c
+@@ -43,5 +43,17 @@
+       if (device->gpup) {
+          queue->exec_queue_id = gpup_new_queue(device->gpup, GPUP_RENDER);
+-         return queue->exec_queue_id ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
++         if (!queue->exec_queue_id)
++            return VK_ERROR_INITIALIZATION_FAILED;
++         const VkDeviceQueueGlobalPriorityCreateInfo *global =
++            vk_find_struct_const(pCreateInfo->pNext,
++                                 DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO);
++         if (global && global->globalPriority == VK_QUEUE_GLOBAL_PRIORITY_LOW &&
++             device->physical->gpup_low_priority &&
++             !gpup_low_priority(device->gpup, queue->exec_queue_id)) {
++            gpup_drop_queue(device->gpup, queue->exec_queue_id);
++            queue->exec_queue_id = 0;
++            return VK_ERROR_INITIALIZATION_FAILED;
++         }
++         return VK_SUCCESS;
+       }
+       return anv_i915_create_engine(device, queue, pCreateInfo);

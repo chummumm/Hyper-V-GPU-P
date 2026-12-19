@@ -1,0 +1,7 @@
+--- a/ioctl.c
++++ b/ioctl.c
+@@ -4634,0 +4635,4 @@
++	/* This interface can only lower the priority of the caller's own
++	 * context, or restore its normal class. Check the copied request. */
++	if (args.priority != -1 && args.priority != 0)
++		return -EINVAL;

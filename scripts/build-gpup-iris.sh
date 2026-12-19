@@ -21,13 +21,25 @@ cp -a "$mesa/." "$out/src/"
 cd "$out/src"
 patch -s --batch --fuzz=0 -p1 <"$src/mesa-$version.patch"
 patch -s --batch --fuzz=0 -p1 <"$src/queues.patch"
-cp "$src/gpup_anv.c" src/intel/vulkan/
+patch -s --batch --fuzz=0 -p1 <"$src/buffer-read.patch"
+patch -s --batch --fuzz=0 -p1 <"$src/core14.patch"
+patch -s --batch --fuzz=0 -p1 <"$src/loader.patch"
+patch -s --batch --fuzz=0 -p1 <"$src/gbm-display.patch"
+patch -s --batch --fuzz=0 -p1 <"$src/image-layout.patch"
+patch -s --batch --fuzz=0 -p1 <"$src/wait-loss.patch"
+cp "$src/gpup_anv.c" "$src/gpup_external.h" src/intel/vulkan/
 dest=src/gallium/drivers/iris/gpup
 mkdir "$dest"
 cp "$src"/{wddm.c,wddm.h,iris_gpup.h} "$root/native/gpup"/{device.h,transport.h,nodes.h,hw.h,backend.h,intel_backend.h,intel_targets.h,arl_backend.h,arl_abi.h} \
    "$root"/kernel/gpup/{gpup_drm.h,dxgdrm.h,intel_devices.h} "$dxg/d3dkmthk.h" "$dest/"
 if [[ ${GPUP_RUSTICL_ONLY:-0} == 1 ]]; then
    patch -s --batch --fuzz=0 -p1 < "$root/mesa/rusticl/va-sharing.patch"
+   patch -s --batch --fuzz=0 -p1 < "$root/mesa/rusticl/gpup-vm.patch"
+   clc=$(realpath -e "${GPUP_CLC:?run scripts/build-mesa-libclc.sh first}")
+   export PKG_CONFIG_PATH="$clc/prefix/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+   builtins="$clc/prefix/share/mesa-clc"
+   [[ $(pkg-config --variable=libexecdir mesa-libclc) == "$builtins" ]]
+   (cd "$builtins"; sha256sum --strict -c "$clc/builtins.sha256")
    cd "$out"
    meson setup build src --prefix=/opt/gpup --libdir=lib \
       -Dbuildtype=plain -Ddebug=false -Db_ndebug=true -Dc_args="-O1 -include $src/c23.h" \
@@ -36,6 +48,10 @@ if [[ ${GPUP_RUSTICL_ONLY:-0} == 1 ]]; then
       -Dvulkan-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
       -Dgallium-va=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
       -Dlibunwind=disabled -Dzstd=disabled --wrap-mode=nodownload "$@"
+   # No silent fallback to libclc from the distribution or dynamic loading.
+   for spv in spirv-mesa3d-.spv spirv64-mesa3d-.spv; do
+      grep -Fq "$builtins/$spv" build/build.ninja || exit 1
+   done
    target=src/gallium/targets/rusticl/libRusticlOpenCL.so.1.0.0
    ninja -C build "$target"
    "${STRIP:-strip}" -s -o lib/libRusticlOpenCL.so.1 "build/$target"

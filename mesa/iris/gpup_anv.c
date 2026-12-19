@@ -18,7 +18,8 @@ gpu_create(struct anv_device *dev, const struct intel_memory_class_instance **re
     * ANV reserves actual_size in the VA heap but writes only size bytes. */
    const uint64_t pad = (flags & ANV_BO_ALLOC_NULL_INITIALIZED_HEAP)
       ? intel_device_info_get_max_engine_prefetch(dev->info) : 0;
-   if (!size || size > (256ull << 20) || pad > (256ull << 20) - size)
+   const uint64_t limit = dev->physical->vk.properties.maxMemoryAllocationSize;
+   if (!size || size > limit || pad > limit - size)
       return 0;
    *actual = align64(size + pad, 65536);
    return gpup_create_bo(dev->fd, *actual);
@@ -147,6 +148,7 @@ gpu_submit(struct anv_queue *q, uint32_t nw, const struct vk_sync_wait *waits,
    if (!n)
       return gpu_run(q, NULL, 0, nw, waits, ns, signals, NULL);
    anv_cmd_buffer_chain_command_buffers(cmds, n);
+   anv_cmd_buffer_exec_batch_debug(q, n, cmds, perf, pass);
 #ifdef SUPPORT_INTEL_INTEGRATED_GPUS
    if (q->device->physical->memory.need_flush)
       anv_cmd_buffer_clflush(cmds, n);

@@ -11,9 +11,12 @@ import time
 params = Path('/sys/module/gpup/parameters')
 
 
+COUNTERS = ('open_files', 'bound_bytes', 'device_losses', 'quota_refusals',
+            'live_allocations', 'live_fences', 'generation')
+
+
 def counters():
-    return tuple(int((params / name).read_text()) for name in
-                 ('open_files', 'bound_bytes', 'device_losses', 'quota_refusals'))
+    return {name: int((params / name).read_text()) for name in COUNTERS}
 
 
 def active(proc):
@@ -32,7 +35,7 @@ def active(proc):
 
 def run(args):
     baseline = counters()
-    if baseline[0] or baseline[1]:
+    if any(baseline[k] for k in ('open_files', 'bound_bytes', 'live_allocations', 'live_fences')):
         raise RuntimeError('other GPU users are active')
     randomizer = random.Random(args.seed)
     transcode = [os.getenv('FFMPEG', 'ffmpeg'), '-nostdin', '-v', 'error', '-xerror',

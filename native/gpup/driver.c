@@ -1360,9 +1360,9 @@ static Status terminate(V c) {
    if (s->trace_pipeline)
       fprintf(stderr,"native-VA decode depth=%u concurrent=%u\n",s->decode_peak,s->decode_busy);
    if (s->trace_pipeline)
-      fprintf(stderr,"native-VA fences decode_vpp=%u vpp_vpp=%u to_encode=%u ready=%u cpu=%u rejected=%u vpp_depth=%u\n",
+      fprintf(stderr,"native-VA fences decode_vpp=%u vpp_vpp=%u to_encode=%u ready=%u cpu=%u rejected=%u vpp_depth=%u reused=%u\n",
               s->gpu_waits[0],s->gpu_waits[1],s->gpu_waits[2],s->ready_inputs,
-              s->cpu_waits,s->wait_errors,s->vpp_peak);
+              s->cpu_waits,s->wait_errors,s->vpp_peak,s->waits_reused);
    if (s->trace_pipeline)
       fprintf(stderr,"native-VA pipeline decode=%u vpp=%u encode=%u paired=%u triple=%u\n",
               s->deferred[0],s->deferred[1],s->deferred[2],s->pairs,s->triples);

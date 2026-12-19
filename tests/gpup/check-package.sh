@@ -34,7 +34,14 @@ for hook in preinst postinst prerm; do
 done
 module=$(sed -n 's/^PACKAGE_VERSION="\([0-9.]*\)"$/\1/p' "$root/kernel/gpup/dkms.conf")
 cmp "usr/src/gpup-$module/dkms.conf" "$root/kernel/gpup/dkms.conf"
-cmp "usr/src/gpup-$module/intel_devices.h" "$root/kernel/gpup/intel_devices.h"
+for file in gpup_drm.c intel_devices.h gpup_drm.h dxgdrm.h; do
+    cmp "usr/src/gpup-$module/$file" "$root/kernel/gpup/$file"
+done
+clc=usr/share/doc/hyperv-gpup/licenses/mesa-libclc
+test -s "$clc/LICENSE.TXT"
+test "$(cat "$clc/revision")" = "$(sed -n 's/^revision=//p' "$root/scripts/build-mesa-libclc.sh")"
+test "$(grep -Ec '^[[:xdigit:]]{64}  spirv(64)?-mesa3d-\.spv$' "$clc/builtins.sha256")" = 2
+test "$(dpkg-deb -f "$deb" Installed-Size)" -gt 0
 grep -Fxq 'AUTOINSTALL="yes"' "usr/src/gpup-$module/dkms.conf"
 grep -Fxq gpup usr/lib/modules-load.d/gpup.conf
 for cmd in gpup-probe gpup-wayland gpup-run gpup-video gpup-rusticl; do test -x "usr/bin/$cmd"; done
@@ -73,7 +80,7 @@ import json, pathlib, sys
 base = pathlib.Path("opt/gpup")
 icd = json.loads(pathlib.Path(sys.argv[1]).read_text())["ICD"]
 local = json.loads((base/"lib/gpup_icd.json").read_text())["ICD"]
-assert icd["api_version"] == local["api_version"] == "1.3.0"
+assert icd["api_version"] == local["api_version"] == "1.4.0"
 assert (base/"lib"/icd["library_path"]).samefile(base/"lib"/local["library_path"])
 PY
 echo "Single Debian package $ver, DKMS $module, loaders and compute runtimes: PASS"

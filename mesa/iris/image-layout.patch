@@ -1,0 +1,98 @@
+--- a/src/intel/vulkan/anv_image.c
++++ b/src/intel/vulkan/anv_image.c
+@@ -31,4 +31,5 @@
+ 
+ #include "anv_private.h"
++#include "gpup_external.h"
+ #include "common/intel_aux_map.h"
+ #include "util/u_debug.h"
+@@ -1900,4 +1901,17 @@
+ 
+    vk_image_init(&device->vk, &image->vk, pCreateInfo);
++   const bool linear_exchange = device->physical->is_gpup &&
++      image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
++      (image->vk.external_handle_types & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
++   if (linear_exchange &&
++       (image->vk.external_handle_types != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ||
++        !gpup_linear_exchange(image->vk.image_type, image->vk.format,
++                              image->vk.create_flags, image->vk.usage) ||
++        image->vk.mip_levels != 1 || image->vk.array_layers != 1 ||
++        image->vk.samples != VK_SAMPLE_COUNT_1_BIT)) {
++      r = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      goto fail;
++   }
++
+ 
+    image->vk.usage =
+@@ -1908,4 +1922,9 @@
+    isl_surf_usage_flags_t isl_extra_usage_flags =
+       create_info->isl_extra_usage_flags;
++
++   /* The existing-heap transport has neither an auxiliary page table
++    * nor flat CCS. Do not allocate or use private color metadata. */
++   if (device->physical->is_gpup && image->vk.samples == 1)
++      isl_extra_usage_flags |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
+ 
+    for (int i = 0; i < ANV_IMAGE_MEMORY_BINDING_END; ++i) {
+@@ -2218,5 +2237,6 @@
+       assert(image->num_view_formats == 1);
+    }
+-   const isl_tiling_flags_t isl_tiling_flags =
++   const isl_tiling_flags_t isl_tiling_flags = linear_exchange ?
++      ISL_TILING_LINEAR_BIT :
+       choose_isl_tiling_flags(device->info, image, create_info, isl_mod_info);
+    if (mod_explicit_info) {
+@@ -2225,5 +2245,8 @@
+                                            isl_extra_usage_flags);
+    } else {
+-      r = add_all_surfaces_implicit_layout(device, image, fmt_list, create_info->stride,
++      const uint32_t cpp = linear_exchange ? vk_format_get_blocksize(image->vk.format) : 1;
++      const uint32_t stride = linear_exchange ?
++         align(image->vk.extent.width * cpp, 256) / cpp : create_info->stride;
++      r = add_all_surfaces_implicit_layout(device, image, fmt_list, stride,
+                                            isl_tiling_flags,
+                                            isl_extra_usage_flags);
+--- a/src/intel/vulkan/anv_formats.c
++++ b/src/intel/vulkan/anv_formats.c
+@@ -23,4 +23,5 @@
+ 
+ #include "anv_private.h"
++#include "gpup_external.h"
+ #include "drm-uapi/drm_fourcc.h"
+ #include "vk_enum_defines.h"
+@@ -672,4 +673,6 @@
+ {
+    const struct intel_device_info *devinfo = &physical_device->info;
++   if (physical_device->is_gpup && isl_drm_modifier_has_aux(isl_mod_info->modifier))
++      return false;
+    const VkFormat vk_format = anv_format->vk_format;
+ 
+@@ -1777,4 +1780,28 @@
+    const VkImageUsageFlagBits2KHR usage =
+       usage_flags_2_info ? usage_flags_2_info->usage : info->usage;
++   if (physical_device->is_gpup && external_info &&
++       external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
++       info->tiling == VK_IMAGE_TILING_OPTIMAL) {
++      /* A single, documented native DRM layout for peers with no modifier.
++       * Check the actual linear features instead of promising optimal-only
++       * features. OPAQUE_FD has a different contract and layout. */
++      if (!gpup_linear_exchange(info->type, info->format, flags, usage))
++         goto unsupported;
++      VkPhysicalDeviceImageFormatInfo2 linear = *info;
++      linear.tiling = VK_IMAGE_TILING_LINEAR;
++      VkResult result = anv_get_image_format_properties(physical_device, &linear, props);
++      if (result != VK_SUCCESS)
++         return result;
++      props->imageFormatProperties.maxMipLevels = 1;
++      props->imageFormatProperties.maxArrayLayers = 1;
++      props->imageFormatProperties.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
++      if (external_props) {
++         external_props->externalMemoryProperties.compatibleHandleTypes =
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++         external_props->externalMemoryProperties.exportFromImportedHandleTypes =
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      }
++      return VK_SUCCESS;
++   }
+    const bool is_sparse = flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR;
+ 

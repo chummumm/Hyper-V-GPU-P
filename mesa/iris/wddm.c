@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "wddm.h"
 #include "device.h"
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <xf86drm.h>
 bool gpup_drm_fd(int fd)
 {
@@ -12,6 +14,56 @@ bool gpup_drm_fd(int fd)
       drmFreeVersion(v);
    return match;
 }
+/* WDDM addresses belong to the DRM file. Each logical Vulkan device
+ * needs its own file, including siblings on one physical device. A
+ * sandbox that supplies only the existing render file can use it for
+ * one ANV address allocator at a time. */
+static pthread_mutex_t fallback_lock = PTHREAD_MUTEX_INITIALIZER;
+static int fallback_fd = -1;
+
+int gpup_vk_open(int parent, const char *path)
+{
+   /* In a mixed GL/Vulkan process the loader can deliver the Iris fd
+    * before enumerating DRM nodes. Resolve its node by device number. */
+   char node[64];
+   struct stat st;
+   if ((!path || !*path) && !fstat(parent, &st) && S_ISCHR(st.st_mode)) {
+      snprintf(node, sizeof(node), "/dev/dri/renderD%u", minor(st.st_rdev));
+      path = node;
+   }
+   if (path && *path) {
+      int fd = open(path, O_RDWR | O_CLOEXEC);
+      if (fd >= 0) {
+         struct stat a, b;
+         if (!fstat(parent, &a) && !fstat(fd, &b) && S_ISCHR(b.st_mode) &&
+             a.st_rdev == b.st_rdev && gpup_drm_fd(fd))
+            return fd;
+         close(fd);
+         errno = ENODEV;
+         return -1;
+      }
+      if (errno != EACCES && errno != EPERM && errno != ENOENT)
+         return -1;
+   }
+   int fd = -1;
+   pthread_mutex_lock(&fallback_lock);
+   if (fallback_fd < 0)
+      fallback_fd = fd = fcntl(parent, F_DUPFD_CLOEXEC, 0);
+   else
+      errno = EBUSY;
+   pthread_mutex_unlock(&fallback_lock);
+   return fd;
+}
+
+void gpup_vk_close(int fd)
+{
+   pthread_mutex_lock(&fallback_lock);
+   if (fallback_fd == fd)
+      fallback_fd = -1;
+   pthread_mutex_unlock(&fallback_lock);
+   close(fd);
+}
+
 const struct gpup_intel_info *gpup_intel_device(int fd)
 {
    const struct gpup_backend *hw = open_backend(fd, NULL);
@@ -58,9 +110,57 @@ void gpup_drop_queue(struct gpu *g, uint32_t id)
    if (g && drop_context(g, &queue))
       g->failed = true;
 }
+/* Map Vulkan LOW to the first level below the WDDM default. Require a
+ * read-back for the actual queue, even on a successful capability probe. */
+static bool context_priority(struct gpu *g, uint32_t id, int priority)
+{
+   struct d3dkmt_setcontextschedulingpriority set = {
+      .context = {.v = id}, .priority = priority,
+   };
+   struct d3dkmt_getcontextschedulingpriority get = {.context = {.v = id}};
+   return !GPUP_CALL(g->fd, SETCONTEXTSCHEDULINGPRIORITY, &set) &&
+          !GPUP_CALL(g->fd, GETCONTEXTSCHEDULINGPRIORITY, &get) &&
+          get.priority == priority;
+}
+
+bool gpup_low_priority(struct gpu *g, uint32_t id)
+{
+   return context_priority(g, id, -1);
+}
+
+bool gpup_has_low_priority(int fd)
+{
+   struct gpup_info info = {0};
+   const uint64_t mask = (1ull << GPUP_OP_SETCONTEXTSCHEDULINGPRIORITY) |
+                         (1ull << GPUP_OP_GETCONTEXTSCHEDULINGPRIORITY);
+   if (ioctl(fd, DRM_IOCTL_GPUP_INFO, &info) || info.abi != GPUP_ABI ||
+       (info.operations & mask) != mask)
+      return false;
+
+   /* No command, allocation or fence is needed for this probe. */
+   struct gpu g = {.fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)};
+   if (g.fd < 0)
+      return false;
+   bool ok = false;
+   g.hw = open_backend(g.fd, &g.adapter);
+   struct d3dkmt_createdevice dev = {.adapter = g.adapter};
+   if (g.hw && !discover_routes(&g) && !GPUP_CALL(g.fd, CREATEDEVICE, &dev)) {
+      g.dev = dev.device;
+      if (!create_queue(&g, GPUP_RENDER, &g.context, &g.node))
+         ok = gpup_low_priority(&g, g.context.v) && context_priority(&g, g.context.v, 0);
+   }
+   return !shutdown_hw(&g) && ok;
+}
+
+uint64_t gpup_max_bo_size(int fd)
+{
+   struct gpup_info info = {0};
+   return !ioctl(fd, DRM_IOCTL_GPUP_INFO, &info) && info.abi == GPUP_ABI &&
+          (info.flags & GPUP_CAP_LARGE_GEM) ? GPUP_LARGE_GEM_SIZE : DXGDRM_MAX_SIZE;
+}
 uint32_t gpup_create_bo(int fd, uint64_t size)
 {
-   if (!size || size > DXGDRM_MAX_SIZE)
+   if (!size || size > GPUP_LARGE_GEM_SIZE)
       return 0;
    struct dxgdrm_create op = {.size = (size + UNIT - 1) & ~(uint64_t)(UNIT - 1)};
    return ioctl(fd, DRM_IOCTL_DXGDRM_CREATE, &op) ? 0 : op.handle;
@@ -99,7 +199,7 @@ bool gpup_device_lost(struct gpu *g)
 int gpup_bind_bo(struct gpu *g, uint32_t handle, uint64_t addr, uint64_t size, uint32_t *alloc)
 {
    if (!g || g->failed) return -EIO;
-   if (*alloc || !size || size > DXGDRM_MAX_SIZE) return -EINVAL;
+   if (*alloc || !size || size > GPUP_LARGE_GEM_SIZE) return -EINVAL;
    size = (size + UNIT - 1) & ~(uint64_t)(UNIT - 1);
    struct d3dkmthandle a = {0};
    errno = 0;

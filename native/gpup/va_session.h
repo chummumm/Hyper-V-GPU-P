@@ -84,9 +84,7 @@ struct session {
       VASurfaceID input, target, layer;
       struct scale_job {
          VASurfaceID src, dst;
-         uint64_t caption_serial;
-         float alpha;
-         bool premultiplied, linked;
+         bool linked;
       } jobs[2];
       unsigned head, count;
       struct video_view src, dst;
@@ -114,7 +112,7 @@ struct session {
    unsigned decode_peak, decode_busy, encode_peak, encode_busy, caption_hits;
    VADecPictureParameterBufferVP9 vp9_picture;
    bool serial_video, trace_pipeline, cpu_wait, single_vpp;
-   unsigned gpu_waits[3], ready_inputs, cpu_waits, wait_errors, vpp_peak;
+   unsigned gpu_waits[3], waits_reused, ready_inputs, cpu_waits, wait_errors, vpp_peak;
    unsigned deferred[3], pairs, triples;
    struct { bool shown, inter; unsigned parity; } vp9;
    struct vvc_context vvc;

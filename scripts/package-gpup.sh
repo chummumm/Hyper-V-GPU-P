@@ -8,11 +8,13 @@ dest=$(realpath -m "${2:?new package directory}")
 mkdir "$dest"
 scratch=$(mktemp -d "$dest/.deb.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
-version=0.10.0
+version=0.12.0
 module=$(sed -n 's/^PACKAGE_VERSION="\([0-9.]*\)"$/\1/p' "$root/kernel/gpup/dkms.conf")
 [[ $module =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 cmp "$root/kernel/gpup/dkms.conf" "$inputs/src/gpup-$module/dkms.conf"
-cmp "$root/kernel/gpup/intel_devices.h" "$inputs/src/gpup-$module/intel_devices.h"
+for header in intel_devices.h dxgdrm.h gpup_drm.h gpup_drm.c; do
+    cmp "$root/kernel/gpup/$header" "$inputs/src/gpup-$module/$header"
+done
 # A single package owns every driver entry point. Private LLVM and IGC
 # stay in their own loader paths even when they are installed together.
 name=hyperv-gpup
@@ -88,7 +90,15 @@ check_config() {
         exit 1
     fi
 }
-check_config /etc/vulkan/icd.d/intel_icd.x86_64.json @ICD_SHA@
+icd=/etc/vulkan/icd.d/intel_icd.x86_64.json
+# Accept the previous unmodified ICD only when replacing our own package.
+if [ "$1" = upgrade ] && [ ! -L "$icd" ] && [ -f "$icd" ] &&
+   dpkg-query -L hyperv-gpup | grep -Fxq "$icd" &&
+   [ "$(sha256sum "$icd" | cut -d' ' -f1)" = b5ce7ddfd9ec41a15f6f0234e7347acf513d2d03bfcca801dc50a6cf5b36aa80 ]; then
+    :
+else
+    check_config "$icd" @ICD_SHA@
+fi
 check_config /etc/ld.so.conf.d/00-gpup.conf @LDCONF_SHA@
 # A vendor SONAME must not alias a different Mesa build.
 for lib in $(ldconfig -p | awk '$1 == "libgallium-26.3.2.so" {print $NF}'); do
@@ -127,6 +137,7 @@ if [ "$1" = upgrade ]; then
     case "$2" in
         0.8.0) old=0.3.0 ;;
         0.9.0) old=0.4.0 ;;
+        0.10.0) old=0.5.0 ;;
         *) exit 0 ;;
     esac
     if [ -L "/var/lib/dkms/gpup/$old/source" ] &&
@@ -174,6 +185,9 @@ while read -r _ file; do
     install -m644 "$inputs/runtime/$file" "$base/rusticl/runtime/"
 done <"$root/packaging/rusticl-runtime.sha256"
 install -m644 "$inputs/libRusticlOpenCL.so.1" "$base/rusticl/"
+for file in revision builtins.sha256 LICENSE.TXT; do
+    test -s "$inputs/licenses/mesa-libclc/$file"
+done
 cp -a "$inputs/runtime-licenses" "$doc/"
 ln -s gpup-run "$pkg/usr/bin/gpup-rusticl"
 echo /opt/gpup/rusticl/libRusticlOpenCL.so.1 >"$base/rusticl/vendors/rusticl.icd"
@@ -186,4 +200,8 @@ install -m644 "$inputs/igc-license" "$doc/"
 
 (cd "$pkg"; find opt usr -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums)
 chmod -R u=rwX,go=rX "$pkg"
-dpkg-deb --root-owner-group -Zxz -z3 --build "$pkg" "$dest/${name}_${version}_amd64.deb"
+# Count the payload in KiB, counting a hard-linked inode only once.
+installed=$(cd "$pkg"; find etc opt usr -printf '%D:%i %y %s\n' |
+    awk '!seen[$1]++ { n += ($2 == "f" || $2 == "l") ? int(($3+1023)/1024) : 1 } END { print n }')
+printf 'Installed-Size: %s\n' "$installed" >>"$pkg/DEBIAN/control"
+dpkg-deb --root-owner-group -Zxz -z6 --build "$pkg" "$dest/${name}_${version}_amd64.deb"

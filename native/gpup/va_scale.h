@@ -141,17 +141,9 @@ static Status scale_end(struct session *s, unsigned ctx) {
    v->input = v->target = 0;
    bool internal=private_picture(s,src) && private_picture(s,dst);
    bool dual=internal && !s->single_vpp && local_picture(v->hw,&s->frames[src]);
-   if (v->count) {
-      const struct scale_job *prev=&v->jobs[v->head];
-      // One read-only atlas is shared. Never modify it while the previous
-      // batch is sampling it, even if the VA surface handle is unchanged.
-      bool replace=prev->caption_serial && v->layer &&
-                   (prev->caption_serial!=v->overlay.serial || prev->alpha!=v->overlay.alpha ||
-                    prev->premultiplied!=v->overlay.premultiplied);
-      if (!dual || replace) {
-         Status rc=retire_scale(s,v,v->count,VA_TIMEOUT_INFINITE);
-         if (rc) return rc;
-      }
+   if (v->count && !dual) {
+      Status rc=retire_scale(s,v,v->count,VA_TIMEOUT_INFINITE);
+      if (rc) return rc;
    }
    REQ(v->count<2);
    struct gpup_frame *out = &s->frames[dst];
@@ -159,12 +151,20 @@ static Status scale_end(struct session *s, unsigned ctx) {
       return VA_STATUS_ERROR_ALLOCATION_FAILED;
    s->scaled[dst]=ctx;
    REQ(s->scaled[dst] == ctx && out->size == v->dst.layout.size);
-   struct scale_job job={.src=src,.dst=dst,.caption_serial=v->layer ? v->overlay.serial : 0,
-                         .alpha=v->overlay.alpha,.premultiplied=v->overlay.premultiplied};
+   struct scale_job job={.src=src,.dst=dst};
    Status rc=order_input(s,src,internal ? v->hw : NULL,&job.linked);
    if (rc) return rc;
-   if (s->video->scale(v->hw, &s->frames[src], s->scaled[src] == ctx,
-                       &v->src, out->addr, &v->dst, &v->plan, &v->overlay)) {
+   int result;
+   for (;;) {
+      result=s->video->scale(v->hw, &s->frames[src], s->scaled[src] == ctx,
+                              &v->src, out->addr, &v->dst, &v->plan, &v->overlay);
+      // Only the pre-submit atlas allocation can ask for this retry.
+      // Under pressure reuse the first atlas once its reader retires.
+      if (result!=-EAGAIN || !v->count) break;
+      rc=retire_scale(s,v,v->count,VA_TIMEOUT_INFINITE);
+      if (rc) return rc;
+   }
+   if (result) {
       if (v->hw->failed) retire_scale(s,v,v->count,VA_TIMEOUT_INFINITE);
       return VA_STATUS_ERROR_OPERATION_FAILED;
    }

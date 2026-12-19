@@ -219,9 +219,11 @@ static Status order_input(struct session *s, unsigned id, struct gpu *consumer, 
       if (!s->cpu_wait && consumer && consumer->can_wait_gpu && private_picture(s,id) &&
           local_picture(consumer,&s->frames[id]) && producer->group==consumer->group &&
           !producer->failed && !consumer->failed) {
+         uint64_t reused=consumer->waits_reused;
          if (producer==consumer || !queue_wait(consumer,producer,producer->done+through)) {
             *linked=true;
-            if (producer!=consumer)
+            if (reused!=consumer->waits_reused) s->waits_reused++;
+            else if (producer!=consumer)
                s->gpu_waits[consumer->purpose==GPUP_ENCODE ? 2 : producer==&s->gpu ? 0 : 1]++;
             return 0;
          }

@@ -32,12 +32,17 @@ if [[ -n ${GPUP_TEST_LIBDIR:-} ]]; then
 fi
 if [[ -n ${KERNEL_BUILD:-} ]]; then
     make -C "$KERNEL_BUILD" M="$tmp/module" modules
-    modinfo -F version "$tmp/module/gpup.ko" | grep -Fx 0.5.0
+    version=$(sed -n 's/^PACKAGE_VERSION="\([0-9.]*\)"$/\1/p' "$tmp/module/dkms.conf")
+    modinfo -F version "$tmp/module/gpup.ko" | grep -Fx "$version"
 fi
 if [[ -n ${MESA:-} ]]; then
     test "$(cat "$MESA/VERSION")" = 26.3.2
+    for test in vk-msaa check-vulkan12 vk-retire; do
+        "${CC:-cc}" -O2 -Werror -Wall -D_GNU_SOURCE -I"$MESA/include" -Ikernel/gpup \
+            -isystem "${DRMINC:-/usr/include/libdrm}" -c "tests/gpup/$test.c" -o "$tmp/$test.o"
+    done
     cp -a "$MESA" "$tmp/mesa"
-    for patch in iris/mesa-26.3.2.patch iris/queues.patch rusticl/va-sharing.patch; do
+    for patch in iris/mesa-26.3.2.patch iris/queues.patch iris/buffer-read.patch iris/core14.patch iris/loader.patch iris/gbm-display.patch iris/image-layout.patch iris/wait-loss.patch rusticl/va-sharing.patch rusticl/gpup-vm.patch; do
         patch -s --batch --fuzz=0 -d "$tmp/mesa" -p1 <"mesa/$patch"
     done
 fi

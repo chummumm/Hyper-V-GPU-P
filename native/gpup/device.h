@@ -30,6 +30,7 @@ enum { VIDEO_MARKER = 16384, VIDEO_WORDS = VIDEO_MARKER / 4 - 16, UNIT = 65536, 
 // share a device address space, never a command buffer or timeline.
 struct device_group {
    unsigned refs;
+   uint64_t next_timeline;
    struct gpup_routes routes;
    struct d3dkmthandle adapter, dev;
    const struct gpup_backend *hw;
@@ -48,6 +49,9 @@ struct gpu {
    uint32_t span;
    bool extended_decode; // VVC can carry 64 slices with separate weighted lists.
    uint64_t done;
+   // Names are scoped to a live device. A host handle can be recycled
+   // when a producer context is replaced while a consumer stays open.
+   uint64_t timeline, waited_timeline, waited_value, waits_reused;
    volatile __u64 *ready;
 };
 static uint64_t monotonic_us(void) {
@@ -261,7 +265,7 @@ static inline int map_resident(struct gpu *g, struct d3dkmthandle allocation,
 static inline int bind_gem(struct gpu *g, uint32_t handle, uint64_t addr,
                            uint64_t size, struct d3dkmthandle *out) {
    if (!handle || (addr & (UNIT - 1)) || (size & 4095) ||
-       size > DXGDRM_MAX_SIZE || !gpup_range(g->hw, addr, size)) return -1;
+       size > GPUP_LARGE_GEM_SIZE || !gpup_range(g->hw, addr, size)) return -1;
    struct d3dkmt_createstandardallocation heap = {
       .type = _D3DKMT_STANDARDALLOCATIONTYPE_EXISTINGHEAP, .existing_heap_data.size = size};
    struct d3dddi_allocationinfo2 ai = {.sysmem = addr};
@@ -284,7 +288,9 @@ static int init_queue(struct gpu *g, int render_fd, uint32_t span, enum gpup_eng
    // Optional operations must never prevent older DRM modules from opening.
    const uint64_t diagnostics = 1ull << GPUP_OP_GETDEVICESTATE;
    const uint64_t gpu_wait = 1ull << GPUP_OP_WAITFORSYNCHRONIZATIONOBJECTFROMGPU;
-   const uint64_t required = (0 GPUP_OPS(GPUP_REQUIRE)) & ~(diagnostics | gpu_wait);
+   const uint64_t priorities = (1ull << GPUP_OP_SETCONTEXTSCHEDULINGPRIORITY) |
+                               (1ull << GPUP_OP_GETCONTEXTSCHEDULINGPRIORITY);
+   const uint64_t required = (0 GPUP_OPS(GPUP_REQUIRE)) & ~(diagnostics | gpu_wait | priorities);
 #undef GPUP_REQUIRE
    if (ioctl(render_fd, DRM_IOCTL_GPUP_INFO, &info) != 0 || info.abi != GPUP_ABI ||
        (info.flags & GPUP_CAP_REQUIRED) != GPUP_CAP_REQUIRED || (info.operations & required) != required)
@@ -310,7 +316,10 @@ static int init_queue(struct gpu *g, int render_fd, uint32_t span, enum gpup_eng
       };
    }
    g->group=group;
-   if (group) group->refs++;
+   if (group) {
+      group->refs++;
+      g->timeline = ++group->next_timeline;
+   }
    if (create_queue(g, purpose, &g->context, &g->node)) goto fail;
    g->fence.device = g->dev;
    g->fence.info.type = _D3DDDI_MONITORED_FENCE;
@@ -376,12 +385,24 @@ static inline int queue_wait(struct gpu *consumer, const struct gpu *producer,
        !consumer->context.v || !producer->fence.sync_object.v || value <= producer->done ||
        value == UINT64_MAX)
       return -1;
+   // Context order makes an earlier wait cover this dependency. Keep
+   // the consumer job linked so completion still validates the producer.
+   if (producer->timeline && consumer->waited_timeline == producer->timeline &&
+       value <= consumer->waited_value) {
+      consumer->waits_reused++;
+      return 0;
+   }
    struct d3dkmt_waitforsynchronizationobjectfromgpu wait = {
       .context = consumer->context, .object_count = 1,
       .objects = (uintptr_t)&producer->fence.sync_object,
       .monitored_fence_values = (uintptr_t)&value,
    };
-   return GPUP_CALL(consumer->fd, WAITFORSYNCHRONIZATIONOBJECTFROMGPU, &wait);
+   int rc = GPUP_CALL(consumer->fd, WAITFORSYNCHRONIZATIONOBJECTFROMGPU, &wait);
+   if (!rc) {
+      consumer->waited_timeline = producer->timeline;
+      consumer->waited_value = value;
+   }
+   return rc;
 }
 
 static inline unsigned marker_offset(const struct gpu *g) {
