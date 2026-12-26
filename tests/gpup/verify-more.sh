@@ -7,7 +7,7 @@ samples=$(realpath -e "$1")
 [[ ! -e /dev/dxg && ! -e /sys/class/misc/dxg && -c /dev/dri/renderD128 ]]
 [[ $(basename "$(readlink -f /sys/class/drm/renderD128/device/driver/module)") == gpup ]]
 export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=gpup
+export LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=accelp
 export PYTHONDONTWRITEBYTECODE=1
 for codec in vpx-vp9 aom-av1; do
   opts=()

@@ -164,7 +164,7 @@ static int test_caps(void) {
 int start_pool(const char *path,int use_linear) {
    CHECK(start(path,&display));
    int fd=open("/dev/dri/renderD128",O_RDWR|O_CLOEXEC);
-   if (fd<0 || !(g=gbm_create_device(fd)) || strcmp(gbm_device_get_backend_name(g),"gpup")) return -1;
+   if (fd<0 || !(g=gbm_create_device(fd)) || strcmp(gbm_device_get_backend_name(g),"accelp")) return -1;
    // Also exercise a truly empty render-target list before any surface exists.
    VAConfigID config;
    VAContextID context;

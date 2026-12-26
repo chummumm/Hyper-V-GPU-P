@@ -2,21 +2,21 @@
 # SPDX-License-Identifier: MIT
 # Run as a render-group user, inside the Wayland session to be tested.
 set -euo pipefail
-: "${WAYLAND_DISPLAY:?run inside Wayland or through gpup-wayland}"
-lib=${1:-/opt/gpup/lib}
-manifest=${2:-$lib/gpup_icd.json}
-[[ -f "$lib/gpup.so" && "$lib/gpup.so" -ef "$lib/gpup_drv_video.so" &&
-   "$lib/gpup.so" -ef "$lib/gpup_gbm.so" &&
-   "$lib/gpup.so" -ef "$lib/gbm/gpup_gbm.so" &&
-   "$lib/gpup.so" -ef "$lib/libgallium-26.3.2.so" ]] || {
+: "${WAYLAND_DISPLAY:?run inside Wayland or through accelp-wayland}"
+lib=${1:-/opt/accelp/lib}
+manifest=${2:-$lib/accelp_icd.json}
+[[ -f "$lib/accelp.so" && "$lib/accelp.so" -ef "$lib/accelp_drv_video.so" &&
+   "$lib/accelp.so" -ef "$lib/accelp_gbm.so" &&
+   "$lib/accelp.so" -ef "$lib/gbm/accelp_gbm.so" &&
+   "$lib/accelp.so" -ef "$lib/libgallium-26.3.2.so" ]] || {
    echo 'Inconsistent GL, GBM and VA drivers' >&2
    exit 1
 }
 if [[ -n "${3:-}" ]]; then
-   test "$lib/gpup.so" -ef "$3/gpup_drv_video.so"
+   test "$lib/accelp.so" -ef "$3/accelp_drv_video.so"
 fi
 export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-python3 -B - "$lib/gpup.so" "$manifest" <<'PY'
+python3 -B - "$lib/accelp.so" "$manifest" <<'PY'
 from pathlib import Path
 import json, sys
 driver, manifest = map(Path, sys.argv[1:])

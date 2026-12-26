@@ -21,7 +21,7 @@ def main(video,ref,mode):
     profiles=d.start_pool(os.fsencode(video),modes.index(mode))
     check(profiles==13,('profiles',profiles))
     sid,w,h,pitch,uv,size=(U() for i in range(6))
-    lib=c.CDLL('./gpup_drv_video.so')
+    lib=c.CDLL('./accelp_drv_video.so')
     lib.gpup_3d_open.restype=lib.gpup_3d_sample.restype=c.c_void_p
     gfx=None
     ten=video.endswith('.hevc')

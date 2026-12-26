@@ -39,7 +39,7 @@ class Completion:
         os.close(self.fd)
 
 def reader(sock, fences=False):
-    lib = c.CDLL('./gpup_drv_video.so')
+    lib = c.CDLL('./accelp_drv_video.so')
     lib.gpup_3d_open.argtypes = [c.c_int, U]
     lib.gpup_3d_open.restype = c.c_void_p
     lib.gpup_3d_begin.argtypes = [c.c_void_p, c.c_int, U, U, U, U, U, c.c_bool]

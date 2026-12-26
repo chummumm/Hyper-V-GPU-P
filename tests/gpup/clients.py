@@ -8,7 +8,7 @@ import random
 import subprocess as sp
 import time
 
-params = Path('/sys/module/gpup/parameters')
+params = Path('/sys/module/accelp/parameters')
 
 
 COUNTERS = ('open_files', 'bound_bytes', 'device_losses', 'quota_refusals',

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Run on a private disk with a driver directory containing gpup_drv_video.so.
+# Run on a private disk with a driver directory containing accelp_drv_video.so.
 set -euo pipefail
 umask 077
-lib=$(realpath -e "${1:-/opt/gpup/lib}")
-[[ -f "$lib/gpup_drv_video.so" && -c /dev/dri/renderD128 ]]
+lib=$(realpath -e "${1:-/opt/accelp/lib}")
+[[ -f "$lib/accelp_drv_video.so" && -c /dev/dri/renderD128 ]]
 d=$(mktemp -d "$PWD/pipeline-XXXXXXXX")
 trap 'rm -rf -- "$d"' EXIT
 export TMPDIR="$d" TMP="$d" TEMP="$d"
-export LIBVA_DRIVERS_PATH="$lib" LIBVA_DRIVER_NAME=gpup GPUP_TRACE_PIPELINE=1
+export LIBVA_DRIVERS_PATH="$lib" LIBVA_DRIVER_NAME=accelp GPUP_TRACE_PIPELINE=1
 export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 unset GPUP_SERIAL_VIDEO GPUP_DECODE_DEPTH GPUP_ENCODE_DEPTH GPUP_SEPARATE_DEVICES
 unset GPUP_CPU_WAIT GPUP_VPP_DEPTH

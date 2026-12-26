@@ -4,7 +4,7 @@
      char *driver_dir;
 
 -    if (geteuid() == getuid())
-+    const int builtin = !strcmp(driver_name, "gpup");
++    const int builtin = !strcmp(driver_name, "accelp");
 +    if (builtin)
 +        search_path = "builtin";
 +    else if (geteuid() == getuid())
@@ -14,7 +14,7 @@
      while (driver_dir) {
          void *handle = NULL;
 -        char *driver_path = va_getDriverPath(driver_dir, driver_name);
-+        char *driver_path = builtin ? strdup("gpup_drv_video.so")
++        char *driver_path = builtin ? strdup("accelp_drv_video.so")
 +                                    : va_getDriverPath(driver_dir, driver_name);
          if (!driver_path) {
              va_errorMessage(dpy, "%s L%d Out of memory\n",
@@ -31,7 +31,7 @@
 +     * initialising the ICD loader. Leave ordinary applications untouched. */
 +    const char *enabled = secure_getenv("GPUP_MEDIA_ICD");
 +    if (enabled && !strcmp(enabled, "1"))
-+        setenv("OCL_ICD_FILENAMES", "gpup_drv_video.so", 1);
++        setenv("OCL_ICD_FILENAMES", "accelp_drv_video.so", 1);
 +}
 +
  static VAStatus va_new_opendriver(VADisplay dpy)
@@ -42,7 +42,7 @@
 -    if ((ctx->override_driver_name) || (driver_name_env && (geteuid() == getuid()))) {
 +    /* The physical ID alone can't select a driver for GPU-PV. Honor an
 +     * unambiguous gpup kernel driver's name ahead of hardware-only guesses. */
-+    const int gpup = num_drivers == 1 && drivers[0] && !strcmp(drivers[0], "gpup");
++    const int gpup = num_drivers == 1 && drivers[0] && !strcmp(drivers[0], "accelp");
 +    if (gpup)
 +        pthread_once(&gpup_once, gpup_media_icd);
 +    if (!gpup && ((ctx->override_driver_name) || (driver_name_env && (geteuid() == getuid())))) {

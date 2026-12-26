@@ -3,11 +3,11 @@
 # Compare linear -> Tile4 -> linear with software decoding, including padding.
 set -euo pipefail
 umask 077
-[[ $# == 2 && ! -e /dev/dxg && -c /dev/dri/renderD128 && -r ./gpup_drv_video.so ]]
+[[ $# == 2 && ! -e /dev/dxg && -c /dev/dri/renderD128 && -r ./accelp_drv_video.so ]]
 scratch=$(mktemp -d "$PWD/transfer-XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch"
-export LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=gpup
+export LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=accelp
 ff=(timeout -k 3 120 "${FFMPEG:-ffmpeg}" -v error -nostdin -xerror -y)
 for clip in "$1"/{b1,long,h1,u1}.264 "$2"/{p10,hd10,f10,u10}.hevc;do
   fmt=nv12

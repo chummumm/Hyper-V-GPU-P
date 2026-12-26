@@ -102,6 +102,6 @@ def main(video,reference):
         dec.end_decode()
 if __name__=='__main__':
     with tempfile.TemporaryDirectory(dir='.') as directory:
-        (Path(directory)/'gpup.icd').write_text(str(Path(os.getenv('GPUP_TEST_ICD','gpup_drv_video.so')).resolve(strict=True))+'\n')
+        (Path(directory)/'accelp.icd').write_text(str(Path(os.getenv('GPUP_TEST_ICD','accelp_drv_video.so')).resolve(strict=True))+'\n')
         os.environ['OCL_ICD_VENDORS']=str(Path(directory).resolve())
         main(*sys.argv[1:])

@@ -11,15 +11,15 @@
 ## 如何使用
 
 ```bash
-gpup-probe --report /dev/dri/renderD128
-gpup-run gpup-video info
+accelp-probe --report /dev/dri/renderD128
+accelp-run accelp-video info
 ```
 
 应同时看到 `compatible_kernel=true`、`codecs.vvc_decode=true` 和 `VAProfileVVCMain10 : VAEntrypointVLD`。报告查询不会试着解码。若 FFmpeg 不在默认工具路径，指定含 `ffmpeg` 的目录。以下命令只处理视频并将解码后的原始帧写入新文件。
 
 ```bash
-GPUP_TOOLS=/path/to/ffmpeg-build gpup-video decode input-8bit.vvc output.nv12
-GPUP_TOOLS=/path/to/ffmpeg-build gpup-video decode10 input-10bit.vvc output.p010
+GPUP_TOOLS=/path/to/ffmpeg-build accelp-video decode input-8bit.vvc output.nv12
+GPUP_TOOLS=/path/to/ffmpeg-build accelp-video decode10 input-10bit.vvc output.p010
 ```
 
 `decode` 和 `decode10` 会将结果下载到内存，适合验收。要在 GPU 上继续处理，应把 VA 帧交给兼容的 VPP 或其他格式编码器。VVC 输入到其他格式输出的完整转码链仍需实机验证。

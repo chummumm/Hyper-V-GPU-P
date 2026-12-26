@@ -6,14 +6,14 @@ Iris 为 GPU-P 着色器指令在分配末尾保留额外的零页，并按映�
 
 ## FFmpeg 与播放测试
 
-[完整安装包](PRODUCTION.zh-CN.md#安装-debian-包)通过 APT 安装 Debian 的 FFmpeg 与 vainfo。`gpup-video` 使用 `/usr/bin`，旧的 `/opt/gpup/video` 不会遮蔽系统工具。需要其他客户端时，可通过 `GPUP_TOOLS` 指定目录。例如 [H.266](VVC.zh-CN.md) 需要含 VVC VA-API 支持的 FFmpeg。[精简构建脚本](../scripts/build-gpup-ffmpeg.sh)用于验证这类客户端。[两种 SDR 转换命令](NATIVE.zh-CN.md#gpu-缩放和-hdr10-转-sdr)需要完整 FFmpeg 和 ffprobe。
+[完整安装包](PRODUCTION.zh-CN.md#安装-debian-包)通过 APT 安装 Debian 的 FFmpeg 与 vainfo。`accelp-video` 使用 `/usr/bin`，旧的 `/opt/accelp/video` 不会遮蔽系统工具。需要其他客户端时，可通过 `GPUP_TOOLS` 指定目录。例如 [H.266](VVC.zh-CN.md) 需要含 VVC VA-API 支持的 FFmpeg。[精简构建脚本](../scripts/build-gpup-ffmpeg.sh)用于验证这类客户端。[两种 SDR 转换命令](NATIVE.zh-CN.md#gpu-缩放和-hdr10-转-sdr)需要完整 FFmpeg 和 ffprobe。
 
 在磁盘上的测试目录中执行 [回读测试](../tests/gpup/media-roundtrip.sh)，传入至少 24 帧的 1280×720 AVC 文件。可用 `FFMPEG` 指定硬件测试程序，用 `REF` 指定有相应软件解码器的 FFmpeg。两者默认使用系统 ffmpeg。程序会比较回读字节和预期长度。
 
 ```bash
-gpup-video transcode vp9 input.mp4 output.mkv
-gpup-video transcode hevc input10.mkv output10.mp4
-gpup-video decode10 output10.mp4 frame-data.p010
+accelp-video transcode vp9 input.mp4 output.mkv
+accelp-video transcode hevc input10.mkv output10.mp4
+accelp-video decode10 output10.mp4 frame-data.p010
 ```
 
 ## 一个文件如何提供多种 API
@@ -25,7 +25,7 @@ gpup-video decode10 output10.mp4 frame-data.p010
 | VA-API | libva 按驱动名加载同一文件，支持视频解码、处理和编码 |
 | OpenCL | OpenCL C 编译、缓冲区计算和 VA 表面共享，详情见[媒体共享](NATIVE.zh-CN.md#opencl-与视频帧共享) |
 
-`gpup.so`、`gpup_drv_video.so`、`gpup_gbm.so`、`libgallium-26.3.2.so` 是同一个文件的硬链接。它们在同一文件系统中共享一个 inode。系统和媒体服务可以使用不同的加载库。各进程仍分别创建 GPU 上下文。合并不会自动把进程间传输变成零拷贝。
+`accelp.so`、`accelp_drv_video.so`、`accelp_gbm.so`、`libgallium-26.3.2.so` 是同一个文件的硬链接。它们在同一文件系统中共享一个 inode。系统和媒体服务可以使用不同的加载库。各进程仍分别创建 GPU 上下文。合并不会自动把进程间传输变成零拷贝。
 
 ## 图形能力及限制
 
@@ -56,30 +56,30 @@ export IGA64=/path/to/iga64 OCLOC=/path/to/ocloc
 scripts/build-gpup.sh "$PWD/gpup-build"
 ```
 
-统一入口用同一棵 Mesa 树生成媒体表和图形代码。只链接一次 GPU 驱动。设备报告工具在 `gpup-build/bin/gpup-probe`，驱动输出在 `gpup-build/lib/`。其中还有匹配的 EGL、GLX、GBM、DRI 和 libdrm 加载库。构建过程不替换系统文件。
+统一入口用同一棵 Mesa 树生成媒体表和图形代码。只链接一次 GPU 驱动。设备报告工具在 `gpup-build/bin/accelp-probe`，驱动输出在 `gpup-build/lib/`。其中还有匹配的 EGL、GLX、GBM、DRI 和 libdrm 加载库。构建过程不替换系统文件。
 
 ## 部署与验证
 
-Debian 包已安装 `gpup-wayland`、`gpup-run`、`gpup-video` 和 `gpup-rusticl`。按[内核说明](NATIVE.zh-CN.md#安装发行包)加载 `gpup.ko`，确认应用用户对渲染节点有读写权限。无桌面时，以普通用户运行以下命令。窗口应小于或等于虚拟桌面。
+Debian 包已安装 `accelp-wayland`、`accelp-run`、`accelp-video` 和 `accelp-rusticl`。按[内核说明](NATIVE.zh-CN.md#安装发行包)加载 `accelp.ko`，确认应用用户对渲染节点有读写权限。无桌面时，以普通用户运行以下命令。窗口应小于或等于虚拟桌面。
 
 ```bash
-gpup-wayland tests/gpup/check-stack.sh /opt/gpup/lib /etc/vulkan/icd.d/intel_icd.x86_64.json /opt/gpup/musl
-gpup-wayland chromium
+accelp-wayland tests/gpup/check-stack.sh /opt/accelp/lib /etc/vulkan/icd.d/intel_icd.x86_64.json /opt/accelp/musl
+accelp-wayland chromium
 ```
 
-[检查脚本](../tests/gpup/check-stack.sh)验证各个驱动名称对应同一个文件，核对 ICD 目标、核显名称、Vulkan 1.3 或 1.4 和 Mesa 版本，再用 vkcube 绘制三个分辨率。验证单独的构建目录时，保留 `gpup-build/lib/` 下的硬链接，通过 `GPUP_PREFIX` 指定含 `lib/` 的目录。切勿直接覆写进程正在映射的库。
+[检查脚本](../tests/gpup/check-stack.sh)验证各个驱动名称对应同一个文件，核对 ICD 目标、核显名称、Vulkan 1.3 或 1.4 和 Mesa 版本，再用 vkcube 绘制三个分辨率。验证单独的构建目录时，保留 `gpup-build/lib/` 下的硬链接，通过 `ACCELP_PREFIX` 指定含 `lib/` 的目录。切勿直接覆写进程正在映射的库。
 
 ### 系统 Vulkan 清单
 
-安装包将 `intel_icd.x86_64.json` 注册在 `/etc/vulkan/icd.d`，并通过 `/etc/ld.so.conf.d/00-gpup.conf` 将 `/opt/gpup/lib` 加入系统搜索路径。客机上新启动的进程优先使用这套配套的 EGL、GLX、GBM、libdrm 和 Gallium。此设置面向单 GPU-P 客机，保留 Debian 的 Mesa 文件。编译器、Rusticl 的 LLVM 和 musl 库仅在对应进程中加载。系统 VA-API 的 `gpup_drv_video.so` 链接指向同一驱动。安装器会检查已有入口，发现其他驱动占用这些名称时停止。
+安装包将 `intel_icd.x86_64.json` 注册在 `/etc/vulkan/icd.d`，并通过 `/etc/ld.so.conf.d/00-accelp.conf` 将 `/opt/accelp/lib` 加入系统搜索路径。客机上新启动的进程优先使用这套配套的 EGL、GLX、GBM、libdrm 和 Gallium。此设置面向单 GPU-P 客机，保留 Debian 的 Mesa 文件。编译器、Rusticl 的 LLVM 和 musl 库仅在对应进程中加载。系统 VA-API 的 `accelp_drv_video.so` 链接指向同一驱动。安装器会检查已有入口，发现其他驱动占用这些名称时停止。
 
-Chromium 的 [Linux GPU 进程](https://github.com/chromium/chromium/blob/main/content/common/gpu_pre_sandbox_hook_linux.cc)限制了可以打开的清单位置。实测相同的清单放到临时目录后，WebGL 仍能绘图，WebGPU 无法获取适配器。安装包用[标准位置和驱动库名](../packaging/intel_icd.x86_64.json)，使加载器能够复用 GL 已映射的库。保留浏览器沙箱，使用 `gpup-wayland` 或 `gpup-run gpup-wayland` 均已验证。自定义前缀内的 `gpup_icd.json` 使用相对路径，适合独立测试 Vulkan 程序。
+Chromium 的 [Linux GPU 进程](https://github.com/chromium/chromium/blob/main/content/common/gpu_pre_sandbox_hook_linux.cc)限制了可以打开的清单位置。实测相同的清单放到临时目录后，WebGL 仍能绘图，WebGPU 无法获取适配器。安装包用[标准位置和驱动库名](../packaging/intel_icd.x86_64.json)，使加载器能够复用 GL 已映射的库。保留浏览器沙箱，使用 `accelp-wayland` 或 `accelp-run accelp-wayland` 均已验证。自定义前缀内的 `accelp_icd.json` 使用相对路径，适合独立测试 Vulkan 程序。
 
 ### Plex
 
-自带转码器通过 `scale_vaapi` 显式请求有限范围 BT.709 时，驱动可将 HLG 或 PQ 转为 SDR。实测版本不含 `libplacebo`，处理 Dolby Vision Profile 8.1 时只使用兼容的 HDR10 基础层。它不会自动调用 `gpup-video`。正式点播的处理路径由服务器与客户端协商决定。
+自带转码器通过 `scale_vaapi` 显式请求有限范围 BT.709 时，驱动可将 HLG 或 PQ 转为 SDR。实测版本不含 `libplacebo`，处理 Dolby Vision Profile 8.1 时只使用兼容的 HDR10 基础层。它不会自动调用 `accelp-video`。正式点播的处理路径由服务器与客户端协商决定。
 
-Plex 的 musl 服务与系统 glibc 使用同一个 GPU 驱动。包内 `/opt/gpup/musl` 已包含[服务专用的 libva 和 libdrm](NATIVE.zh-CN.md#应用如何找到驱动)，其中的 `gpup_drv_video.so` 与主驱动是同一文件。仅在该服务中优先搜索此目录并启用 `GPUP_MEDIA_ICD=1`，保留 Plex 其余运行库和媒体目录。驱动安装包不修改 Plex 的应用文件或服务设置。
+Plex 的 musl 服务与系统 glibc 使用同一个 GPU 驱动。包内 `/opt/accelp/musl` 已包含[服务专用的 libva 和 libdrm](NATIVE.zh-CN.md#应用如何找到驱动)，其中的 `accelp_drv_video.so` 与主驱动是同一文件。仅在该服务中优先搜索此目录并启用 `GPUP_MEDIA_ICD=1`，保留 Plex 其余运行库和媒体目录。驱动安装包不修改 Plex 的应用文件或服务设置。
 
 服务可使用随包安装的 [Intel ocloc 编译 OpenCL 转色程序](NATIVE.zh-CN.md#opencl-与视频帧共享)。以下 systemd 示例假定服务已配置媒体驱动。缓存需由服务账号独占，临时目录和缓存使用可写磁盘。
 
@@ -87,8 +87,8 @@ Plex 的 musl 服务与系统 glibc 使用同一个 GPU 驱动。包内 `/opt/gp
 [Service]
 CacheDirectory=gpup-ocloc
 CacheDirectoryMode=0700
-Environment="GPUP_OCLOC=/opt/gpup/compiler/usr/bin/ocloc-26.44.1"
-Environment="GPUP_OCLOC_LIBDIR=/opt/gpup/compiler/usr/lib/x86_64-linux-gnu:/opt/gpup/compiler/usr/local/lib"
+Environment="GPUP_OCLOC=/opt/accelp/compiler/usr/bin/ocloc-26.44.1"
+Environment="GPUP_OCLOC_LIBDIR=/opt/accelp/compiler/usr/lib/x86_64-linux-gnu:/opt/accelp/compiler/usr/local/lib"
 Environment="GPUP_CL_CACHE_DIR=/var/cache/gpup-ocloc"
 ```
 
@@ -100,18 +100,18 @@ Environment="GPUP_CL_CACHE_DIR=/var/cache/gpup-ocloc"
 
 Debian 的 Chromium 启动器可以读取 [/etc/chromium.d/zz-intel-gpup](../compat/wayland/zz-gpup-iris)。将该片段安装为管理员所有、权限 0644 的文件即可。它只在原生驱动和 Wayland 会话中自动选择 OpenGL ES 和 WebGPU 兼容模式。显式指定图形后端或无头模式时不会追加这两个选项。
 
-使用 `gpup-wayland chromium` 启动新会话即可。脚本在临时 Weston 配置的 `[core]` 段设置 `repaint-window=16`。在 Weston 14.0.2 的 60 Hz 虚拟输出上，这会让合成器更早准备下一帧，减少连续动画的等待时间。该值以毫秒计，刷新率保持不变。已运行的会话沿用原设置。比较动画流畅度时，应使用相同的启动脚本和显示后端。
+使用 `accelp-wayland chromium` 启动新会话即可。脚本在临时 Weston 配置的 `[core]` 段设置 `repaint-window=16`。在 Weston 14.0.2 的 60 Hz 虚拟输出上，这会让合成器更早准备下一帧，减少连续动画的等待时间。该值以毫秒计，刷新率保持不变。已运行的会话沿用原设置。比较动画流畅度时，应使用相同的启动脚本和显示后端。
 
 #### 用原版 Chromium 试用 WebGPU Core 和视频硬编
 
 以下说明适用于测试过的 Debian Chromium 156 和此版本驱动。启动参数只影响本次启动。保留现有配置，使用独立的浏览器进程。已有 Chromium 实例可能直接接收新窗口，忽略新进程的 GPU 参数。
 
-- 只用硬编时，在 Wayland 会话中给客户端设置 `GBM_BACKENDS_PATH=/opt/gpup/lib` 并启用 `--enable-features=AcceleratedVideoEncoder`。媒体分配器使用同一个驱动文件的 `gpup_gbm.so` 入口。配套 GBM 的默认目录也有 `gbm/gpup_gbm.so` 相对链接，此时可省略搜索路径变量。配套 GBM 会按需选择窗口后端，无需设置 `GBM_BACKEND`。脚本使用不带面板和锁屏的桌面外壳，避免连续销毁窗口时触发 kiosk-shell 崩溃。
+- 只用硬编时，在 Wayland 会话中给客户端设置 `GBM_BACKENDS_PATH=/opt/accelp/lib` 并启用 `--enable-features=AcceleratedVideoEncoder`。媒体分配器使用同一个驱动文件的 `accelp_gbm.so` 入口。配套 GBM 的默认目录也有 `gbm/accelp_gbm.so` 相对链接，此时可省略搜索路径变量。配套 GBM 会按需选择窗口后端，无需设置 `GBM_BACKEND`。脚本使用不带面板和锁屏的桌面外壳，避免连续销毁窗口时触发 kiosk-shell 崩溃。
 - 同时使用 WebGPU Core 时，先按[系统 Vulkan 清单](#系统-vulkan-清单)完成配置和校验。
 - 下面的命令假设已经安装以上驱动、配套加载库和 Intel ICD 清单。使用普通用户启动。无需改浏览器文件或关闭沙箱。
 
 ```bash
-gpup-wayland env GBM_BACKENDS_PATH=/opt/gpup/lib \
+accelp-wayland env GBM_BACKENDS_PATH=/opt/accelp/lib \
   VK_DRIVER_FILES=/etc/vulkan/icd.d/intel_icd.x86_64.json \
   chromium --use-webgpu-adapter=vulkan \
   --enable-features=ForceEnableWebGpuInterop,AcceleratedVideoEncoder
@@ -119,7 +119,7 @@ gpup-wayland env GBM_BACKENDS_PATH=/opt/gpup/lib \
 
 合成仍走 GL。WebGPU 通过 Vulkan 调用 ANV，按[设备隔离规则](#图形能力及限制)取得渲染文件。ANV 在此构建中不启动磁盘缓存工作线程。不要再强制启用 Vulkan 合成，早期对照出现过 GPU 进程退出。
 
-可在私有磁盘工作目录运行 `gpup-wayland python3 -B /path/to/tests/gpup/browser.py --video`。该测试使用临时用户配置和本地页面，检查像素、硬件适配器、Core 模式下两个设备的独立性、VA 硬编帧数和三路免下载硬解。测试日志保存在当前目录下的 `chrome.log`。加 `--default` 可独立检查发行版已有的启动配置，此时可能没有 WebGPU Core 或硬编。
+可在私有磁盘工作目录运行 `accelp-wayland python3 -B /path/to/tests/gpup/browser.py --video`。该测试使用临时用户配置和本地页面，检查像素、硬件适配器、Core 模式下两个设备的独立性、VA 硬编帧数和三路免下载硬解。测试日志保存在当前目录下的 `chrome.log`。加 `--default` 可独立检查发行版已有的启动配置，此时可能没有 WebGPU Core 或硬编。
 
 在 localhost 打开[图形页](../tests/gpup/iris.html)，检查 `core`、`webgpu`、`webgpuDraw`、非回退 Intel 适配器和 `canvasPixel=[0,255,0,255]`。再打开 [WebCodecs 页](../tests/webcodecs.html)，用 Chromium 的媒体事件确认 `VaapiVideoEncodeAccelerator`。还应检查每帧颜色和标记，单看浏览器显示的加速开关不足以判断编码是否成功。
 
@@ -139,7 +139,7 @@ gpup-wayland env GBM_BACKENDS_PATH=/opt/gpup/lib \
 ```bash
 ffmpeg -v error -f lavfi -i testsrc2=size=640x384:rate=30 -frames:v 12 -pix_fmt nv12 -f rawvideo input.nv12
 for rate in 0 800000 2000000; do
-  LIBVA_DRIVER_NAME=gpup LIBVA_DRIVERS_PATH=/opt/gpup/lib \
+  LIBVA_DRIVER_NAME=accelp LIBVA_DRIVERS_PATH=/opt/accelp/lib \
     ./vp9-encode "$rate" <input.nv12 >"vp9-$rate.ivf"
   ffmpeg -v error -xerror -i "vp9-$rate.ivf" -f null -
 done
@@ -158,7 +158,7 @@ done
 以下示例对应上表中的 161 测试版。假定已安装本项目同一份驱动的 GL、GBM、VA 入口与配套依赖，测试用户能访问渲染节点，已在仓库根目录提供本机 HTTP 服务。`CHROME` 指向解包后的浏览器可执行文件。使用单独的浏览器进程，保留沙箱。节点号按本机实际情况填写。
 
 ```bash
-lib=/opt/gpup/lib
+lib=/opt/accelp/lib
 env LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   LIBVA_DRIVERS_PATH="$lib" GBM_BACKENDS_PATH="$lib" \
   "$CHROME" --headless --enable-gpu --use-angle=gl-egl \

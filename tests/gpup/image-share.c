@@ -366,7 +366,7 @@ void exchange_images(void)
  * Do not force GBM_BACKEND=dri in this test. */
 void check_display(void)
 {
-   CHECK(!strcmp(gbm_device_get_backend_name(api.gbm), "gpup"));
+   CHECK(!strcmp(gbm_device_get_backend_name(api.gbm), "accelp"));
    EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
                      EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
    EGLConfig configs[128], cfg = NULL;

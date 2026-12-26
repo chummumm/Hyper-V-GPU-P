@@ -586,7 +586,7 @@ static const struct drm_driver gpup_driver = {
 	.ioctls = gpup_ioctls,
 	.num_ioctls = ARRAY_SIZE(gpup_ioctls),
 	DRM_GEM_SHMEM_DRIVER_OPS,
-	.name = "gpup",
+	.name = "accelp",
 	.desc = "Hyper-V GPU-P render driver",
 	.major = 0,
 	.minor = 6,

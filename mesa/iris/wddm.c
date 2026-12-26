@@ -10,7 +10,7 @@
 bool gpup_drm_fd(int fd)
 {
    drmVersionPtr v = drmGetVersion(fd);
-   bool match = v && v->name && !strcmp(v->name, "gpup");
+   bool match = v && v->name && !strcmp(v->name, "accelp");
    if (v)
       drmFreeVersion(v);
    return match;

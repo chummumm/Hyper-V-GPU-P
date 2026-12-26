@@ -10,7 +10,7 @@ import time
 from encode import source, Descriptor, U, check, NV12, TILE4
 
 ptr = c.c_void_p
-lib = c.CDLL('./gpup_drv_video.so')
+lib = c.CDLL('./accelp_drv_video.so')
 def bind(name, result, *args):
     func = getattr(lib, 'gpup_' + name)
     func.argtypes, func.restype = list(args), result

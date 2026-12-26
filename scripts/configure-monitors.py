@@ -9,7 +9,7 @@ import tempfile
 # top interpolates one PID. Do not put any other percent signs in this command.
 INSPECT = (
     "pipe\tGPU-P\t/usr/bin/awk '"
-    'FNR==1{s=g=0} $1=="drm-driver:"{g=($2=="gpup")} g&&$1=="drm-client-id:"{id=$2;s=!seen[id]++} '
+    'FNR==1{s=g=0} $1=="drm-driver:"{g=($2=="accelp")} g&&$1=="drm-client-id:"{id=$2;s=!seen[id]++} '
     's&&/^drm-engine-/{print "Client",id,substr($1,12),$2/1000000,"ms"} '
     's&&$1=="gpup-bound-bytes:"{print "Client",id,"bound MiB:",$2/1048576;found=1} '
     's&&$1=="gpup-error:"{print "Error:",$2} '

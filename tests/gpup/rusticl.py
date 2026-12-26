@@ -147,6 +147,6 @@ def run():
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as d:
         driver = Path(sys.argv[1]).resolve(strict=True)
-        (Path(d) / 'gpup.icd').write_text(str(driver) + '\n')
+        (Path(d) / 'accelp.icd').write_text(str(driver) + '\n')
         os.environ['OCL_ICD_VENDORS'] = d
         run()

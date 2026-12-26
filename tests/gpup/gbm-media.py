@@ -53,12 +53,12 @@ def main(video,ref):
     hashes=[s.split(',')[-1].strip() for s in Path(ref).read_text().splitlines() if s.startswith('0,')]
     c.CDLL('libavformat.so.61', mode=c.RTLD_GLOBAL)
     dec,va=c.CDLL('./decode.so'),c.CDLL('libva.so.2')
-    lib=c.CDLL('./gpup_drv_video.so')
+    lib=c.CDLL('./accelp_drv_video.so')
     lib.gpup_3d_open.restype=lib.gpup_3d_sample.restype=P
     lib.gpup_3d_sample.argtypes=[P,I,U,U,U,U,U,c.c_bool]
     fd=os.open('/dev/dri/renderD128',os.O_RDWR)
     g=device(fd)
-    check(g and backend(g)==b'gpup','GBM driver')
+    check(g and backend(g)==b'accelp','GBM driver')
     for fmt in (NV12,P010):buffers(g,fmt)
     display=P()
     check(dec.start(os.fsencode(video),c.byref(display))==0,'decoder')

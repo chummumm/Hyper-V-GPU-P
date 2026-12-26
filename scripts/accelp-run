@@ -2,30 +2,38 @@
 # SPDX-License-Identifier: MIT
 # Select these drivers for just one application. Leave distribution files intact.
 set -euo pipefail
-root=${GPUP_PREFIX:-/opt/gpup}
+root=${ACCELP_PREFIX:-/opt/accelp}
 lib=$root/lib
 if [[ $# == 0 ]]; then echo "usage: ${0##*/} command [args...]" >&2; exit 2; fi
-test -r "$lib/gpup.so"
+test -r "$lib/accelp.so"
 export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export LIBVA_DRIVER_NAME=gpup LIBVA_DRIVERS_PATH="$lib"
+export LIBVA_DRIVER_NAME=accelp LIBVA_DRIVERS_PATH="$lib"
 export LIBGL_DRIVERS_PATH="$lib/dri" GBM_BACKENDS_PATH="$lib/gbm"
 # The browser sandbox expects the system Intel manifest. Use the
 # build-local ICD only for alternate prefixes or unpacked builds.
 icd=/etc/vulkan/icd.d/intel_icd.x86_64.json
-if [[ $root == /opt/gpup && -r $icd && $(<"$icd") == *'"library_path": "libgallium-26.3.2.so"'* ]]; then
+if [[ $root == /opt/accelp && -r $icd && $(<"$icd") == *'"library_path": "libgallium-26.3.2.so"'* ]]; then
     export VK_DRIVER_FILES="$icd"
 else
-    export VK_DRIVER_FILES="$lib/gpup_icd.json"
+    export VK_DRIVER_FILES="$lib/accelp_icd.json"
 fi
 export __EGL_VENDOR_LIBRARY_FILENAMES="$root/config/egl.json"
 case "${0##*/}" in
-  gpup-rusticl)
+  accelp-rusticl)
     test -r "$root/rusticl/libRusticlOpenCL.so.1"
     export LD_LIBRARY_PATH="$root/rusticl/runtime:$LD_LIBRARY_PATH"
     export RUSTICL_ENABLE=iris OCL_ICD_VENDORS="$root/rusticl/vendors"
+    # The packaged ICDs use absolute paths. Debian ocl-icd also accepts a
+    # single library, which keeps a relocated tree on its own driver.
+    if [[ $root != /opt/accelp ]]; then
+      export OCL_ICD_VENDORS="$root/rusticl/libRusticlOpenCL.so.1"
+    fi
     ;;
   *)
     export OCL_ICD_VENDORS="$root/config/media"
+    if [[ $root != /opt/accelp ]]; then
+      export OCL_ICD_VENDORS="$lib/accelp.so"
+    fi
     if [[ -x $root/compiler/usr/bin/ocloc-26.44.1 ]]; then
       export GPUP_OCLOC="$root/compiler/usr/bin/ocloc-26.44.1"
       export GPUP_OCLOC_LIBDIR="$root/compiler/usr/lib/x86_64-linux-gnu:$root/compiler/usr/local/lib"

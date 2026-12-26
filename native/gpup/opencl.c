@@ -110,7 +110,7 @@ static cl_int platform_info(cl_platform_id p, cl_platform_info id, size_t cap, v
    if (p != &platform) return CL_INVALID_PLATFORM;
    switch (id) {
    case CL_PLATFORM_NAME: STRING("GPU-P interop prototype");
-   case CL_PLATFORM_VENDOR: STRING("gpup");
+   case CL_PLATFORM_VENDOR: STRING("accelp");
    case CL_PLATFORM_PROFILE: STRING("EMBEDDED_PROFILE");
    case CL_PLATFORM_VERSION: STRING("OpenCL 3.0 GPU-P experimental subset");
    case CL_PLATFORM_EXTENSIONS:

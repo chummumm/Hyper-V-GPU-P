@@ -2,17 +2,17 @@
 # Private, on-demand GPU-P Wayland session for headless VMs.
 set -euo pipefail
 umask 077
-if [ "$#" = 0 ]; then echo "usage: gpup-wayland command [args...]" >&2; exit 2; fi
-if (( EUID == 0 )); then echo "Run gpup-wayland as an ordinary render-group user." >&2; exit 2; fi
+if [ "$#" = 0 ]; then echo "usage: accelp-wayland command [args...]" >&2; exit 2; fi
+if (( EUID == 0 )); then echo "Run accelp-wayland as an ordinary render-group user." >&2; exit 2; fi
 command -v weston >/dev/null || { echo 'Weston is required' >&2; exit 1; }
-base=${GPUP_PREFIX:-/opt/gpup}
-[[ -d /sys/module/gpup && -r "$base/lib/gpup.so" &&
-   "$base/lib/gpup.so" -ef "$base/lib/gpup_drv_video.so" ]] ||
+base=${ACCELP_PREFIX:-/opt/accelp}
+[[ -d /sys/module/accelp && -r "$base/lib/accelp.so" &&
+   "$base/lib/accelp.so" -ef "$base/lib/accelp_drv_video.so" ]] ||
   { echo 'Native GPU-P driver unavailable' >&2; exit 1; }
 device=
 for g in /sys/class/drm/renderD*; do
   [[ -r "/dev/dri/${g##*/}" && -w "/dev/dri/${g##*/}" ]] || continue
-  [[ $(readlink -f "$g/device/driver/module") == /sys/module/gpup ]] || continue
+  [[ $(readlink -f "$g/device/driver/module") == /sys/module/accelp ]] || continue
   device=$g
   break
 done

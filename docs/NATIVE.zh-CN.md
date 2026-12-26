@@ -2,25 +2,25 @@
 
 ## 安装发行包
 
-适用于已分配一个 Intel 核显分区的 Debian 13 amd64 客机。支持列表与实测范围见[设备表](BACKENDS.zh-CN.md)。从 [v0.12.0](https://github.com/chummumm/Hyper-V-GPU-P/releases/tag/v0.12.0) 下载 `hyperv-gpup_0.12.0_amd64.deb` 与 `SHA256SUMS`。在该目录执行以下命令。
+下方命令用于[从源码构建](PRODUCTION.zh-CN.md#构建与打包)的开发包，在生成的 packages 目录执行。Debian 包为 `hyperv-accelp`，DKMS 和内核模块均为 `accelp`，安装前缀为 `/opt/accelp`。升级前停止设备客户端，卸载旧模块后再加载新版。NPU 依赖见[单独说明](NPU.zh-CN.md)。使用已发布的 GPU 版请看 [v0.12.0 文档](https://github.com/chummumm/Hyper-V-Accel-P/tree/v0.12.0/docs)。
 
 ```bash
 sha256sum -c SHA256SUMS
-sudo apt install ./hyperv-gpup_0.12.0_amd64.deb "linux-headers-$(uname -r)"
-dkms status -m gpup
-modinfo -F version gpup
-modinfo -F signer gpup
+sudo apt install ./hyperv-accelp_0.13.0~dev1_amd64.deb "linux-headers-$(uname -r)"
+dkms status -m accelp
+modinfo -F version accelp
+modinfo -F signer accelp
 ```
 
-一个包包含图形、视频、媒体 OpenCL、Rusticl、运行时编译器和 DKMS 源码。安装时编译 `gpup.ko`，模块版本为 `0.6.0`。APT 同时安装 Debian 的 FFmpeg、Weston 和诊断工具。标准内核更新会带上对应头文件并触发 DKMS。重启前核对目标内核的模块，详见[部署说明](PRODUCTION.zh-CN.md#安装-debian-包)。
+一个包包含图形、视频、媒体 OpenCL、Rusticl、运行时编译器和 DKMS 源码。安装时编译 `accelp.ko`，模块版本为 `0.7.0`。APT 同时安装 Debian 的 FFmpeg、Weston 和诊断工具。标准内核更新会带上对应头文件并触发 DKMS。重启前核对目标内核的模块，详见[部署说明](PRODUCTION.zh-CN.md#安装-debian-包)。
 
 已开启 Secure Boot 的客机需要信任本机 DKMS 签名证书。确认没有其他驱动占用该 GPU 分区。首次安装可以执行以下命令。
 
 ```bash
-sudo modprobe gpup
-cat /sys/module/gpup/version
-gpup-probe --report /dev/dri/renderD128
-gpup-video info
+sudo modprobe accelp
+cat /sys/module/accelp/version
+accelp-probe --report /dev/dri/renderD128
+accelp-video info
 ```
 
 设备编号以客机实际枚举结果为准。应用用户需有渲染节点的读写权限。已有驱动正在使用时，等待客户端退出后再[切换模块](PRODUCTION.zh-CN.md#安装-debian-包)。浏览器与 Plex 的选择方式见[应用指南](IRIS.zh-CN.md)。从源码生成完整安装包请用[统一打包入口](PRODUCTION.zh-CN.md#构建与打包)。
@@ -32,16 +32,16 @@ gpup-video info
 ```bash
 export WSL_SRC=/path/to/WSL2-Linux-Kernel
 export BUILD="$PWD/build"
-scripts/prepare-gpup.sh "$WSL_SRC" "$BUILD/gpup-0.6.0"
-make -C "/lib/modules/$(uname -r)/build" M="$BUILD/gpup-0.6.0" modules
-modinfo "$BUILD/gpup-0.6.0/gpup.ko"
+scripts/prepare-gpup.sh "$WSL_SRC" "$BUILD/accelp-0.7.0"
+make -C "/lib/modules/$(uname -r)/build" M="$BUILD/accelp-0.7.0" modules
+modinfo "$BUILD/accelp-0.7.0/accelp.ko"
 ```
 
 用户态使用[统一构建入口](IRIS.zh-CN.md#构建)。构建需要 GCC 14 或兼容工具链、Ninja、Python 3、Mesa 生成工具所需的 Python 包、libdrm 与 libva 2.22 头文件。准备 [Mesa 和 IGT 2.0](../NOTICE.md) 源码以及 Intel IGC 2.43.9 中的 `iga64`。另需 [Intel ocloc 26.44.40734.8](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8) 和 IGC 2.43.9+23453 的 OpenCL 编译库。构建时组装像素着色器并编译计算程序。离线生成脚本校验整个计算内核的指令摘要，工具版本不匹配时停止构建。内置操作运行时无需组装器或编译器。应用提交的 OpenCL C 程序另需下文的运行时编译环境。IGT 使用 [Debian 上游归档](https://deb.debian.org/debian/pool/main/i/intel-gpu-tools/intel-gpu-tools_2.0.orig.tar.xz)，SHA-256 为 `ab060a2652509e3bbaeb19d8b227c3b063074c9a905a37508830360435d2bb8f`。状态生成脚本依赖该版本的函数布局。
 
 ## 节点与并行
 
-以下编号仅适用于 `7D67` 的历史测试环境。当前源码按设备返回的引擎类型选择路由，实际结果用 `gpup-probe --report` 查看。
+以下编号仅适用于 `7D67` 的历史测试环境。当前源码按设备返回的引擎类型选择路由，实际结果用 `accelp-probe --report` 查看。
 
 `renderD128` 是应用打开的设备。Windows WDDM 通过 GPU-P 提供内部的引擎编号。驱动在创建上下文时选择编号，同一设备可以拥有多个队列。测试平台的适配器统计返回 15 个编号。按 [Windows SDK 的 d3dkmdt.h](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/shared/d3dkmdt.h) 对 `D3DKMT_NODEMETADATA` 逐字节打包，含两个布尔字段共 78 字节。按普通 C 结构对齐成 80 字节会导致这台设备拒绝查询。
 
@@ -83,16 +83,16 @@ modinfo "$BUILD/gpup-0.6.0/gpup.ko"
 
 - [驱动](../native/gpup/va_pipeline.h)在使用输入前检查生产者，在覆盖、导出、释放或显式同步表面前也检查仍在读取它的任务。关闭上下文时等待各阶段完成。外部导入或已经导出的画面仍在交接点同步。遇到设备丢失、超时或完成标记错误时，驱动报告失败并丢弃失效的编码参考状态。
 - `vaQuerySurfaceStatus` 可以查询画面是否就绪。`vaSyncBuffer` 和 `vaSyncSurface2` 以零超时轮询时，未就绪返回超时，调用方可稍后重试。应用每帧立即取回输出或复用同一张画面时，重叠机会会减少。
-- `gpup-video` 使用 `-async_depth 2`，让 FFmpeg 同时保留两个编码任务。此前版本的默认值为 1。客户端自行启动 FFmpeg 时需要自行设置队列深度。Plex 和 Chromium 的应用选项维持原样。
+- `accelp-video` 使用 `-async_depth 2`，让 FFmpeg 同时保留两个编码任务。此前版本的默认值为 1。客户端自行启动 FFmpeg 时需要自行设置队列深度。Plex 和 Chromium 的应用选项维持原样。
 - 临时设置 `GPUP_TRACE_PIPELINE=1`，退出时可见延后取结果的各阶段提交计数。`paired` 和 `triple` 分别统计采样时至少两个和三个阶段的 GPU 完成标记尚未到达的次数。每次延后取结果时采样一次。同一帧可能涉及多次采样，计数不能换算为帧数、引擎占用率或物理执行时间。设置 `GPUP_SERIAL_VIDEO=1` 可在单次测试中切回逐阶段等待，做完对照后取消该环境变量。
 - 各滤镜仍由应用分别提交。取码流、队列满时回收槽位、资源复用、外部共享、特殊补边和关闭上下文时仍可能需要 CPU 等待。GPU 排序后，驱动仍须校验上游任务的完成标记，校验失败时不交付依赖该帧的码流。
 
 ## 应用如何找到驱动
 
-Plex 与系统 FFmpeg 测试使用同一份 `gpup.so`。系统 libva 和 GBM 使用标准驱动名称。Plex 会重置子进程的 VA 搜索目录和 OpenCL 选择。安装包已在 `/opt/gpup/musl` 提供两份开源接口库和驱动别名，仅供 musl 服务使用。测试不修改应用的安装文件，不向 Plex 缓存写入驱动硬链接，无驱动目录挂载、预加载库或转码代理。影片库仍需按正常方式提供。
+Plex 与系统 FFmpeg 测试使用同一份 `accelp.so`。系统 libva 和 GBM 使用标准驱动名称。Plex 会重置子进程的 VA 搜索目录和 OpenCL 选择。安装包已在 `/opt/accelp/musl` 提供两份开源接口库和驱动别名，仅供 musl 服务使用。测试不修改应用的安装文件，不向 Plex 缓存写入驱动硬链接，无驱动目录挂载、预加载库或转码代理。影片库仍需按正常方式提供。
 
-- [libdrm](../compat/libdrm/gpup-id.patch) 保留虚拟 PCI 地址和节点。只在微软虚拟设备、DRM 名为 `gpup`、单一适配器且查询成功时，按 [D3DKMT_DEVICE_IDS](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_device_ids) 返回硬件标识。多适配器或查询失败时保留原值。
-- [libva](../compat/libva/gpup-loader.patch) 在唯一 DRM 驱动名为 `gpup` 时，优先通过动态库搜索路径查找 `gpup_drv_video.so`。仅在显式设置 `GPUP_MEDIA_ICD=1` 时，它还会在进程内将 `OCL_ICD_FILENAMES` 指向同一份驱动。这一步须早于首次初始化 OpenCL。
+- [libdrm](../compat/libdrm/gpup-id.patch) 保留虚拟 PCI 地址和节点。只在微软虚拟设备、DRM 名为 `accelp`、单一适配器且查询成功时，按 [D3DKMT_DEVICE_IDS](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmthk/ns-d3dkmthk-_d3dkmt_device_ids) 返回硬件标识。多适配器或查询失败时保留原值。
+- [libva](../compat/libva/gpup-loader.patch) 在唯一 DRM 驱动名为 `accelp` 时，优先通过动态库搜索路径查找 `accelp_drv_video.so`。仅在显式设置 `GPUP_MEDIA_ICD=1` 时，它还会在进程内将 `OCL_ICD_FILENAMES` 指向同一份驱动。这一步须早于首次初始化 OpenCL。
 - 如需单独复核源码，用[构建脚本](../scripts/build-gpup-compat.sh) 生成 `libdrm.so.2` 与 `libva.so.2`。另需 musl-gcc、已生成的 libva 头文件和 Linux x86-64 UAPI。指定绝对路径，使用新的输出目录。
 
 ```bash
@@ -101,7 +101,7 @@ export VA=/path/to/libva-dev/usr/include DXG=/path/to/include/uapi/misc
 bash scripts/build-gpup-compat.sh "$PWD/gpup-compat"
 ```
 
-测试将两份接口库和名为 `gpup_drv_video.so` 的原生驱动放入同一管理员控制、服务只读的独立目录。仅在该服务中把此目录放到原有库路径之前，并设置上述开关。禁止用这些 musl 库覆盖发行版或应用内置文件。服务原有的库搜索目录仍需保留。
+测试将两份接口库和名为 `accelp_drv_video.so` 的原生驱动放入同一管理员控制、服务只读的独立目录。仅在该服务中把此目录放到原有库路径之前，并设置上述开关。禁止用这些 musl 库覆盖发行版或应用内置文件。服务原有的库搜索目录仍需保留。
 
 ## H.266 / VVC 硬解
 
@@ -143,11 +143,11 @@ bash scripts/build-gpup-compat.sh "$PWD/gpup-compat"
 在 Debian 13 上安装完整的 `ffmpeg` 软件包和 `vainfo`。下面两条命令默认从 `/usr/bin` 加载 FFmpeg 和 ffprobe。其他安装位置可用 `GPUP_SDR_TOOLS` 指定。输出为有限范围 BT.709 H.264，复制首条音轨，省略宽度时保留原尺寸。输入必须为本地文件，输出须为新的 MKV 或 MP4。
 
 ```bash
-gpup-video sdr input-hlg.mkv output-sdr.mkv 1920
-gpup-video dolby-sdr input-dv.mkv output-dv-sdr.mkv 1920
+accelp-video sdr input-hlg.mkv output-sdr.mkv 1920
+accelp-video dolby-sdr input-dv.mkv output-dv-sdr.mkv 1920
 ```
 
-- `sdr` 要求明确的 BT.2020 非恒定亮度、有限范围和 HLG 或 PQ 标记。GPU 完成解码、转色、缩放和硬编码。工具在封装前删除已失效的 HDR 帧元数据。普通 SDR 片源应使用 `gpup-video transcode h264`。
+- `sdr` 要求明确的 BT.2020 非恒定亮度、有限范围和 HLG 或 PQ 标记。GPU 完成解码、转色、缩放和硬编码。工具在封装前删除已失效的 HDR 帧元数据。普通 SDR 片源应使用 `accelp-video transcode h264`。
 - `dolby-sdr` 使用 [FFmpeg libplacebo](https://ffmpeg.org/ffmpeg-filters.html#libplacebo) 和 Vulkan。工具先用 ffprobe 检查前 12 个视频包，要求容器声明单层 Profile 5 或 8，含 RPU，且解码器能解析出 Dolby Vision 元数据。只有 [Profile 8.1](https://ott.dolby.com/OnDelKits/Dolby_Vision_Online_Delivery_Kit/v1/Documentation/Specs/Visio_Profiles/help_files/topics/c_dovi_profiles_public.html) 做过实片验证。Profile 5 和 8.4 未验证，含增强层的 Profile 7 会被拒绝。部分片源开头缺少可解析的 RPU，也会被拒绝。
 - 动态路径把 VA 解码面导入派生的 Vulkan 设备。libplacebo 处理后的画面通过一次 GPU 计算写入 VA 编码面，主转码链无需把视频帧下载到 CPU。检测阶段会短暂解码输入。独立工具不改变 Plex 的滤镜选择。
 
@@ -169,15 +169,15 @@ VA 写入导出仅面向独立可写的编码输入池。使用 DRM PRIME 2、`V
 
 ### 用 Intel 编译器运行应用提交的程序
 
-媒体 ICD 支持部分 OpenCL C 1.2 程序。`gpup-run` 自动选择随包安装的 Intel 编译器。图形和普通 VA-API 编解码不需要运行时编译器。
+媒体 ICD 支持部分 OpenCL C 1.2 程序。`accelp-run` 自动选择随包安装的 Intel 编译器。图形和普通 VA-API 编解码不需要运行时编译器。
 
 应用调用 `clBuildProgram` 时，驱动启动一次 [Intel ocloc](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8)，提交源代码和支持的编译选项。编译完成后，驱动读取 Xe 二进制中的内核、参数布局和资源需求，在应用自己的 GPU 上下文中提交任务。编译器不接收视频帧。驱动不再按源码摘要选择固定的色调映射算法。
 
-安装包将匹配的 ocloc 与 IGC 放在 `/opt/gpup/compiler`。直接配置应用服务时，可以按下例指定该目录。
+安装包将匹配的 ocloc 与 IGC 放在 `/opt/accelp/compiler`。直接配置应用服务时，可以按下例指定该目录。
 
 ```bash
-export GPUP_OCLOC=/opt/gpup/compiler/usr/bin/ocloc-26.44.1
-export GPUP_OCLOC_LIBDIR=/opt/gpup/compiler/usr/lib/x86_64-linux-gnu:/opt/gpup/compiler/usr/local/lib
+export GPUP_OCLOC=/opt/accelp/compiler/usr/bin/ocloc-26.44.1
+export GPUP_OCLOC_LIBDIR=/opt/accelp/compiler/usr/lib/x86_64-linux-gnu:/opt/accelp/compiler/usr/local/lib
 export GPUP_CL_CACHE_DIR="$HOME/.cache/gpup-ocloc"
 install -d -m 700 "$GPUP_CL_CACHE_DIR"
 ```
@@ -189,11 +189,11 @@ install -d -m 700 "$GPUP_CL_CACHE_DIR"
 
 ### 验证与边界
 
-在可写的私有磁盘目录中，按上面设置编译环境和 `TMPDIR`。将待测的 `gpup.so` 链接到该目录，并通过系统 OpenCL 加载器运行[数值测试](../tests/gpup/cl-source.py)。
+在可写的私有磁盘目录中，按上面设置编译环境和 `TMPDIR`。将待测的 `accelp.so` 链接到该目录，并通过系统 OpenCL 加载器运行[数值测试](../tests/gpup/cl-source.py)。
 
 ```bash
-ln -s /opt/gpup/lib/gpup.so ./gpup.so
-LD_LIBRARY_PATH=/opt/gpup/lib python3 -B /path/to/tests/gpup/cl-source.py
+ln -s /opt/accelp/lib/accelp.so ./accelp.so
+LD_LIBRARY_PATH=/opt/accelp/lib python3 -B /path/to/tests/gpup/cl-source.py
 ```
 
 - 支持普通缓冲区、标量、静态局部内存、部分原子操作与屏障，以及一到三维工作组。各维局部大小须为 2 的幂并整除全局大小。每个程序最多 16 个内核，每个内核最多 24 个参数。执行队列同步完成。

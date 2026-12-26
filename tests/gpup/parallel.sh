@@ -7,7 +7,7 @@ umask 077
 [[ $# == 1 && -f "$1" ]] || { echo "Usage: $0 path/to/long.264" >&2; exit 2; }
 [[ ! -e /dev/dxg && $(basename "$(readlink -f /sys/class/drm/renderD128/device/driver/module)") == gpup ]]
 here=$(cd "$(dirname "$0")" && pwd)
-export LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=gpup
+export LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=accelp
 export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 scratch=$(mktemp -d "$PWD/parallel-XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT

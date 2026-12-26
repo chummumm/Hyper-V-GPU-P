@@ -7,15 +7,15 @@ umask 077
 d=$(mktemp -d "$PWD/dolby-XXXXXXXX")
 trap 'rm -rf -- "$d"' EXIT
 export TMPDIR="$d" TMP="$d" TEMP="$d"
-lib=${GPUP_PREFIX:-/opt/gpup}/lib
+lib=${ACCELP_PREFIX:-/opt/accelp}/lib
 tools=${GPUP_SDR_TOOLS:-/usr/bin}
 export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export VK_DRIVER_FILES="$lib/gpup_icd.json" LIBVA_DRIVERS_PATH="$lib" LIBVA_DRIVER_NAME=gpup
+export VK_DRIVER_FILES="$lib/accelp_icd.json" LIBVA_DRIVERS_PATH="$lib" LIBVA_DRIVER_NAME=accelp
 ff=("$tools/ffmpeg" -v error -nostdin -xerror)
 probe=("$tools/ffprobe" -v error -select_streams v:0)
 frames=$("${probe[@]}" -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "$1" | cut -d, -f1 | sed -n '1p')
 [[ $frames =~ ^[0-9]+$ ]] && ((frames >= 3 && frames <= 120)) || exit 2
-"${GPUP_VIDEO:-gpup-video}" dolby-sdr "$1" "$d/output.mkv" 1280 >"$d/log" 2>&1 ||
+"${GPUP_VIDEO:-accelp-video}" dolby-sdr "$1" "$d/output.mkv" 1280 >"$d/log" 2>&1 ||
   { tail -8 "$d/log"; exit 1; }
 grep -E "^native-VA AVC encoded=$frames " "$d/log"
 grep -E "^native-video completed=$frames .* downloads=0$" "$d/log"

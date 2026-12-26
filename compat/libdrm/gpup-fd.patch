@@ -20,7 +20,7 @@
 +     * standard lookup, including the checks for older device layouts. */
 +    if (S_ISCHR(sbuf.st_mode) && major(sbuf.st_rdev) == 226) {
 +        drmVersionPtr v = drmGetVersion(fd);
-+        const bool gpup = v && v->name && !strcmp(v->name, "gpup");
++        const bool gpup = v && v->name && !strcmp(v->name, "accelp");
 +        if (v)
 +            drmFreeVersion(v);
 +        if (gpup) {

@@ -8,7 +8,7 @@ avc=$(realpath -e "$1")
 hevc=$(realpath -e "$2")
 [[ ! -e /dev/dxg && -c /dev/dri/renderD128 ]]
 [[ $(basename "$(readlink -f /sys/class/drm/renderD128/device/driver/module)") == gpup ]]
-export LIBVA_DRIVER_NAME=gpup LIBVA_DRIVERS_PATH="$PWD"
+export LIBVA_DRIVER_NAME=accelp LIBVA_DRIVERS_PATH="$PWD"
 ff=(timeout -k 3 120 "${FFMPEG:-ffmpeg}" -v error -nostdin -hide_banner -y -xerror)
 hw=(-hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi)
 scratch=$(mktemp -d "$PWD/tiny-XXXXXXXX")

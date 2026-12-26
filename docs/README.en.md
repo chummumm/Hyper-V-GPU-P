@@ -1,29 +1,22 @@
-# Hyper-V GPU-P
+# Hyper-V Accel-P
 
-This experimental Linux guest driver uses one Intel GPU partition per Hyper-V guest. The hardware baseline for v0.12.0 is an Arrow Lake-S iGPU (`8086:7D67`) on Windows 11 with Debian 13 amd64 guests.
+The development branch uses one guest module, `accelp.ko` 0.7.0, for an Intel GPU partition and an optional NPU partition. The tested combination is an Arrow Lake-S iGPU (`8086:7D67`) and Intel AI Boost (`8086:AD1D`) on Debian 13 amd64. NPU access requires a trusted privileged client, Intel Level Zero and OpenVINO. The [shared I/O test](../tests/npu/shared_io.py) reuses the request’s mapped buffers. It checks application-side sharing only. See the [NPU guide](NPU.zh-CN.md).
 
-Release `v0.12.0` pairs DKMS 0.6.0 with one unified library. It automatically selects among 106 PCI IDs from Xe-LP (including Alder Lake-N) through Xe3P. Run `gpup-probe --list` for the offline catalog or `gpup-probe --report /dev/dri/renderD128` for detected routes. Other PCI IDs have only been tested offline. [VVC Main 10](VVC.zh-CN.md) decode targets 29 Lunar Lake, Panther Lake and Nova Lake IDs, subject to an available decode engine and a VA-API capable VVC client. Wildcat Lake, Arrow Lake and Alder Lake-N do not expose VVC. No VVC encoder is advertised.
+The new tools use the `accelp-` prefix. Upgrade the guest module and libraries together. The DRM name and VA driver name are now `accelp`. Run `accelpctl status` to list nodes and counters. For the GPU-only v0.12.0 package, follow the [versioned instructions](https://github.com/chummumm/Hyper-V-Accel-P/blob/v0.12.0/docs/README.en.md).
+
+Release `v0.12.0` pairs DKMS 0.6.0 with one unified library. It automatically selects among 106 PCI IDs from Xe-LP (including Alder Lake-N) through Xe3P. Run `accelp-probe --list` for the offline catalog or `accelp-probe --report /dev/dri/renderD128` for detected routes. Other PCI IDs have only been tested offline. [VVC Main 10](VVC.zh-CN.md) decode targets 29 Lunar Lake, Panther Lake and Nova Lake IDs, subject to an available decode engine and a VA-API capable VVC client. Wildcat Lake, Arrow Lake and Alder Lake-N do not expose VVC. No VVC encoder is advertised.
 
 The package bundles LLVM 21 and a Rusticl build with pinned Mesa libclc builtins. The media OpenCL path continues to use the bundled Intel compiler. See the [build instructions](PRODUCTION.zh-CN.md#构建与打包) for source revisions and prerequisites.
 
-[Download](https://github.com/chummumm/Hyper-V-GPU-P/releases/latest) · [Installation and kernel source](NATIVE.zh-CN.md) · [Mesa build and application setup](IRIS.zh-CN.md) · [Validation matrix](VALIDATION.zh-CN.md)
+[Download](https://github.com/chummumm/Hyper-V-Accel-P/releases/latest) · [Installation and kernel source](NATIVE.zh-CN.md) · [Mesa build and application setup](IRIS.zh-CN.md) · [Validation matrix](VALIDATION.zh-CN.md)
 
-- `gpup.ko` provides the DRM render node and handles Hyper-V transport, memory and synchronization.
-- `gpup.so` combines Iris OpenGL, ANV Vulkan, GBM, VA-API and an experimental OpenCL implementation. Driver aliases are hard links. Preserve them when copying the package.
+- `accelp.ko` provides DRM render and accel nodes and handles Hyper-V transport, memory and synchronization.
+- `accelp.so` combines Iris OpenGL, ANV Vulkan, GBM, VA-API and an experimental OpenCL implementation. Driver aliases are hard links. Preserve them when copying the package.
 - The same Debian package installs Rusticl and its private LLVM runtime, the Intel media compiler, musl service libraries and all project launchers. APT supplies standard dependencies, including FFmpeg, Weston and monitoring tools.
 
-Download the [Debian 13 amd64 package](https://github.com/chummumm/Hyper-V-GPU-P/releases/download/v0.12.0/hyperv-gpup_0.12.0_amd64.deb) and [checksum](https://github.com/chummumm/Hyper-V-GPU-P/releases/download/v0.12.0/SHA256SUMS). Run these commands in the download directory.
+Build the development package using the [packaging guide](PRODUCTION.zh-CN.md#构建与打包). Verify kernel headers and module signing before switching. Wait until all devices are idle and unload the previous driver before loading `accelp`. The new package `hyperv-accelp` replaces `hyperv-gpup`, registers DKMS project `accelp` and installs under `/opt/accelp`. Review the simulated APT transaction before migration. Intel NPU user space is installed separately.
 
-```bash
-sha256sum -c SHA256SUMS
-sudo apt install ./hyperv-gpup_0.12.0_amd64.deb "linux-headers-$(uname -r)"
-dkms status -m gpup
-modinfo -F signer gpup
-```
-
-The package replaces both earlier compiler and Rusticl packages. DKMS builds the module for this guest. The `linux-headers-amd64` dependency follows Debian's standard kernel upgrades. Check the target kernel and signature before rebooting. Secure Boot requires an enrolled signing key. On first install, load the module with `sudo modprobe gpup`. When upgrading, wait for the GPU to become idle before reloading it. Check for module version `0.6.0` in `/sys/module/gpup/version`. See the [deployment guide](PRODUCTION.zh-CN.md) and [ABI](UAPI.zh-CN.md).
-
-Use `gpup-run` for the graphics and media environment or `gpup-rusticl` for general OpenCL workloads. Run `gpup-video info` to check video support. For an offscreen Wayland session use `gpup-wayland chromium` as an ordinary user with access to the render node. The package registers the Vulkan manifest and VA driver name. On the dedicated guest, `/etc/ld.so.conf.d/00-gpup.conf` prioritizes the matching graphics libraries in `/opt/gpup/lib` without replacing distro files. It leaves service settings and browser files untouched.
+Use `accelp-run` for the graphics and media environment or `accelp-rusticl` for general OpenCL workloads. Run `accelp-video info` to check video support. For an offscreen Wayland session use `accelp-wayland chromium` as an ordinary user with access to the render node. The package registers the Vulkan manifest and VA driver name. On the dedicated guest, `/etc/ld.so.conf.d/00-accelp.conf` prioritizes the matching graphics libraries in `/opt/accelp/lib` without replacing distro files. It leaves service settings and browser files untouched.
 
 [Monitoring](MONITORING.zh-CN.md) uses the stock htop 3.4.1 GPU columns and the procps top inspect menu. Per-client engine times come from WDDM process-node statistics on fdinfo reads. They may sum to more than 100% when engines overlap. The separate gpup-top command has been retired.
 
@@ -38,13 +31,13 @@ The driver combines crop, rotation, mirroring, scaling, NV12/P010 conversion, su
 These commands use Debian's full FFmpeg package. Both use FFmpeg and ffprobe from `/usr/bin` or `GPUP_SDR_TOOLS`. The output is H.264 with the first audio stream copied. Omit the width to retain the source dimensions.
 
 ```bash
-gpup-video sdr input-hlg.mkv output-sdr.mkv 1920
-gpup-video dolby-sdr input-dv.mkv output-dv-sdr.mkv 1920
+accelp-video sdr input-hlg.mkv output-sdr.mkv 1920
+accelp-video dolby-sdr input-dv.mkv output-dv-sdr.mkv 1920
 ```
 
 The second command uses Vulkan and libplacebo for single-layer Dolby Vision. It checks for parsed RPU metadata in the first 12 video packets. Profile 8.1 was tested. Profiles 5 and 8.4 remain unverified. Enhancement layers are unsupported. A final compute pass writes to a VA encoder surface on the GPU. The tested Plex Transcoder can process the compatible HDR10 base layer but lacks the libplacebo filter.
 
-The media OpenCL implementation uses the bundled Intel ocloc and IGC. `gpup-run` sets `GPUP_OCLOC` and `GPUP_OCLOC_LIBDIR`. The optional `GPUP_CL_CACHE_DIR` must be a private directory owned by the application user with mode 0700. See [setup and limits](NATIVE.zh-CN.md#opencl-与视频帧共享). Only use this ICD with trusted programs. It supports a subset of buffer operations and VA image sharing.
+The media OpenCL implementation uses the bundled Intel ocloc and IGC. `accelp-run` sets `GPUP_OCLOC` and `GPUP_OCLOC_LIBDIR`. The optional `GPUP_CL_CACHE_DIR` must be a private directory owned by the application user with mode 0700. See [setup and limits](NATIVE.zh-CN.md#opencl-与视频帧共享). Only use this ICD with trusted programs. It supports a subset of buffer operations and VA image sharing.
 
 Hardware encode and decode cover selected H.264, HEVC, VP9 and AV1 profiles. On the test iGPU Vulkan reports 1.4 with DKMS 0.6.0, the page-list transport and sufficient memory quotas. Each Vulkan device gets an independent DRM client on the same authorized render node, including when multiple WebGPU devices share a browser process. The legacy EXT path and the KHR and core interfaces support LOW where the WDDM context priority can be set and read back. MSAA images can use Tile64. Two logical families share a render engine. The 183 selected CTS cases passed. Full conformance has not been certified. WebGPU Core was tested on Wayland. Pure headless browser support varies by build. The package excludes proprietary host drivers and application files.
 

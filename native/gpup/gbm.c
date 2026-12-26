@@ -200,7 +200,7 @@ static struct gbm_device *open_device(int fd,uint32_t version) {
    char name[16]={0};
    struct drm_version v={.name_len=sizeof name-1,.name=name};
    struct gpup_info info={0};
-   if (ioctl(fd,DRM_IOCTL_VERSION,&v) || v.name_len!=4 || strcmp(name,"gpup") ||
+   if (ioctl(fd,DRM_IOCTL_VERSION,&v) || v.name_len!=sizeof("accelp")-1 || strcmp(name,"accelp") ||
        ioctl(fd,DRM_IOCTL_GPUP_INFO,&info) || info.abi!=GPUP_ABI || (info.flags & GPUP_CAP_REQUIRED) != GPUP_CAP_REQUIRED)
       return NULL;
    struct media_device *d=calloc(1,sizeof *d);
@@ -208,7 +208,7 @@ static struct gbm_device *open_device(int fd,uint32_t version) {
    d->native_modifier = gpup_modifier_for_fd(fd);
    if (d->native_modifier == DRM_FORMAT_MOD_INVALID || pthread_mutex_init(&d->lock,NULL)) { free(d); return NULL; }
    d->base.v0=(struct gbm_device_v0){
-      .backend_version=version,.name="gpup",.fd=fd,.destroy=release,.is_format_supported=supported,
+      .backend_version=version,.name="accelp",.fd=fd,.destroy=release,.is_format_supported=supported,
       .get_format_modifier_plane_count=planes,.bo_create=create,.bo_import=import,.bo_destroy=destroy,
       .bo_map=map,.bo_unmap=unmap,.bo_write=no_write,.bo_get_fd=dup_fd,.bo_get_planes=count,
       .bo_get_handle=handle,.bo_get_plane_fd=plane_fd,.bo_get_stride=stride,.bo_get_offset=offset,
@@ -218,6 +218,6 @@ static struct gbm_device *open_device(int fd,uint32_t version) {
 }
 struct gbm_backend *gbmint_get_backend(const struct gbm_core *core) {
    static struct gbm_backend backend={.v0={.backend_version=GBM_BACKEND_ABI_VERSION,
-      .backend_name="gpup",.create_device=open_device}};
+      .backend_name="accelp",.create_device=open_device}};
    return &backend;
 }

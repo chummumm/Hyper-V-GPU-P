@@ -8,8 +8,8 @@ import signal
 import subprocess
 import time
 
-PARAM = Path('/sys/module/gpup/parameters')
-ENCODE = ('gpup-run ffmpeg -nostdin -v error -vaapi_device /dev/dri/renderD128 '
+PARAM = Path('/sys/module/accelp/parameters')
+ENCODE = ('accelp-run ffmpeg -nostdin -v error -vaapi_device /dev/dri/renderD128 '
           '-re -f lavfi -i testsrc2=size=1280x720:rate=30 -vf format=nv12,hwupload '
           '-t 16 -an -c:v h264_vaapi -qp 24 -f null -').split()
 
@@ -42,8 +42,8 @@ def sample(proc):
 
 def reused_file():
     """A browser can keep one render file across many short GPU sessions."""
-    prefix = Path(os.environ.get('GPUP_PREFIX', '/opt/gpup'))
-    lib = ct.CDLL(str(prefix / 'lib/gpup.so'))
+    prefix = Path(os.environ.get('ACCELP_PREFIX', '/opt/accelp'))
+    lib = ct.CDLL(str(prefix / 'lib/accelp.so'))
     lib.gpup_3d_open.argtypes = [ct.c_int, ct.c_uint32]
     lib.gpup_3d_open.restype = ct.c_void_p
     lib.gpup_3d_close.argtypes = lib.gpup_3d_queue.argtypes = [ct.c_void_p]

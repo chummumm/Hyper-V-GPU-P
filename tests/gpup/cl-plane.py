@@ -161,10 +161,10 @@ def check_driver():
         name = Path(item[5]).name
         check(not name.startswith(("libd3d12", "libdxcore", "libwsl_compute_helper", "libvulkan_dzn",
                                    "libigdrcl", "libigc.", "libigdfcl.")), ("unexpected runtime", name))
-        if name.startswith("gpup") and name.endswith(".so"):
+        if name.startswith("accelp") and name.endswith(".so"):
             files.add((item[3], item[4]))
     check(len(files) == 1, ("driver count", len(files)))
-    print("single gpup DSO, no legacy runtime", file=sys.stderr)
+    print("single accelp DSO, no legacy runtime", file=sys.stderr)
 
 def run(video, ref, mode="normal"):
     check(mode in ("normal", "early", "encode"), "unknown mode")
@@ -175,7 +175,7 @@ def run(video, ref, mode="normal"):
     check(refs, "no software reference")
     c.CDLL("libavformat.so.61", mode=c.RTLD_GLOBAL)
     dec, va = c.CDLL("./decode.so"), c.CDLL("libva.so.2")
-    lib = c.CDLL("./gpup_drv_video.so")
+    lib = c.CDLL("./accelp_drv_video.so")
     lib.gpup_3d_open.restype = lib.gpup_3d_sample.restype = P
     lib.gpup_3d_sample.argtypes = [P, I, U, U, U, U, U, c.c_bool]
     if not encode:
@@ -274,7 +274,7 @@ def run(video, ref, mode="normal"):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=".") as icds:
-        path = Path("gpup_drv_video.so").resolve(strict=True)
-        (Path(icds)/"gpup.icd").write_text(str(path)+"\n")
+        path = Path("accelp_drv_video.so").resolve(strict=True)
+        (Path(icds)/"accelp.icd").write_text(str(path)+"\n")
         os.environ["OCL_ICD_VENDORS"] = str(Path(icds).resolve())
         run(*sys.argv[1:])

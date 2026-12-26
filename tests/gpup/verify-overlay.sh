@@ -7,7 +7,7 @@ umask 077
 clip=$(realpath -e "$1")
 [[ ! -e /dev/dxg && ! -e /sys/class/misc/dxg && -c /dev/dri/renderD128 ]]
 [[ $(basename "$(readlink -f /sys/class/drm/renderD128/device/driver/module)") == gpup ]]
-export LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=gpup
+export LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=accelp
 scratch=$(mktemp -d "$PWD/overlay-XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch"

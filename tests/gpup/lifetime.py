@@ -49,8 +49,8 @@ def main():
     if sys.argv[1:] == ['--test-idle-unbind']:
         dev = Path('/sys/class/drm/renderD128/device').resolve(strict=True)
         driver = (dev / 'driver').resolve(strict=True)
-        assert driver == Path('/sys/bus/pci/drivers/gpup')
-        assert Path('/sys/module/gpup/refcnt').read_text().strip() == '1'
+        assert driver == Path('/sys/bus/pci/drivers/accelp')
+        assert Path('/sys/module/accelp/refcnt').read_text().strip() == '1'
         (driver / 'unbind').write_text(dev.name)
         try:
             expect_error(errno.ENODEV, fd, INFO, bytearray(16))

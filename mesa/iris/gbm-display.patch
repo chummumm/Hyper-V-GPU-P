@@ -62,7 +62,7 @@
 +{
 +   if (!gbm)
 +      return load_backend_by_name("dri", fd, true);
-+   if (strcmp(gbm->v0.name, "gpup") != 0)
++   if (strcmp(gbm->v0.name, "accelp") != 0)
 +      return gbm;
 +   struct gbm_backend_desc *bd = (struct gbm_backend_desc *)gbm->v0.backend_desc;
 +   if (!bd)
@@ -127,7 +127,7 @@
 +      _eglError(EGL_BAD_PARAMETER, "missing GBM pixmap");
 +      return NULL;
 +   }
-+   if (strcmp(gbm_device_get_backend_name(gbm_bo_get_device(bo)), "gpup") == 0) {
++   if (strcmp(gbm_device_get_backend_name(gbm_bo_get_device(bo)), "accelp") == 0) {
 +      /* A media BO is not a gbm_dri_bo. Import its planes by PRIME. */
 +      int fd = gbm_bo_get_fd(bo);
 +      int planes = gbm_bo_get_plane_count(bo);
@@ -174,7 +174,7 @@
 @@ -674,4 +716,19 @@
        }
     }
-+   if (strcmp(gbm_device_get_backend_name(gbm), "gpup") == 0) {
++   if (strcmp(gbm_device_get_backend_name(gbm), "accelp") == 0) {
 +      struct gbm_device *media = gbm;
 +      gbm = gpup_gbm_render_device ?
 +         gpup_gbm_render_device(dri2_dpy->own_device ? NULL : media,

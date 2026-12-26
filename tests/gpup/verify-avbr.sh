@@ -5,11 +5,11 @@
 set -euo pipefail
 umask 077
 [[ $# == 2 ]] || { echo "Usage: $0 H264-samples-dir 720|1080|2160" >&2;exit 2; }
-[[ ! -e /dev/dxg && -c /dev/dri/renderD128 && -r ./gpup_drv_video.so ]]
+[[ ! -e /dev/dxg && -c /dev/dri/renderD128 && -r ./accelp_drv_video.so ]]
 scratch=$(mktemp -d "$PWD/avbr-XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 export TMPDIR="$scratch" TEMP="$scratch" TMP="$scratch"
-export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=gpup
+export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=accelp
 ff=(timeout -k 3 90 "${FFMPEG:-ffmpeg}" -v error -nostdin -xerror -y)
 case "$2" in
   720)  input=long; copies=1; rates=(1000000 2000000 4000000 6000000);;

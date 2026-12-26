@@ -1015,7 +1015,7 @@
     if (!driver)
        driver = loader_get_kernel_driver_name(fd);
  
-+   if (driver && !strcmp(driver, "gpup")) {
++   if (driver && !strcmp(driver, "accelp")) {
 +      free(driver);
 +      return strdup("iris");
 +   }

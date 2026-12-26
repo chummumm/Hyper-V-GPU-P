@@ -19,13 +19,13 @@ fi
 ./identity || { rc=$?; [[ $rc == 77 ]] || exit "$rc"; echo 'Version metadata unavailable'; }
 ./contract
 ./fences
-gpup-run ./check-vulkan12 --core13
+accelp-run ./check-vulkan12 --core13
 if [[ ${GPUP_TEST_VK14:-0} == 1 ]]; then
     ./priority
-    gpup-run ./vk-msaa
+    accelp-run ./vk-msaa
     if [[ ${GPUP_TEST_TILE64:-0} == 1 ]]; then
         check_tile64() {
-            INTEL_DEBUG=bat,nocolor gpup-run ./vk-msaa 1 "$@" >"$out/batch" 2>&1 || {
+            INTEL_DEBUG=bat,nocolor accelp-run ./vk-msaa 1 "$@" >"$out/batch" 2>&1 || {
                 tail -n 4 "$out/batch" >&2
                 return 1
             }
@@ -40,25 +40,25 @@ if [[ ${GPUP_TEST_VK14:-0} == 1 ]]; then
     fi
     large=()
     if [[ ${GPUP_TEST_1G:-0} == 1 ]]; then large+=(--large); fi
-    gpup-run ./check-vulkan12 --core14 128 "${large[@]}"
-    gpup-run ./vk-retire
+    accelp-run ./check-vulkan12 --core14 128 "${large[@]}"
+    accelp-run ./vk-retire
 fi
-gpup-run python3 -B "$here/image-share.py"
-gpup-run ./check-vpp
+accelp-run python3 -B "$here/image-share.py"
+accelp-run ./check-vpp
 if command -v vainfo >/dev/null; then
-    gpup-run vainfo --display drm --device /dev/dri/renderD128 >"$out/va" 2>&1
+    accelp-run vainfo --display drm --device /dev/dri/renderD128 >"$out/va" 2>&1
     grep 'Driver version' "$out/va"
 fi
 if [[ ${GPUP_TEST_RUSTICL:-0} == 1 ]]; then
-    gpup-rusticl python3 "$here/rusticl.py" "${GPUP_PREFIX:-/opt/gpup}/rusticl/libRusticlOpenCL.so.1"
+    accelp-rusticl python3 "$here/rusticl.py" "${ACCELP_PREFIX:-/opt/accelp}/rusticl/libRusticlOpenCL.so.1"
 fi
 if [[ -n $clip ]]; then
-    gpup-run python3 "$here/clients.py" "$clip" --rounds "${GPUP_ROUNDS:-3}"
+    accelp-run python3 "$here/clients.py" "$clip" --rounds "${GPUP_ROUNDS:-3}"
 fi
 if [[ -n $cts ]]; then
     count=$(wc -l <"$here/cts.txt")
     cd "$out"
-    gpup-run "$cts" --deqp-caselist-file="$here/cts.txt" --deqp-log-filename="$out/cts.qpa" | tee "$out/cts.log"
+    accelp-run "$cts" --deqp-caselist-file="$here/cts.txt" --deqp-log-filename="$out/cts.qpa" | tee "$out/cts.log"
     grep -Eq "Passed:[[:space:]]+$count/$count " "$out/cts.log"
 fi
 echo 'gpup smoke: PASS'

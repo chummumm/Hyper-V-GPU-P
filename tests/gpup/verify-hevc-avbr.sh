@@ -3,11 +3,11 @@
 # The two sample directories are produced by samples.sh and hevc-samples.sh.
 set -euo pipefail
 umask 077
-[[ $# == 2 && ! -e /dev/dxg && -c /dev/dri/renderD128 && -r ./gpup_drv_video.so ]]
+[[ $# == 2 && ! -e /dev/dxg && -c /dev/dri/renderD128 && -r ./accelp_drv_video.so ]]
 scratch=$(mktemp -d "$PWD/avbr-hevc-XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 export TMPDIR="$scratch" TEMP="$scratch" TMP="$scratch"
-export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=gpup
+export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=accelp
 ff=(timeout -k 3 150 "${FFMPEG:-ffmpeg}" -v error -nostdin -xerror -y)
 hw=(-hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi)
 check_rate() {

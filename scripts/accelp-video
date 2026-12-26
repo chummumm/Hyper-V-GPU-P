@@ -2,29 +2,29 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 root=${GPUP_TOOLS:-/usr/bin}
-native=${GPUP_PREFIX:-/opt/gpup}/lib
+native=${ACCELP_PREFIX:-/opt/accelp}/lib
 export LD_LIBRARY_PATH="$native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 unset GALLIUM_DRIVER
-export LIBVA_DRIVERS_PATH="$native" LIBVA_DRIVER_NAME=gpup
+export LIBVA_DRIVERS_PATH="$native" LIBVA_DRIVER_NAME=accelp
 select_native() {
   for path in /sys/class/drm/renderD[0-9]*; do
-    [ "$(readlink -f "$path/device/driver/module")" = /sys/module/gpup ] || continue
+    [[ $(readlink -f "$path/device/driver/module") == /sys/module/accelp ]] || continue
     node=/dev/dri/${path##*/}
     [ -c "$node" ] && [ -r "$node" ] && [ -w "$node" ] && return 0
   done
-  echo 'gpup-video: no accessible GPU-P DRM render device' >&2
+  echo 'accelp-video: no accessible GPU-P DRM render device' >&2
   exit 1
 }
 case "${1:-}" in info|decode|decode10|encode|transcode|sdr|dolby-sdr) select_native;; esac
 usage() {
   cat <<'END'
-gpup-video info
-gpup-video decode INPUT OUTPUT.nv12
-gpup-video decode10 INPUT OUTPUT.p010
-gpup-video encode h264|hevc|vp9|av1 INPUT OUTPUT.mkv
-gpup-video transcode h264|hevc|vp9|av1 INPUT OUTPUT.mkv
-gpup-video sdr INPUT OUTPUT.mkv [WIDTH]
-gpup-video dolby-sdr INPUT OUTPUT.mkv [WIDTH]
+accelp-video info
+accelp-video decode INPUT OUTPUT.nv12
+accelp-video decode10 INPUT OUTPUT.p010
+accelp-video encode h264|hevc|vp9|av1 INPUT OUTPUT.mkv
+accelp-video transcode h264|hevc|vp9|av1 INPUT OUTPUT.mkv
+accelp-video sdr INPUT OUTPUT.mkv [WIDTH]
+accelp-video dolby-sdr INPUT OUTPUT.mkv [WIDTH]
 
 Decode writes raw NV12. Decode10 writes P010 for 10-bit input. No audio is written.
 Encode uses software input decoding and VAAPI hardware encoding. Frames use
@@ -81,7 +81,7 @@ case "${1:-}" in
         echo 'Expected single-layer Dolby Vision with parsed RPU metadata in the first 12 packets.' >&2
         exit 1
       fi
-      export VK_DRIVER_FILES="$native/gpup_icd.json"
+      export VK_DRIVER_FILES="$native/accelp_icd.json"
       # Share the derived Vulkan device with libplacebo. Its render target
       # needs COLOR_ATTACHMENT. FFmpeg exports the encoder pool as STORAGE,
       # so the last compute pass writes both planes without CPU transfers.

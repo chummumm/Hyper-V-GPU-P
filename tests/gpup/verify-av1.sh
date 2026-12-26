@@ -13,8 +13,8 @@ scratch=$(mktemp -d "$dir/work-XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 export TMPDIR="$scratch" TEMP="$scratch" TMP="$scratch"
 if [[ $1 == encode ]];then
-  [[ ! -e /dev/dxg && -c /dev/dri/renderD128 && -r ./gpup_drv_video.so ]]
-  export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=gpup
+  [[ ! -e /dev/dxg && -c /dev/dri/renderD128 && -r ./accelp_drv_video.so ]]
+  export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=accelp
 fi
 mode=$1
 ff=(timeout -k 3 150 "${FFMPEG:-ffmpeg}" -v error -nostdin -xerror -y)

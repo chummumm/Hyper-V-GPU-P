@@ -21,8 +21,8 @@ for test in backend xe; do
 done
 if [[ -n ${GPUP_TEST_LIBDIR:-} ]]; then
     dir=$(realpath -e "$GPUP_TEST_LIBDIR")
-    for alias in gpup_drv_video.so gpup_gbm.so libgallium-26.3.2.so; do
-        [[ "$dir/gpup.so" -ef "$dir/$alias" ]]
+    for alias in accelp_drv_video.so accelp_gbm.so libgallium-26.3.2.so; do
+        [[ "$dir/accelp.so" -ef "$dir/$alias" ]]
     done
     "${CC:-cc}" -O2 -Wall -Werror -Wno-unused-function -Inative/gpup -Ikernel/gpup \
         -isystem "${DRMINC:-/usr/include/libdrm}" -isystem "${VA:-/usr/include}" \
@@ -33,7 +33,7 @@ fi
 if [[ -n ${KERNEL_BUILD:-} ]]; then
     make -C "$KERNEL_BUILD" M="$tmp/module" modules
     version=$(sed -n 's/^PACKAGE_VERSION="\([0-9.]*\)"$/\1/p' "$tmp/module/dkms.conf")
-    modinfo -F version "$tmp/module/gpup.ko" | grep -Fx "$version"
+    modinfo -F version "$tmp/module/accelp.ko" | grep -Fx "$version"
 fi
 if [[ -n ${MESA:-} ]]; then
     test "$(cat "$MESA/VERSION")" = 26.3.2
@@ -61,5 +61,5 @@ if [[ ${GPUP_TEST_MEDIA:-0} == 1 ]]; then
             "$tmp/objects/xe-vvc" "$VVC_SAMPLES"
     fi
 fi
-for f in scripts/{*.sh,gpup-run,gpup-video} tests/gpup/*.sh; do bash -n "$f"; done
+for f in scripts/{*.sh,accelp-run,accelp-video,accelpctl} tests/gpup/*.sh; do bash -n "$f"; done
 echo 'gpup offline CI: PASS'

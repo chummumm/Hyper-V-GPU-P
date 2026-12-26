@@ -2,7 +2,7 @@
 
 表中的平铺格式描述媒体表面。Vulkan 内部图像按代际和采样方式另选布局，`7D67` 的 4× MSAA 已实测 Tile64。
 
-v0.12.0 使用一个 `gpup.ko`（DKMS 0.6.0）和一个 `gpup.so`。每台客机挂载一块 GPU-P 适配器。初始化时根据 PCI 身份、内核能力和宿主提供的节点选择实现，已收录的设备无需单独启用。宿主 KMD 和 WDDM 版本只用于诊断。
+v0.12.0 使用一个 `gpup.ko`（DKMS 0.6.0）和一个 `accelp.so`。每台客机挂载一块 GPU-P 适配器。初始化时根据 PCI 身份、内核能力和宿主提供的节点选择实现，已收录的设备无需单独启用。宿主 KMD 和 WDDM 版本只用于诊断。
 
 **适用范围**　下表列出源码支持的组合。当前共 19 个平台和 106 个设备号。实机基线为 Arrow Lake-S `8086:7D67`。其他型号只做了[离线验证](VALIDATION.zh-CN.md)，尚未验证新设备上的 WDDM 私有记录、图像正确性、速度和稳定性。驱动不会给宿主增加 GPU 分区功能。
 
@@ -21,20 +21,20 @@ v0.12.0 使用一个 `gpup.ko`（DKMS 0.6.0）和一个 `gpup.so`。每台客机
 
 ## 查看当前设备
 
-`gpup-probe` 由[统一构建脚本](../scripts/build-gpup.sh)生成，主包安装到 `/usr/bin`。前两类查询只读内置表。`--report` 打开给定渲染节点读取客机可见的实际属性，不建队列或提交工作。省略路径时读取 `/dev/dri/renderD128`。
+`accelp-probe` 由[统一构建脚本](../scripts/build-gpup.sh)生成，主包安装到 `/usr/bin`。前两类查询只读内置表。`--report` 打开给定渲染节点读取客机可见的实际属性，不建队列或提交工作。省略路径时读取 `/dev/dri/renderD128`。
 
 ```bash
-gpup-probe --list
-gpup-probe --pci 8086:46d1
-gpup-probe --pci 8086:64a0
-gpup-probe --report /dev/dri/renderD128
-gpup-run gpup-video info
+accelp-probe --list
+accelp-probe --pci 8086:46d1
+accelp-probe --pci 8086:64a0
+accelp-probe --report /dev/dri/renderD128
+accelp-run accelp-video info
 ```
 
 - `--pci` 返回 `mode=catalog`，可在无 GPU 的机器上使用。未收录的设备返回 `known=false` 和退出码 3。
 - `--report` 中的 `compatible_kernel` 表示设备与已加载内核接口匹配。`candidate_routes` 给出可尝试创建的队列。`codecs` 中的差异项会受内核和实际队列过滤。`kmd`、`wddm` 未读到时返回 `null`。这些值均无法证明某个码流已由硬件正确解码。
 - `validation=reference` 标记历史实机基线，`offline-tested` 标记只通过离线检查的型号。两者都自动选择实现。用户显式设置的 Mesa 设备排除规则仍然生效。
-- `gpup-video info` 通过 `vainfo` 显示应用实际看到的 VA 入口。图形、解码、编码、视频处理和计算按可用能力分别选择。
+- `accelp-video info` 通过 `vainfo` 显示应用实际看到的 VA 入口。图形、解码、编码、视频处理和计算按可用能力分别选择。
 
 ## 从识别到提交
 

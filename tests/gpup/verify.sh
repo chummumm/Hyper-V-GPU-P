@@ -7,9 +7,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 samples=$(realpath -e "$1")
 [[ ! -e /dev/dxg && ! -e /sys/class/misc/dxg && -c /dev/dri/renderD128 ]]
 [[ $(basename "$(readlink -f /sys/class/drm/renderD128/device/driver/module)") == gpup ]]
-[[ -x ./render && -r ./decode.so && -r ./gpup_drv_video.so ]]
+[[ -x ./render && -r ./decode.so && -r ./accelp_drv_video.so ]]
 export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=gpup
+export LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=accelp
 export PYTHONDONTWRITEBYTECODE=1
 verify_clip() {
   local clip=$1 format=$2 ref=${1%.*}.ref

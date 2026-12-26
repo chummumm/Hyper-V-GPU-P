@@ -6,7 +6,7 @@
 +   /* The Microsoft virtual PCI adapter identifies the transport,
 +    * not the GPU. Resolve our DRM node before matching PCI vendors. */
 +   char *kernel_driver = loader_get_kernel_driver_name(fd);
-+   if (kernel_driver && !strcmp(kernel_driver, "gpup")) {
++   if (kernel_driver && !strcmp(kernel_driver, "accelp")) {
 +      free(kernel_driver);
 +      return strdup("iris");
 +   }
@@ -14,7 +14,7 @@
     if (!driver)
 -      driver = loader_get_kernel_driver_name(fd);
 -
--   if (driver && !strcmp(driver, "gpup")) {
+-   if (driver && !strcmp(driver, "accelp")) {
 -      free(driver);
 -      return strdup("iris");
 -   }

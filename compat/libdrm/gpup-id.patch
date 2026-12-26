@@ -31,7 +31,7 @@
 +            }
 +            if(fd>=0) {
 +                drmVersionPtr v=drmGetVersion(fd);
-+                if (v && v->name && !strcmp(v->name,"gpup") && gpup_physical_ids(fd, id)) {
++                if (v && v->name && !strcmp(v->name,"accelp") && gpup_physical_ids(fd, id)) {
 +                    dev->deviceinfo.pci->vendor_id=id[0];
 +                    dev->deviceinfo.pci->device_id=id[1];
 +                    dev->deviceinfo.pci->subvendor_id=id[2];

@@ -19,9 +19,9 @@ tmp=$(mktemp -d "$TMPDIR/gpup-compare.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 if [[ $device != --reference ]]; then
   [[ -c $device ]]
-  export LIBVA_DRIVER_NAME=gpup LIBVA_DRIVERS_PATH="${GPUP_PREFIX:-/opt/gpup}/lib"
+  export LIBVA_DRIVER_NAME=accelp LIBVA_DRIVERS_PATH="${ACCELP_PREFIX:-/opt/accelp}/lib"
   export LD_LIBRARY_PATH="$LIBVA_DRIVERS_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  "${GPUP_PROBE:-gpup-probe}" --report "$device" | python3 -c '
+  "${GPUP_PROBE:-accelp-probe}" --report "$device" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 if not (d["compatible_kernel"] and d.get("codecs", {}).get("vvc_decode")):

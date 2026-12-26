@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Run the local graphic checks inside gpup-wayland with a fresh Chromium."""
+"""Run the local graphic checks inside accelp-wayland with a fresh Chromium."""
 import argparse
 from collections import Counter
 import fcntl
@@ -124,7 +124,7 @@ class Pipe:
 
 def run(opts):
     if os.geteuid() == 0 or not os.environ.get('WAYLAND_DISPLAY'):
-        raise RuntimeError('Use gpup-wayland with an ordinary render-group account')
+        raise RuntimeError('Use accelp-wayland with an ordinary render-group account')
     log = Path('chrome.log')
     with http.server.HTTPServer(('127.0.0.1', 0), Pages) as httpd, \
             tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as profile, log.open('wb') as out:

@@ -49,7 +49,7 @@ def transcode_frame(lib, encoder, src, w, h, out, first):
         os.close(obj.fd)
 
 def encode(width, height, qp, gop, count, video=None):
-    lib = c.CDLL('./gpup_drv_video.so')
+    lib = c.CDLL('./accelp_drv_video.so')
     output = c.POINTER(c.c_void_p)
     lib.gpup_encode_open.argtypes = [c.c_int, U, U, U, U]
     lib.gpup_encode_open.restype = c.c_void_p

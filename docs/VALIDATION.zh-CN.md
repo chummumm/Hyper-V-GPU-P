@@ -1,5 +1,9 @@
 # 验证范围与限制
 
+## 开发版 0.7.0 模块
+
+在 Linux 6.12 上使用 [OpenVINO 共享输入输出测试](NPU.zh-CN.md)。三组不同种子各执行 64 次 32 → 64 → 8 推理，同时由 GPU 完成 120 帧 VA-API H.264 编码。切回原版驱动再重新加载后，另一次连续 256 次推理通过。总计 448 次共享张量测试，执行设备为 NPU.0，测试输入的最大绝对误差为零。进程退出后客户端数和缓冲区字节数归零。测试未衡量宿主内部数据移动。
+
 ## v0.12.0 图形与媒体回归
 
 实机覆盖两台 Debian 13 amd64 客机，均使用 Intel Arrow Lake-S `8086:7D67`、内核 `6.12.122+deb13-amd64` 和 DKMS `0.6.0`。同一份安装包提供图形、视频和计算组件。以下结果针对这套设备及所列负载。
@@ -53,7 +57,7 @@
 | [完整安装包](PRODUCTION.zh-CN.md#安装-debian-包) | APT 在升级时替换两个旧分包。两台的渲染节点、内核与用户态版本均确认。Secure Boot 开启的客机接受本机 DKMS 签名。一个包同时包含 Rusticl、媒体编译器与 musl 入口 |
 | 内核更新 | 在保留 `6.12.122` 运行的情况下，删除未运行的 `6.12.121` 的模块，调用 Debian 头文件安装钩子。DKMS 自动重编、签名并安装。另一台的 `6.12.118` 也装有模块。未切换启动内核 |
 | 图形与计算 | 每台均通过 Vulkan 1.3 时间线、16 对时间戳、64 组三队列依赖和 128 次等待。Wayland 测试三个窗口尺寸。Rusticl 每台核对 69,696 个结果 |
-| Chromium | 保留沙箱，通过 `gpup-wayland` 和 `gpup-run gpup-wayland` 分别启动并按[应用说明](IRIS.zh-CN.md#chromium)启用 WebGPU。WebGL 2 使用 4× MSAA 和 8 位模板，32 次绘制全部正确。Intel WebGPU Core 通过计算、纹理与画布像素读回。仅用自定义路径的 ICD 清单时 WebGPU 适配器获取失败，换为包内注册的系统清单后通过 |
+| Chromium | 保留沙箱，通过 `accelp-wayland` 和 `accelp-run accelp-wayland` 分别启动并按[应用说明](IRIS.zh-CN.md#chromium)启用 WebGPU。WebGL 2 使用 4× MSAA 和 8 位模板，32 次绘制全部正确。Intel WebGPU Core 通过计算、纹理与画布像素读回。仅用自定义路径的 ICD 清单时 WebGPU 适配器获取失败，换为包内注册的系统清单后通过 |
 | 媒体 | 每台均通过六组 24 帧硬编与硬解对照。覆盖 H.264、VP9 的 NV12 及 HEVC、AV1 的 NV12 和 P010。VA 到 GBM 再到 3D 的 144 帧逐帧复用 DMA-BUF，画面与软件参考匹配。VA 到媒体 OpenCL 同样通过 144 帧对照 |
 | Plex Transcoder | 在一台客机上以服务账户独立测试 3840×1604 HEVC Main 10 PQ 片段。硬解、缩放、OpenCL 转 SDR、H.264 硬编后输出 1920×802，96 帧均可独立软件解码。驱动报告解码帧下载 0 次。没有复测手机点播 |
 | 设备失效 | 专用契约测试主动使一个文件失效，记录到预期的一次失效。此后两台的上述应用回归均未增加失效计数 |
@@ -66,7 +70,7 @@
 
 | 检查 | 结果 |
 | --- | --- |
-| 内核与用户态 | Debian 6.12.118、6.12.121、6.12.122 的模块均可编译。统一驱动、Rusticl 和查询工具随同一个 Debian 包构建。解包核对依赖、硬链接和 DKMS 源码。实际加载解包后的 `gpup.so`，模拟 DRM 应答核对 106 个型号的 VA 入口、29 个型号的两种 VVC 像素格式、Vulkan 加载器协商、媒体 OpenCL 平台与 GBM 入口 |
+| 内核与用户态 | Debian 6.12.118、6.12.121、6.12.122 的模块均可编译。统一驱动、Rusticl 和查询工具随同一个 Debian 包构建。解包核对依赖、硬链接和 DKMS 源码。实际加载解包后的 `accelp.so`，模拟 DRM 应答核对 106 个型号的 VA 入口、29 个型号的两种 VVC 像素格式、Vulkan 加载器协商、媒体 OpenCL 平台与 GBM 入口 |
 | 设备与路由 | [106 个 PCI ID](BACKENDS.zh-CN.md)均通过内核、用户态和 Mesa 匹配。模拟 1,272 组创建与提交，逐次提交没有额外节点探测。覆盖缺少引擎、错配内核、未知设备和用户排除规则 |
 | VA 与媒体 | 5 种媒体命令布局、5,780 次 VA 能力检查、266 个离线批次，另检查 AV1、H.264、VP9 的命令和编码参数 |
 | 计算与画面处理 | 15 个编译目标、每个 4 个内置程序，另有 60 次即时编译和模拟调度。Y 和 Tile4 两种布局各有 38 组 CPU 参考测试。原 Xe-LPG 路径与 v0.9.0 的 64 组计算命令逐字相同 |
@@ -190,7 +194,7 @@ A 的位置 1 在一次跟踪中解码 273 帧并输出 52 帧，55 次画面处
 
 每组压缩视频流与对应旧版基线的 SHA-256 一致。VP9 耗时和 HEVC 的 CPU 时间基本持平。共享核显的负载影响每次结果，以上样本不代表所有影片和并发负载。
 
-- [异步测试](../tests/gpup/verify-pipeline.sh)使用 72 帧 720p 输入，缩放至 960×544，覆盖四种编码、固定质量与 4 Mbps CBR。逐阶段等待且深度为 1 的对照组，与异步深度 2、4 的输出逐组比对，24 组均通过码流和独立解码帧数检查。在私有磁盘目录下执行 `bash /path/to/tests/gpup/verify-pipeline.sh /opt/gpup/lib`。需要支持 VA-API、libx264 和四种编码器的 FFmpeg。
+- [异步测试](../tests/gpup/verify-pipeline.sh)使用 72 帧 720p 输入，缩放至 960×544，覆盖四种编码、固定质量与 4 Mbps CBR。逐阶段等待且深度为 1 的对照组，与异步深度 2、4 的输出逐组比对，24 组均通过码流和独立解码帧数检查。在私有磁盘目录下执行 `bash /path/to/tests/gpup/verify-pipeline.sh /opt/accelp/lib`。需要支持 VA-API、libx264 和四种编码器的 FFmpeg。
 - 四种格式各 180 帧硬解回读均与软件解码的 NV12 哈希一致。对实片分别从三个时间点启动，中途正常停止第一路，再向前和向后跳转，各段均可独立解码。两路 FFmpeg 同时运行，四个转码结果均与单路相同。未测客户端实际首帧时间。
 - 原版 Plex Transcoder 使用显式 VA 滤镜和异步深度 2，将 288 帧 PQ 实片和 4 帧 HLG 输入转至 1080p H.264，均通过独立解码，视频帧下载计数为零。实片有 271 个采样点同时观察到三个阶段的 GPU 完成标记尚未到达。此结果未验证服务器自动点播的参数选择。
 - 单层 Dolby Vision 另用独立工具检查 48 帧，最低 PSNR 为 47.71 dB。HEVC Main10 字幕合成在深度 1、2、4 下的码流一致。两台客机各通过 124 帧视频处理组合、Vulkan 1.2、OpenGL 和离屏 Wayland Chromium 的 Intel WebGL 检查。
@@ -205,9 +209,9 @@ A 的位置 1 在一次跟踪中解码 273 帧并输出 52 帧，55 次画面处
 - [视频处理组合](../tests/gpup/check-vpp.c)每台 124 帧，各抽查 10,168,992 个分量，最大偏差为零。保留前版的取样范围限制。另以 [HLG 样本](../tests/gpup/pq-samples.sh)验证 640×360 原尺寸、缩至 320×180 和 3840×2160 缩至 1920×1080。转为有限范围 BT.709 NV12 后，亮度和色度相对双精度参考的最大偏差均为 1 个码值。保留 HLG 的 P010 字幕测试通过。
 - 使用 Debian 的完整 FFmpeg 7.1.6，H.264、HEVC、VP9 和 AV1 各转码并独立解码 24 帧。HLG 转 320×180 H.264 的 12 帧均带 BT.709 标记。另用原版 Plex Transcoder 显式指定 `scale_vaapi`，4 帧 HLG 和 48 帧 Profile 8.1 的 HDR10 基础层均转成 1080p H.264，视频帧下载计数为零。未验证 Plex 自动点播时的滤镜选择。
 - [单层 Dolby Vision 验证](../tests/gpup/verify-dolby.sh)使用三段本地 Profile 8.1 视频，各 48 帧。1280 宽动态转色结果与软件解码、独立 libplacebo 输出逐帧比较，最低 PSNR 为 47.18 dB。固定峰值检测及抖动参数后，每段前三帧开关 RPU 均有可测差异。此对照用于检查 GPU 图像共享和转码结果，不能证明符合杜比参考显示器的色彩表现。
-- 同一段约 12 秒、288 帧的 4K Profile 8.1 视频使用 `gpup-video dolby-sdr`，输出 1080p 和原尺寸 H.264 的 FFmpeg 速度分别为 1.33× 和 1.02×。两路均通过独立解码。另一次 48 帧 4K 输出仅为 0.78×。速度不包含启动前的元数据检查，不能保证实时播放。
+- 同一段约 12 秒、288 帧的 4K Profile 8.1 视频使用 `accelp-video dolby-sdr`，输出 1080p 和原尺寸 H.264 的 FFmpeg 速度分别为 1.33× 和 1.02×。两路均通过独立解码。另一次 48 帧 4K 输出仅为 0.78×。速度不包含启动前的元数据检查，不能保证实时播放。
 
-可在目标客机指定 `VK_DRIVER_FILES=/opt/gpup/lib/gpup_icd.json` 运行编译好的 `./check-vulkan12`。用完整 FFmpeg、ffprobe 和带有明显动态映射效果的本地短片执行 `tests/gpup/verify-dolby.sh clip.mkv`。输入需有 3 到 120 个视频包，测试会在当前目录建立临时目录，完成后清理。请选用有足够空间的私有磁盘目录。
+可在目标客机指定 `VK_DRIVER_FILES=/opt/accelp/lib/accelp_icd.json` 运行编译好的 `./check-vulkan12`。用完整 FFmpeg、ffprobe 和带有明显动态映射效果的本地短片执行 `tests/gpup/verify-dolby.sh clip.mkv`。输入需有 3 到 120 个视频包，测试会在当前目录建立临时目录，完成后清理。请选用有足够空间的私有磁盘目录。
 
 ## v0.2.0 视频处理回归（历史版本）
 
@@ -216,7 +220,7 @@ A 的位置 1 在一次跟踪中解码 273 帧并输出 52 帧，55 次画面处
 - [字幕回归](../tests/gpup/verify-overlay.sh)中，NV12 和 P010 的透明区域完全匹配，HEVC Main10 三种异步深度的码流一致。原版 Plex Transcoder 以 3840×1608 和 1920×804 转码带图形字幕的 HDR10 片段，另测一次跳转。部署前后共 408 帧通过独立解码，驱动报告视频帧下载为零。跳转片段没有字幕包。该测试未测量手机客户端等待时间。
 - 两台均通过 OpenGL 像素读回、三种尺寸的 Vulkan 窗口绘制、Chromium 离屏 Wayland 的 Intel WebGL 识别和 OpenCL C 数值检查。动画回调仍偶有长帧。没有重新测量下列全部历史项目。
 
-使用 `tests/gpup/build-tests.sh` 构建测试后，在含有待测 VA 驱动及其入口的目录内运行 `LIBVA_DRIVER_NAME=gpup LIBVA_DRIVERS_PATH="$PWD" ./check-vpp`。缩放测试使用 `samples.sh`、`hevc-samples.sh` 和 `pq-samples.sh` 分别生成的三个目录。
+使用 `tests/gpup/build-tests.sh` 构建测试后，在含有待测 VA 驱动及其入口的目录内运行 `LIBVA_DRIVER_NAME=accelp LIBVA_DRIVERS_PATH="$PWD" ./check-vpp`。缩放测试使用 `samples.sh`、`hevc-samples.sh` 和 `pq-samples.sh` 分别生成的三个目录。
 
 ## 先前的常驻驱动复测
 

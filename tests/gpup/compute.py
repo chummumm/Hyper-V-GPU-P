@@ -5,7 +5,7 @@ import ctypes as c
 import os
 from pathlib import Path
 
-drv = c.CDLL(str(Path("gpup_drv_video.so").resolve(strict=True)))
+drv = c.CDLL(str(Path("accelp_drv_video.so").resolve(strict=True)))
 vec = c.c_float * 64
 square = drv.gpup_compute_square
 square.argtypes, square.restype = [c.c_int, vec, vec], c.c_int

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Shared by gpup.ko, the embedded Mesa backends and gpup-probe.
+/* Shared by accelp.ko, the embedded Mesa backends and accelp-probe.
  * Exact PCI matches from Mesa 26.3.2 include/pci_ids/iris_pci_ids.h.
  * The last column reports numeric target support in the pinned ocloc.
  * Hardware validation status is independent of device recognition.

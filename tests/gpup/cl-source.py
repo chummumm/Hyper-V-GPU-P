@@ -153,6 +153,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
         os.environ["OCL_ICD_VENDORS"] = directory
         os.environ.pop("OCL_ICD_FILENAMES", None)
-        driver = Path("gpup.so").resolve(strict=True)
-        (Path(directory)/"gpup.icd").write_text(str(driver)+"\n")
+        driver = Path("accelp.so").resolve(strict=True)
+        (Path(directory)/"accelp.icd").write_text(str(driver)+"\n")
         run()

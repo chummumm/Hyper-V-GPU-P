@@ -4,12 +4,12 @@
 set -euo pipefail
 umask 077
 [[ $# == 5 ]] || { echo "Usage: $0 video reference width height frames" >&2;exit 2; }
-[[ ! -e /dev/dxg && -c /dev/dri/renderD128 && -r ./gpup_drv_video.so ]]
+[[ ! -e /dev/dxg && -c /dev/dri/renderD128 && -r ./accelp_drv_video.so ]]
 here=$(cd "$(dirname "$0")" && pwd)
 scratch=$(mktemp -d "$PWD/cl-encode-XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 export TMPDIR="$scratch" TEMP="$scratch" TMP="$scratch"
-export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=gpup
+export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LIBVA_DRIVERS_PATH="$PWD" LIBVA_DRIVER_NAME=accelp
 ff=(timeout -k 3 90 "${FFMPEG:-ffmpeg}" -v error -nostdin -xerror)
 w=$3 h=$4 n=$5
 timeout -k 3 90 python3 -B "$here/cl-plane.py" "$1" "$2" encode >"$scratch/gpu.264" 2>"$scratch/gpu.log" ||

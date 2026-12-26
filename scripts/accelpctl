@@ -1,0 +1,26 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Inspect the active guest module without opening a device or requiring root.
+set -eu
+case ${1:-status} in
+    status)
+        module=accelp
+        sys=/sys/module/$module
+        if [[ -d $sys ]]; then
+            echo "module=$module version=$(cat "$sys/version")"
+            for path in /sys/class/drm/renderD* /sys/class/accel/accel*; do
+                [[ $(readlink -f "$path/device/driver/module") == "$sys" ]] || continue
+                case $path in
+                    */drm/*) echo "gpu=/dev/dri/${path##*/}" ;;
+                    */accel/*) echo "npu=/dev/accel/${path##*/}" ;;
+                esac
+            done
+            for p in open_files live_allocations live_fences npu_clients npu_bytes npu_inferences npu_errors; do
+                [[ -r $sys/parameters/$p ]] && echo "$p=$(cat "$sys/parameters/$p")"
+            done
+            exit 0
+        fi
+        echo 'Accel-P is not loaded' >&2
+        exit 1 ;;
+    *) echo 'Usage: accelpctl [status]' >&2; exit 2 ;;
+esac

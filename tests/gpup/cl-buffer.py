@@ -53,7 +53,7 @@ def check(queue, count):
         cl('ReleaseMemObject', dst)
 
 with tempfile.TemporaryDirectory(dir='.') as vendors:
-    (Path(vendors)/'gpup.icd').write_text(str(Path('gpup_drv_video.so').resolve(strict=True))+'\n')
+    (Path(vendors)/'accelp.icd').write_text(str(Path('accelp_drv_video.so').resolve(strict=True))+'\n')
     os.environ['OCL_ICD_VENDORS'] = str(Path(vendors).resolve())
     q = Compute()
     try:

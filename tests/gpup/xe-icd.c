@@ -73,10 +73,10 @@ static bool query(unsigned pci, bool expected) {
 }
 
 int main(void) {
-   void *va=load("gpup_drv_video.so");
+   void *va=load("accelp_drv_video.so");
    void *gl=load("libgallium-26.3.2.so");
-   void *gbm=load("gpup_gbm.so");
-   void *vk=load("gpup.so");
+   void *gbm=load("accelp_gbm.so");
+   void *vk=load("accelp.so");
    assert(va==gl && gl==gbm && gbm==vk);
    initialize=dlsym(va,"__vaDriverInit_1_22");
    assert(initialize && dlsym(gbm,"gbmint_get_backend"));

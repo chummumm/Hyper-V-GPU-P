@@ -25,8 +25,8 @@ stage="$out/stage"
 mkdir -p "$stage/src" "$stage/bin"
 for dir in runtime compiler; do ln -s "$inputs/$dir" "$stage/$dir"; done
 cp -a "$inputs"/{licenses,runtime-licenses,igc-license} "$stage/"
-"$scripts/prepare-gpup.sh" "$WSL_SRC" "$stage/src/gpup-$module"
-export DXG="$stage/src/gpup-$module/include/uapi/misc"
+"$scripts/prepare-gpup.sh" "$WSL_SRC" "$stage/src/accelp-$module"
+export DXG="$stage/src/accelp-$module/include/uapi/misc"
 export GPUP_CLC="$out/mesa-libclc"
 "$scripts/build-mesa-libclc.sh" "$MESA_LIBCLC_SRC" "$GPUP_CLC"
 install -d "$stage/licenses/mesa-libclc"
@@ -36,9 +36,9 @@ unset GPUP_RUSTICL_ONLY
 GPUP_RUSTICL_ONLY=1 "$scripts/build-gpup-iris.sh" "$out/driver/objects" "$out/rusticl" "$@"
 "$scripts/build-gpup-compat.sh" "$out/compat"
 cp -a "$out/driver/mesa/lib" "$stage/"
-install -m755 "$out/driver/bin/gpup-probe" "$stage/bin/"
+install -m755 "$out/driver/bin/accelp-probe" "$stage/bin/"
 install -m644 "$out/rusticl/lib/libRusticlOpenCL.so.1" "$stage/"
 install -d "$stage/musl"
 install -m644 "$out/compat"/{libva.so.2,libdrm.so.2} "$stage/musl/"
 "$scripts/package-gpup.sh" "$stage" "$out/packages"
-(cd "$out/packages" && sha256sum hyperv-gpup_*.deb > SHA256SUMS)
+(cd "$out/packages" && sha256sum hyperv-accelp_*.deb > SHA256SUMS)

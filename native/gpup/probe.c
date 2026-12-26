@@ -30,7 +30,7 @@ static int query(int fd, struct d3dkmthandle adapter, unsigned type, void *out, 
 
 static int report(int fd) {
    struct gpup_identity id;
-   if (gpup_identify(fd, &id)) { perror("gpup-probe: identify one GPU-P adapter"); return 1; }
+   if (gpup_identify(fd, &id)) { perror("accelp-probe: identify one GPU-P adapter"); return 1; }
    struct gpup_metadata nodes[GPUP_NODE_LIMIT];
    struct gpup_routes map;
    struct gpup_health health = {0};
@@ -42,7 +42,7 @@ static int report(int fd) {
    int h = ioctl(fd, DRM_IOCTL_GPUP_HEALTH, &health);
    int rc = gpup_read_nodes(fd, id.adapter, nodes);
    if (close_adapter(fd, id.adapter) < 0 || rc) {
-      perror("gpup-probe: metadata");
+      perror("accelp-probe: metadata");
       return 1;
    }
    gpup_resolve(hw, nodes, &map);
@@ -107,11 +107,11 @@ int main(int argc, char **argv) {
    }
    if ((argc == 2 || argc == 3) && !strcmp(argv[1],"--report")) {
       int fd=open(argc == 3 ? argv[2] : "/dev/dri/renderD128",O_RDONLY|O_CLOEXEC);
-      if (fd < 0) { perror("gpup-probe: open"); return 1; }
+      if (fd < 0) { perror("accelp-probe: open"); return 1; }
       int rc=report(fd);
       close(fd);
       return rc;
    }
-   fputs("usage: gpup-probe --report [render-node] | --pci 8086:46d1 | --list\n",stderr);
+   fputs("usage: accelp-probe --report [render-node] | --pci 8086:46d1 | --list\n",stderr);
    return 2;
 }

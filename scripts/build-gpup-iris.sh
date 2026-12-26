@@ -41,7 +41,7 @@ if [[ ${GPUP_RUSTICL_ONLY:-0} == 1 ]]; then
    [[ $(pkg-config --variable=libexecdir mesa-libclc) == "$builtins" ]]
    (cd "$builtins"; sha256sum --strict -c "$clc/builtins.sha256")
    cd "$out"
-   meson setup build src --prefix=/opt/gpup --libdir=lib \
+   meson setup build src --prefix=/opt/accelp --libdir=lib \
       -Dbuildtype=plain -Ddebug=false -Db_ndebug=true -Dc_args="-O1 -include $src/c23.h" \
       -Dcpp_args="-O1 -include $src/c23.h" -Dgallium-drivers=iris -Dgallium-rusticl=true \
       -Dllvm=enabled -Ddraw-use-llvm=false -Dstatic-libclc=all -Dmesa-clc-bundle-headers=enabled \
@@ -62,9 +62,9 @@ fi
 cd "$out"
 # The public GL/VA/Vulkan entry points live in the same ELF. Keep
 # conversions compatible with late loading in both glibc and musl.
-meson setup build src --prefix=/opt/gpup --libdir=lib \
+meson setup build src --prefix=/opt/accelp --libdir=lib \
    -Dc_args="-O1 -include $src/c23.h" -Dcpp_args="-O1 -include $src/c23.h" \
-   -Dgbm-backends-path=/opt/gpup/lib/gbm -Ddri-drivers-path=/opt/gpup/lib/dri \
+   -Dgbm-backends-path=/opt/accelp/lib/gbm -Ddri-drivers-path=/opt/accelp/lib/dri \
    -Dlibunwind=disabled -Dzstd=disabled -Dintel-rt=disabled -Dbuildtype=plain -Ddebug=false -Db_ndebug=true \
    -Dplatforms=x11,wayland -Dglx=dri -Dglvnd=enabled -Dgallium-drivers=iris \
    -Dgallium-va=disabled -Dvulkan-drivers=intel -Ddraw-use-llvm=false -Degl=enabled \
@@ -79,7 +79,7 @@ stage() {
    chrpath -d "lib/$2"
    "${STRIP:-strip}" -s "lib/$2"
 }
-stage "gallium/targets/dri/$name" gpup.so
+stage "gallium/targets/dri/$name" accelp.so
 stage gallium/targets/dril/libdril_dri.so dri/libdril_dri.so
 stage gbm/backends/dri/dri_gbm.so gbm/dri_gbm.so
 stage gbm/libgbm.so.1 libgbm.so.1
@@ -87,8 +87,8 @@ stage egl/libEGL_mesa.so.0 libEGL_mesa.so.0
 stage glx/libGLX_mesa.so.0 libGLX_mesa.so.0
 ln -s libdril_dri.so lib/dri/iris_dri.so
 # Fail the build if the host ABI leaked back into the result.
-readelf -dW lib/gpup.so >driver.dynamic
-readelf --dyn-syms -W lib/gpup.so >driver.symbols
+readelf -dW lib/accelp.so >driver.dynamic
+readelf --dyn-syms -W lib/accelp.so >driver.symbols
 if grep -Eq 'STATIC_TLS|RPATH|RUNPATH' driver.dynamic ||
    grep -Eq 'UND +(__isoc23_|wl_display_dispatch_queue_timeout|wl_display_create_queue_with_name|wl_fixes_interface)' driver.symbols; then
    echo "Runtime ABI mismatch, inspect driver.dynamic and driver.symbols" >&2
@@ -97,14 +97,14 @@ fi
 for sym in __vaDriverInit_1_22 gbmint_get_backend vk_icdGetInstanceProcAddr clIcdGetPlatformIDsKHR _mesa_glapi_set_context; do
    grep -Eq "GLOBAL +DEFAULT +[0-9]+ +$sym(@|$)" driver.symbols || { echo "Missing $sym" >&2; exit 1; }
 done
-ln lib/gpup.so "lib/$name"
-ln lib/gpup.so lib/gpup_drv_video.so
+ln lib/accelp.so "lib/$name"
+ln lib/accelp.so lib/accelp_drv_video.so
 # The normal backend search uses the gbm subdirectory. Keep the explicit
 # GBM_BACKENDS_PATH entry for existing launchers as well.
-ln lib/gpup.so lib/gpup_gbm.so
-ln -s ../gpup_gbm.so lib/gbm/gpup_gbm.so
+ln lib/accelp.so lib/accelp_gbm.so
+ln -s ../accelp_gbm.so lib/gbm/accelp_gbm.so
 # A relative path keeps the private ICD manifest relocatable.
-cp "$src/gpup_icd.json" lib/
+cp "$src/accelp_icd.json" lib/
 cd "$out/drm"
 patch --batch --fuzz=0 -s -o xf86drm.c "$drm/xf86drm.c" <"$root/compat/libdrm/gpup-fd.patch"
 python3 -B "$drm/gen_table_fourcc.py" "$drm/include/drm/drm_fourcc.h" generated_static_table_fourcc.h
@@ -114,4 +114,4 @@ python3 -B "$drm/gen_table_fourcc.py" "$drm/include/drm/drm_fourcc.h" generated_
    -I. -I"$drm" -I"$drm/include/drm" -I"$root/kernel/gpup" \
    xf86drm.c "$drm"/xf86drm{Hash,Mode,Random,SL}.c -Wl,-soname,libdrm.so.2 -o ../lib/libdrm.so.2
 cd "$out/lib"
-sha256sum gpup.so libdrm.so.2
+sha256sum accelp.so libdrm.so.2

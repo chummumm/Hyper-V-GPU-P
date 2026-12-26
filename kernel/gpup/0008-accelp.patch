@@ -1,0 +1,138 @@
+--- a/dxgkrnl.h
++++ b/dxgkrnl.h
+@@ -458,6 +458,8 @@
+ void gpup_reset(void);
+ void gpup_stats_device_change(struct dxgprocess *p, bool active);
+ void gpup_abort_fences(u64 cookie, int error);
++int npup_register(struct pci_dev *dev, struct dxgadapter *a);
++void npup_unregister(struct pci_dev *dev);
+ int gpup_probe(struct dxgprocess *process, struct dxgadapter *adapter);
+ int gpup_route(struct dxgprocess *process, struct dxgadapter *adapter, u32 node);
+ struct dxgprocess *dxgprocess_create(void);
+--- a/dxgmodule.c
++++ b/dxgmodule.c
+@@ -350,7 +350,8 @@
+ 
+ 	list_add_tail(&adapter->adapter_list_entry,
+ 		      &dxgglobal->adapter_list_head);
+-	dxgglobal->num_adapters++;
++	if (!adapter->compute_only)
++		dxgglobal->num_adapters++;
+ 	dxgglobal_release_adapter_list_lock(DXGLOCK_EXCL);
+ 
+ 	DXG_TRACE("new adapter added %p %x-%x", adapter,
+@@ -523,6 +524,15 @@
+ 
+ static void dxg_pci_remove_device(struct pci_dev *dev);
+ 
++static bool accelp_already_present(struct dxgglobal *g, bool compute)
++{
++	struct dxgadapter *a;
++	list_for_each_entry(a, &g->adapter_list_head, adapter_list_entry)
++		if (a->compute_only == compute)
++			return true;
++	return false;
++}
++
+ static int dxg_pci_probe_device(struct pci_dev *dev,
+ 				const struct pci_device_id *id)
+ {
+@@ -536,9 +546,10 @@
+ 
+ 	mutex_lock(&dxgglobal->device_mutex);
+ 
+-	if (dev->device != PCI_DEVICE_ID_VIRTUAL_RENDER ||
++	if ((dev->device != PCI_DEVICE_ID_VIRTUAL_RENDER &&
++	     dev->device != PCI_DEVICE_ID_COMPUTE_ACCELERATOR) ||
+ 	    dev->class != (PCI_CLASS_DISPLAY_3D << 8) ||
+-	    dxgglobal->num_adapters) {
++	    accelp_already_present(dxgglobal, dev->device == PCI_DEVICE_ID_COMPUTE_ACCELERATOR)) {
+ 		ret = -ENODEV;
+ 		goto cleanup;
+ 	}
+@@ -612,7 +623,10 @@
+ 	mutex_unlock(&dxgglobal->device_mutex);
+ 
+ 	if (!ret) {
+-		ret = gpup_register(dev);
++		if (dev->device == PCI_DEVICE_ID_COMPUTE_ACCELERATOR)
++			ret = npup_register(dev, find_pci_adapter(dev));
++		else
++			ret = gpup_register(dev);
+ 		if (ret)
+ 			dxg_pci_remove_device(dev);
+ 	}
+@@ -627,14 +641,18 @@
+ 	struct dxgadapter *adapter;
+ 	struct dxgglobal *dxgglobal = dxggbl();
+ 
+-	gpup_unregister(dev);
++	if (dev->device == PCI_DEVICE_ID_COMPUTE_ACCELERATOR)
++		npup_unregister(dev);
++	else
++		gpup_unregister(dev);
+ 	mutex_lock(&dxgglobal->device_mutex);
+ 
+ 	adapter = find_pci_adapter(dev);
+ 	if (adapter) {
+ 		dxgglobal_acquire_adapter_list_lock(DXGLOCK_EXCL);
+ 		list_del(&adapter->adapter_list_entry);
+-		dxgglobal->num_adapters--;
++		if (!adapter->compute_only)
++			dxgglobal->num_adapters--;
+ 		dxgglobal_release_adapter_list_lock(DXGLOCK_EXCL);
+ 
+ 		dxgadapter_stop(adapter);
+@@ -991,4 +1009,4 @@
+ 
+ MODULE_LICENSE("GPL");
+-MODULE_DESCRIPTION("Microsoft Dxgkrnl virtual compute device Driver");
+-MODULE_VERSION("0.6.0");
++MODULE_DESCRIPTION("Hyper-V Accel-P GPU and NPU guest driver");
++MODULE_VERSION("0.7.0");
+--- a/dxgvmbus.c
++++ b/dxgvmbus.c
+@@ -4547,3 +4547,5 @@
+ 		DXG_TRACE("err: %d", ret);
+ 	return ret;
+ }
++
++#include "npup.inc"
+--- a/ioctl.c
++++ b/ioctl.c
+@@ -112,6 +112,8 @@
+ 
+ 	list_for_each_entry(entry, &dxgglobal->adapter_list_head,
+ 			    adapter_list_entry) {
++		if (entry->compute_only)
++			continue;
+ 		if (dxgadapter_acquire_lock_shared(entry) == 0) {
+ 			if (*(u64 *) &entry->luid ==
+ 			    *(u64 *) &args.adapter_luid) {
+@@ -206,6 +208,8 @@
+ 	dxgglobal_acquire_adapter_list_lock(DXGLOCK_SHARED);
+ 	list_for_each_entry(entry, &dxgglobal->adapter_list_head,
+ 			    adapter_list_entry) {
++		if (entry->compute_only)
++			continue;
+ 		if (dxgadapter_acquire_lock_shared(entry) == 0) {
+ 			if (*(u64 *) &entry->luid ==
+ 			    *(u64 *) &args->adapter_luid) {
+@@ -288,7 +292,7 @@
+ 
+ 	list_for_each_entry(entry, &dxgglobal->adapter_list_head,
+ 			    adapter_list_entry) {
+-		if (entry->compute_only && !filter.include_compute_only)
++		if (entry->compute_only)
+ 			continue;
+ 		if (dxgadapter_acquire_lock_shared(entry) == 0) {
+ 			struct d3dkmt_adapterinfo *inf = &info[adapter_count];
+@@ -5920,6 +5924,8 @@
+ 
+ 	list_for_each_entry(entry, &dxgglobal->adapter_list_head,
+ 			    adapter_list_entry) {
++		if (entry->compute_only)
++			continue;
+ 		if (*(u64 *) &entry->luid == *(u64 *) &args.adapter_luid) {
+ 			adapter = entry;
+ 			break;
